@@ -1,0 +1,1347 @@
+use chrono::{Duration, Utc};
+use pos_core::domain::inventory::StoreRole;
+use pos_core::escpos::{DrawerKickConfig, EscPosEncoding, PaperWidth};
+use pos_core::profile::{
+    PrinterProfileConfig, ScannerMode, ScannerProfileConfig, SignedStoreProfile, StoreProfile,
+    generate_signing_keypair,
+};
+use uuid::Uuid;
+use pos_desktop_lib::commands::{
+    catalog::{
+        list_product_store_inventories_headless, list_stores_headless, search_products_headless,
+        upsert_product_headless,
+    },
+    config::{
+        decode_base64, get_store_status_headless, import_seed_database_headless,
+        import_store_credentials_headless, import_store_profile_headless, trigger_sync_headless,
+        update_printer_config_headless, update_supervisor_pin_headless, update_sync_config_headless,
+    },
+    corte::{close_corte_headless, get_corte_summary_headless},
+    exchanges::{
+        complete_exchange_headless, preview_exchange_headless, verify_exchange_pin_headless,
+    },
+    inventory::{
+        adjust_inventory_headless, list_inventory_headless, quick_add_zero_stock_headless,
+    },
+    layaways::{
+        cancel_layaway_headless, create_client_headless, get_overdue_60d_layaways_headless,
+        list_active_layaways_headless, open_layaway_headless, record_layaway_payment_headless,
+    },
+    sales::{
+        create_sale_headless, get_sale_detail_headless, list_sales_history_headless,
+        open_cash_drawer_headless, reprint_last_receipt_headless,
+    },
+};
+use pos_desktop_lib::db::{
+    AppState, CompleteExchangeInput, CreateSaleInput, DEFAULT_STORE_ID, DEFAULT_SUPERVISOR_PIN,
+    ExchangeItemInput, ExchangePreviewInput, OpenLayawayInput, PaymentInput, ProductUpsertInput,
+    SaleItemInput, get_setting, load_printer_config, set_setting,
+};
+use pos_desktop_lib::{resolve_db_path_from_env, resolve_db_path_with};
+use rusqlite::{Connection, params};
+use std::path::PathBuf;
+use tempfile::tempdir;
+
+fn seed_product(state: &AppState, sku: &str, name: &str, price_cents: i64, stock: i64) -> String {
+    let prod = upsert_product_headless(
+        state,
+        ProductUpsertInput {
+            id: None,
+            sku: Some(sku.to_string()),
+            barcode: format!("750{sku}"),
+            name: name.to_string(),
+            category: "Vestidos".to_string(),
+            size: "M".to_string(),
+            color: "Azul".to_string(),
+            price_cents,
+            cost_cents: price_cents / 2,
+            active: true,
+        },
+    )
+    .expect("upsert_product");
+    if stock > 0 {
+        adjust_inventory_headless(
+            state,
+            prod.id.clone(),
+            stock,
+            "Carga inicial".to_string(),
+            None,
+        )
+        .expect("adjust_inventory");
+    }
+    prod.id
+}
+
+#[test]
+fn test_wal_outbox_and_apartados_qty() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("pos_test.sqlite3");
+    let state = AppState::open(&db_path).unwrap();
+
+    {
+        let conn = state.conn().unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+    }
+
+    let prod_id = seed_product(&state, "SKU-001", "Vestido Gala", 50_000, 10);
+    let client = create_client_headless(
+        &state,
+        "Ana Perez".to_string(),
+        Some("5511223344".to_string()),
+        None,
+    )
+    .unwrap();
+
+    let lay = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: client.id,
+            items: vec![SaleItemInput {
+                product_id: prod_id.clone(),
+                qty: 2,
+                unit_price_cents: 50_000,
+            }],
+            deposit_cents: 20_000,
+            payment_method: "cash".to_string(),
+            cashier_name: "Maria".to_string(),
+            reference: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(lay.balance_cents, 80_000);
+
+    let results = search_products_headless(&state, "Vestido".to_string(), None).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].stock_qty, 8);
+    assert_eq!(results[0].apartados_qty, 2);
+
+    let status = get_store_status_headless(&state).unwrap();
+    assert!(status.sync_pending_count >= 4);
+}
+
+#[test]
+fn test_overdue_60d_layaways_filter() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod_id = seed_product(&state, "SKU-002", "Blusa Seda", 30_000, 5);
+    let client = create_client_headless(&state, "Sofia".to_string(), None, None).unwrap();
+
+    let l_recent = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: client.id.clone(),
+            items: vec![SaleItemInput {
+                product_id: prod_id.clone(),
+                qty: 1,
+                unit_price_cents: 30_000,
+            }],
+            deposit_cents: 10_000,
+            payment_method: "cash".to_string(),
+            cashier_name: "Maria".to_string(),
+            reference: None,
+        },
+    )
+    .unwrap();
+
+    let l_old = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: client.id,
+            items: vec![SaleItemInput {
+                product_id: prod_id,
+                qty: 1,
+                unit_price_cents: 30_000,
+            }],
+            deposit_cents: 10_000,
+            payment_method: "cash".to_string(),
+            cashier_name: "Maria".to_string(),
+            reference: None,
+        },
+    )
+    .unwrap();
+
+    // Backdate l_old by 65 days directly in SQLite
+    {
+        let conn = state.conn().unwrap();
+        let old_ts = (Utc::now() - Duration::days(65)).to_rfc3339();
+        conn.execute(
+            "UPDATE layaways SET opened_at = ?1 WHERE id = ?2",
+            params![old_ts, l_old.id],
+        )
+        .unwrap();
+    }
+
+    let active = list_active_layaways_headless(&state, None).unwrap();
+    assert_eq!(active.len(), 2);
+
+    let overdue = get_overdue_60d_layaways_headless(&state).unwrap();
+    assert_eq!(overdue.len(), 1);
+    assert_eq!(overdue[0].id, l_old.id);
+    assert!(overdue[0].is_overdue_60d);
+    assert!(overdue[0].days_open >= 64);
+    assert_ne!(overdue[0].id, l_recent.id);
+
+    // Completing payment marks layaway paid and clears active list
+    let completed = record_layaway_payment_headless(
+        &state,
+        l_old.id,
+        20_000,
+        "card".to_string(),
+        "Maria".to_string(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(completed.status, "paid");
+    assert_eq!(completed.balance_cents, 0);
+}
+
+#[test]
+fn test_pin_gated_no_receipt_exchange() {
+    let state = AppState::open_in_memory().unwrap();
+    let p_ret = seed_product(&state, "SKU-RET", "Falda Negra", 40_000, 3);
+    let p_rep = seed_product(&state, "SKU-REP", "Pantalon Gris", 55_000, 4);
+
+    assert!(
+        verify_exchange_pin_headless(&state, DEFAULT_SUPERVISOR_PIN.to_string())
+            .unwrap()
+            .valid
+    );
+    assert!(
+        !verify_exchange_pin_headless(&state, "9999".to_string())
+            .unwrap()
+            .valid
+    );
+
+    let preview = preview_exchange_headless(
+        &state,
+        ExchangePreviewInput {
+            original_ticket_id: None,
+            returned_items: vec![ExchangeItemInput {
+                product_id: p_ret.clone(),
+                qty: 1,
+            }],
+            replacement_items: vec![ExchangeItemInput {
+                product_id: p_rep.clone(),
+                qty: 1,
+            }],
+        },
+    )
+    .unwrap();
+    assert!(preview.requires_pin);
+    assert_eq!(preview.net_due_cents, 15_000);
+
+    // Reject missing or wrong PIN
+    let missing_pin = complete_exchange_headless(
+        &state,
+        CompleteExchangeInput {
+            original_ticket_id: None,
+            supervisor_pin: None,
+            returned_items: vec![ExchangeItemInput {
+                product_id: p_ret.clone(),
+                qty: 1,
+            }],
+            replacement_items: vec![ExchangeItemInput {
+                product_id: p_rep.clone(),
+                qty: 1,
+            }],
+            extra_payments: vec![PaymentInput {
+                method: "cash".to_string(),
+                amount_cents: 15_000,
+                reference: None,
+            }],
+            cashier_name: "Lucia".to_string(),
+        },
+    );
+    assert!(missing_pin.is_err());
+
+    let ok_res = complete_exchange_headless(
+        &state,
+        CompleteExchangeInput {
+            original_ticket_id: None,
+            supervisor_pin: Some(DEFAULT_SUPERVISOR_PIN.to_string()),
+            returned_items: vec![ExchangeItemInput {
+                product_id: p_ret.clone(),
+                qty: 1,
+            }],
+            replacement_items: vec![ExchangeItemInput {
+                product_id: p_rep.clone(),
+                qty: 1,
+            }],
+            extra_payments: vec![PaymentInput {
+                method: "cash".to_string(),
+                amount_cents: 15_000,
+                reference: None,
+            }],
+            cashier_name: "Lucia".to_string(),
+        },
+    )
+    .unwrap();
+    assert_eq!(ok_res.net_due_cents, 15_000);
+    assert!(ok_res.folio.is_some());
+
+    let inv = list_inventory_headless(&state, None, None).unwrap();
+    let ret_stock = inv.iter().find(|i| i.id == p_ret).unwrap().stock_qty;
+    let rep_stock = inv.iter().find(|i| i.id == p_rep).unwrap().stock_qty;
+    assert_eq!(ret_stock, 4);
+    assert_eq!(rep_stock, 3);
+}
+
+fn sample_printer_profile() -> PrinterProfileConfig {
+    PrinterProfileConfig {
+        printer_name_or_port: "MOCK".to_string(),
+        paper_width: PaperWidth::Mm80,
+        columns_override: None,
+        encoding: EscPosEncoding::Cp850,
+        drawer_kick: DrawerKickConfig::default(),
+        header_lines: Vec::new(),
+        footer_lines: vec!["Gracias".to_string()],
+        include_unit_price: true,
+        full_description: true,
+    }
+}
+
+fn sample_scanner_profile() -> ScannerProfileConfig {
+    ScannerProfileConfig {
+        mode: ScannerMode::HidKeyboard,
+        serial_port: None,
+        baud_rate: None,
+        suffix: "\r".to_string(),
+    }
+}
+
+fn import_satellite_profile(state: &AppState, code: &str, name: &str) -> String {
+    let sk = generate_signing_keypair();
+    let profile = StoreProfile {
+        profile_version: 1,
+        store_id: Uuid::new_v4(),
+        store_code: code.to_string(),
+        store_name: name.to_string(),
+        store_role: StoreRole::Satellite,
+        master_api_url: "http://127.0.0.1:19999".to_string(),
+        printer_config: sample_printer_profile(),
+        scanner_config: sample_scanner_profile(),
+        issued_at: Utc::now(),
+    };
+    let signed = SignedStoreProfile::sign(profile, &sk).unwrap();
+    let vk = signed.public_key_hex.clone();
+    let json = serde_json::to_string(&signed).unwrap();
+    let status = import_store_profile_headless(state, json, Some(vk)).unwrap();
+    assert_eq!(status.role, "satellite");
+    status.store_id
+}
+
+#[test]
+fn test_satellite_rejects_master_inventory_and_catalog_mutations() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod_id = seed_product(&state, "SKU-SAT", "Saco Beige", 80_000, 5);
+    let sat_store_id = import_satellite_profile(&state, "SAT-02", "Sucursal Norte");
+
+    let adj_err = adjust_inventory_headless(&state, prod_id.clone(), 5, "Test".to_string(), None);
+    assert!(adj_err.is_err());
+
+    let upsert_err = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("SKU-BLOCKED".to_string()),
+            barcode: "123".to_string(),
+            name: "Blocked".to_string(),
+            category: "General".to_string(),
+            size: "S".to_string(),
+            color: "Rojo".to_string(),
+            price_cents: 1000,
+            cost_cents: 500,
+            active: true,
+        },
+    );
+    assert!(upsert_err.is_err());
+
+    // Satellite rejects non-price metadata edits on an existing product
+    let meta_edit_err = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: Some(prod_id.clone()),
+            sku: Some("SKU-SAT".to_string()),
+            barcode: "750SKU-SAT".to_string(),
+            name: "Saco Editado".to_string(),
+            category: "Vestidos".to_string(),
+            size: "M".to_string(),
+            color: "Azul".to_string(),
+            price_cents: 85_000,
+            cost_cents: 40_000,
+            active: true,
+        },
+    );
+    assert!(meta_edit_err.is_err());
+
+    // Satellite CAN update price_cents on an existing product
+    let price_updated = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: Some(prod_id.clone()),
+            sku: Some("SKU-SAT".to_string()),
+            barcode: "750SKU-SAT".to_string(),
+            name: "Saco Beige".to_string(),
+            category: "Vestidos".to_string(),
+            size: "M".to_string(),
+            color: "Azul".to_string(),
+            price_cents: 85_000,
+            cost_cents: 40_000,
+            active: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(price_updated.price_cents, 85_000);
+
+    let conn = state.conn().unwrap();
+    let (updated_at, updated_by): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT price_updated_at, price_updated_by_store_id FROM products WHERE id = ?1",
+            params![prod_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(updated_at.as_deref().is_some_and(|s| !s.is_empty()));
+    assert_eq!(updated_by.as_deref(), Some(sat_store_id.as_str()));
+}
+
+#[test]
+fn test_ed25519_import_store_profile_valid_and_tampered() {
+    let state = AppState::open_in_memory().unwrap();
+    let sk = generate_signing_keypair();
+    let store_id = Uuid::new_v4();
+    let profile = StoreProfile {
+        profile_version: 1,
+        store_id,
+        store_code: "M-99".to_string(),
+        store_name: "Boutique Centro".to_string(),
+        store_role: StoreRole::Master,
+        master_api_url: "https://pos.local".to_string(),
+        printer_config: sample_printer_profile(),
+        scanner_config: sample_scanner_profile(),
+        issued_at: Utc::now(),
+    };
+    let mut signed = SignedStoreProfile::sign(profile, &sk).unwrap();
+    let vk = signed.public_key_hex.clone();
+    let valid_json = serde_json::to_string(&signed).unwrap();
+    let status = import_store_profile_headless(&state, valid_json, Some(vk.clone())).unwrap();
+    assert_eq!(status.store_id, store_id.to_string());
+    assert_eq!(status.store_name, "Boutique Centro");
+    assert_eq!(status.role, "master");
+
+    // Tamper with payload after signing
+    signed.payload.store_name = "Hacked Store".to_string();
+    let tampered_json = serde_json::to_string(&signed).unwrap();
+    let err = import_store_profile_headless(&state, tampered_json, Some(vk));
+    assert!(err.is_err());
+}
+
+#[test]
+fn test_mock_printer_receipt_reprint_and_drawer_bytes() {
+    let state = AppState::open_in_memory().unwrap();
+    update_printer_config_headless(&state, "MOCK".to_string(), None, true).unwrap();
+    let prod_id = seed_product(&state, "SKU-PRT", "Zapato Piel", 95_000, 6);
+
+    let receipt = create_sale_headless(
+        &state,
+        CreateSaleInput {
+            items: vec![SaleItemInput {
+                product_id: prod_id,
+                qty: 1,
+                unit_price_cents: 95_000,
+            }],
+            payments: vec![PaymentInput {
+                method: "cash".to_string(),
+                amount_cents: 95_000,
+                reference: None,
+            }],
+            cashier_name: "Elena".to_string(),
+            print_receipt: Some(true),
+        },
+    )
+    .unwrap();
+    assert!(receipt.printed);
+    assert_eq!(state.mock_printer.recorded_jobs().len(), 1);
+    let first_bytes = state.mock_printer.last_job().unwrap();
+    assert!(!first_bytes.is_empty());
+
+    let reprint = reprint_last_receipt_headless(&state).unwrap();
+    assert!(reprint.reprinted);
+    assert_eq!(reprint.ticket_id, Some(receipt.ticket_id));
+    assert_eq!(state.mock_printer.recorded_jobs().len(), 2);
+    assert_eq!(state.mock_printer.last_job().unwrap(), first_bytes);
+
+    let drawer = open_cash_drawer_headless(&state).unwrap();
+    assert!(drawer.opened);
+    assert_eq!(state.mock_printer.recorded_jobs().len(), 3);
+    let kick_bytes = state.mock_printer.last_job().unwrap();
+    assert!(kick_bytes.starts_with(&[0x1B, 0x70]));
+}
+
+#[tokio::test]
+async fn test_offline_sync_worker_and_corte_summary() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod_id = seed_product(&state, "SKU-CORTE", "Camisa Lino", 45_000, 10);
+
+    create_sale_headless(
+        &state,
+        CreateSaleInput {
+            items: vec![SaleItemInput {
+                product_id: prod_id,
+                qty: 2,
+                unit_price_cents: 45_000,
+            }],
+            payments: vec![
+                PaymentInput {
+                    method: "cash".to_string(),
+                    amount_cents: 50_000,
+                    reference: None,
+                },
+                PaymentInput {
+                    method: "card".to_string(),
+                    amount_cents: 40_000,
+                    reference: None,
+                },
+            ],
+            cashier_name: "Carlos".to_string(),
+            print_receipt: Some(false),
+        },
+    )
+    .unwrap();
+
+    let history = list_sales_history_headless(&state, Some(10), Some(false), None).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].item_count, 2);
+
+    let summary = get_corte_summary_headless(&state, None).unwrap();
+    assert_eq!(summary.sales_count, 1);
+    assert_eq!(summary.sales_total_cents, 90_000);
+    assert_eq!(summary.cash_cents, 50_000);
+    assert_eq!(summary.card_cents, 40_000);
+    assert_eq!(summary.expected_drawer_cents, 50_000);
+
+    let closed = close_corte_headless(&state, 49_500, Some("Faltante 5".into()), "Carlos".into())
+        .unwrap();
+    assert_eq!(closed.difference_cents, -500);
+
+    // Offline trigger_sync must succeed gracefully without losing pending outbox events
+    let sync_res = trigger_sync_headless(&state).await.unwrap();
+    assert_eq!(sync_res.pushed, 0);
+    assert!(sync_res.error.is_some());
+    assert!(get_store_status_headless(&state).unwrap().sync_pending_count > 0);
+}
+
+#[test]
+fn test_upsert_product_without_sku_and_barcode_lookup() {
+    let state = AppState::open_in_memory().unwrap();
+
+    let created = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: None,
+            barcode: "750999888777".to_string(),
+            name: "Bolso Piel".to_string(),
+            category: "Accesorios".to_string(),
+            size: "U".to_string(),
+            color: "Cafe".to_string(),
+            price_cents: 65_000,
+            cost_cents: 30_000,
+            active: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(created.sku, "750999888777");
+    assert_eq!(created.barcode, "750999888777");
+
+    let updated = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: None,
+            barcode: "750999888777".to_string(),
+            name: "Bolso Piel Premium".to_string(),
+            category: "Accesorios".to_string(),
+            size: "U".to_string(),
+            color: "Negro".to_string(),
+            price_cents: 72_000,
+            cost_cents: 32_000,
+            active: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(updated.id, created.id);
+    assert_eq!(updated.sku, "750999888777");
+    assert_eq!(updated.name, "Bolso Piel Premium");
+    assert_eq!(updated.color, "Negro");
+    assert_eq!(updated.price_cents, 72_000);
+}
+
+#[test]
+fn test_cross_store_inventory_and_store_listing() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod_id = seed_product(&state, "SKU-CROSS", "Sueter Tejido", 48_000, 4);
+
+    let sat_id = Uuid::new_v4().to_string();
+    {
+        let conn = state.conn().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO stores (id, code, name, role, is_active, created_at, updated_at)
+             VALUES (?1, 'SAT-03', 'Sucursal Sur', 'satellite', 1, ?2, ?2)",
+            params![sat_id, now],
+        )
+        .unwrap();
+    }
+
+    let stores = list_stores_headless(&state).unwrap();
+    assert_eq!(stores.len(), 2);
+    assert_eq!(stores[0].role, "master");
+    assert!(stores.iter().any(|s| s.id == sat_id && s.role == "satellite"));
+
+    let sat_adj = adjust_inventory_headless(
+        &state,
+        prod_id.clone(),
+        7,
+        "Asignacion sucursal".to_string(),
+        Some(sat_id.clone()),
+    )
+    .unwrap();
+    assert_eq!(sat_adj.stock_qty, 7);
+
+    let sat_inv = list_inventory_headless(&state, None, Some(sat_id.clone())).unwrap();
+    assert_eq!(sat_inv.iter().find(|i| i.id == prod_id).unwrap().stock_qty, 7);
+
+    let per_store = list_product_store_inventories_headless(&state, prod_id).unwrap();
+    assert_eq!(per_store.len(), 2);
+    let master_row = per_store.iter().find(|s| s.role == "master").unwrap();
+    let sat_row = per_store.iter().find(|s| s.store_id == sat_id).unwrap();
+    assert_eq!(master_row.stock_qty, 4);
+    assert_eq!(sat_row.stock_qty, 7);
+}
+
+#[test]
+fn test_sale_payment_references_voucher_receipt_and_corte() {
+    let state = AppState::open_in_memory().unwrap();
+    update_printer_config_headless(&state, "MOCK".to_string(), None, true).unwrap();
+    let prod_id = seed_product(&state, "SKU-VALE", "Abrigo Lana", 60_000, 5);
+
+    let receipt = create_sale_headless(
+        &state,
+        CreateSaleInput {
+            items: vec![SaleItemInput {
+                product_id: prod_id,
+                qty: 1,
+                unit_price_cents: 60_000,
+            }],
+            payments: vec![
+                PaymentInput {
+                    method: "card".to_string(),
+                    amount_cents: 40_000,
+                    reference: Some("AUTH-1234".to_string()),
+                },
+                PaymentInput {
+                    method: "voucher".to_string(),
+                    amount_cents: 20_000,
+                    reference: Some("VALE-9988".to_string()),
+                },
+            ],
+            cashier_name: "Diana".to_string(),
+            print_receipt: Some(true),
+        },
+    )
+    .unwrap();
+    assert!(receipt.printed);
+
+    let job_bytes = state.mock_printer.last_job().unwrap();
+    let job_text = String::from_utf8_lossy(&job_bytes);
+    assert!(job_text.contains("VALETODO"));
+    assert!(job_text.contains("VALE-9988"));
+    assert!(job_text.contains("AUTH-1234"));
+
+    let detail = get_sale_detail_headless(&state, receipt.ticket_id).unwrap();
+    assert_eq!(detail.payments.len(), 2);
+    assert_eq!(
+        detail
+            .payments
+            .iter()
+            .find(|p| p.method == "card")
+            .unwrap()
+            .reference
+            .as_deref(),
+        Some("AUTH-1234")
+    );
+    assert_eq!(
+        detail
+            .payments
+            .iter()
+            .find(|p| p.method == "voucher")
+            .unwrap()
+            .reference
+            .as_deref(),
+        Some("VALE-9988")
+    );
+
+    let corte = get_corte_summary_headless(&state, None).unwrap();
+    assert_eq!(corte.card_cents, 40_000);
+    assert_eq!(corte.voucher_cents, 20_000);
+    assert_eq!(corte.sales_total_cents, 60_000);
+}
+
+#[test]
+fn test_sales_history_date_filter_chronological_and_detail() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod_id = seed_product(&state, "SKU-HIST", "Chamarra", 35_000, 10);
+
+    let mut ticket_ids = Vec::new();
+    for cashier in ["Cajero1", "Cajero2", "Cajero3"] {
+        let res = create_sale_headless(
+            &state,
+            CreateSaleInput {
+                items: vec![SaleItemInput {
+                    product_id: prod_id.clone(),
+                    qty: 1,
+                    unit_price_cents: 35_000,
+                }],
+                payments: vec![PaymentInput {
+                    method: "cash".to_string(),
+                    amount_cents: 35_000,
+                    reference: None,
+                }],
+                cashier_name: cashier.to_string(),
+                print_receipt: Some(false),
+            },
+        )
+        .unwrap();
+        ticket_ids.push(res.ticket_id);
+    }
+
+    let target_date: String = {
+        let conn = state.conn().unwrap();
+        conn.execute(
+            "UPDATE sales_tickets SET sold_at = ?1 WHERE id = ?2",
+            params!["2026-05-10T18:00:00Z", ticket_ids[0]],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE sales_tickets SET sold_at = ?1 WHERE id = ?2",
+            params!["2026-05-10T14:00:00Z", ticket_ids[1]],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE sales_tickets SET sold_at = ?1 WHERE id = ?2",
+            params!["2026-05-09T16:00:00Z", ticket_ids[2]],
+        )
+        .unwrap();
+        conn.query_row(
+            "SELECT substr(datetime('2026-05-10T14:00:00Z', 'localtime'), 1, 10)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    let filtered =
+        list_sales_history_headless(&state, Some(50), Some(false), Some(target_date)).unwrap();
+    assert_eq!(filtered.len(), 2);
+    // Chronological ASC order: 14:00 (ticket_ids[1]) before 18:00 (ticket_ids[0])
+    assert_eq!(filtered[0].ticket_id, ticket_ids[1]);
+    assert_eq!(filtered[1].ticket_id, ticket_ids[0]);
+
+    let detail = get_sale_detail_headless(&state, filtered[0].ticket_id.clone()).unwrap();
+    assert_eq!(detail.cashier_name, "Cajero2");
+    assert_eq!(detail.total_cents, 35_000);
+    assert_eq!(detail.items.len(), 1);
+    assert_eq!(detail.items[0].product_id, prod_id);
+    assert_eq!(detail.items[0].qty, 1);
+    assert_eq!(detail.payments.len(), 1);
+}
+
+#[test]
+fn test_layaway_cancel_restores_stock_and_payoff_saves_ref_and_deletes_client() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod_id = seed_product(&state, "SKU-LAY", "Botin Cuero", 30_000, 5);
+
+    // 1) Cancel layaway restores stock
+    let client_cancel =
+        create_client_headless(&state, "Cliente Cancel".to_string(), None, None).unwrap();
+    let lay_cancel = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: client_cancel.id,
+            items: vec![SaleItemInput {
+                product_id: prod_id.clone(),
+                qty: 2,
+                unit_price_cents: 30_000,
+            }],
+            deposit_cents: 10_000,
+            payment_method: "cash".to_string(),
+            cashier_name: "Maria".to_string(),
+            reference: None,
+        },
+    )
+    .unwrap();
+
+    let inv_mid = list_inventory_headless(&state, None, None).unwrap();
+    let row_mid = inv_mid.iter().find(|i| i.id == prod_id).unwrap();
+    assert_eq!(row_mid.stock_qty, 3);
+    assert_eq!(row_mid.apartados_qty, 2);
+
+    let cancelled = cancel_layaway_headless(&state, lay_cancel.id.clone()).unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+
+    let inv_after_cancel = list_inventory_headless(&state, None, None).unwrap();
+    let row_after = inv_after_cancel.iter().find(|i| i.id == prod_id).unwrap();
+    assert_eq!(row_after.stock_qty, 5);
+    assert_eq!(row_after.apartados_qty, 0);
+
+    // 2) Layaway payment saves reference and deletes client on final payoff
+    let client_pay = create_client_headless(&state, "Cliente Payoff".to_string(), None, None).unwrap();
+    let lay_pay = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: client_pay.id.clone(),
+            items: vec![SaleItemInput {
+                product_id: prod_id.clone(),
+                qty: 1,
+                unit_price_cents: 30_000,
+            }],
+            deposit_cents: 10_000,
+            payment_method: "card".to_string(),
+            cashier_name: "Maria".to_string(),
+            reference: Some("DEP-01".to_string()),
+        },
+    )
+    .unwrap();
+
+    let paid = record_layaway_payment_headless(
+        &state,
+        lay_pay.id.clone(),
+        20_000,
+        "voucher".to_string(),
+        "Maria".to_string(),
+        Some("PAY-777".to_string()),
+    )
+    .unwrap();
+    assert_eq!(paid.status, "paid");
+    assert_eq!(paid.balance_cents, 0);
+
+    let conn = state.conn().unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT reference FROM layaway_payments WHERE layaway_id = ?1 ORDER BY paid_at ASC",
+        )
+        .unwrap();
+    let refs: Vec<Option<String>> = stmt
+        .query_map(params![lay_pay.id], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(refs, vec![Some("DEP-01".to_string()), Some("PAY-777".to_string())]);
+
+    let client_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM clients WHERE id = ?1",
+            params![client_pay.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(client_count, 0);
+}
+
+#[test]
+fn test_quick_add_zero_stock_on_satellite() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod_id = seed_product(&state, "SKU-ZERO", "Gorra Negra", 15_000, 0);
+    import_satellite_profile(&state, "SAT-04", "Sucursal Oeste");
+
+    // Standard adjust_inventory remains rejected on Satellite
+    let adj_err = adjust_inventory_headless(&state, prod_id.clone(), 3, "Manual".to_string(), None);
+    assert!(adj_err.is_err());
+
+    // Quick-add succeeds on Satellite when stock is 0
+    let added = quick_add_zero_stock_headless(&state, prod_id.clone(), 3).unwrap();
+    assert_eq!(added.stock_qty, 3);
+
+    // Quick-add is rejected once stock > 0
+    let non_zero_err = quick_add_zero_stock_headless(&state, prod_id, 2);
+    assert!(non_zero_err.is_err());
+}
+
+#[test]
+fn test_resolve_db_path_precedence_and_env() {
+    let app_dir = Some(PathBuf::from("/tmp/app-data"));
+
+    // 1) Pure precedence checks
+    assert_eq!(
+        resolve_db_path_with(
+            Some("  /tmp/custom/override.sqlite3  "),
+            Some("/tmp/data-dir"),
+            app_dir.clone(),
+        ),
+        PathBuf::from("/tmp/custom/override.sqlite3")
+    );
+    assert_eq!(
+        resolve_db_path_with(Some("   "), Some(" /tmp/data-dir "), app_dir.clone()),
+        PathBuf::from("/tmp/data-dir/pos-desktop.sqlite3")
+    );
+    assert_eq!(
+        resolve_db_path_with(None, Some(""), app_dir),
+        PathBuf::from("/tmp/app-data/pos-desktop.sqlite3")
+    );
+    assert_eq!(
+        resolve_db_path_with(None, None, None),
+        PathBuf::from("pos-desktop.sqlite3")
+    );
+
+    // 2) Single-threaded env var check with cleanup
+    let prev_db = std::env::var_os("POS_DESKTOP_DB_PATH");
+    let prev_dir = std::env::var_os("POS_DESKTOP_DATA_DIR");
+
+    std::env::set_var("POS_DESKTOP_DATA_DIR", "/tmp/env-data-dir");
+    std::env::set_var("POS_DESKTOP_DB_PATH", "/tmp/env-explicit.sqlite3");
+    assert_eq!(
+        resolve_db_path_from_env(Some(PathBuf::from("/tmp/fallback"))),
+        PathBuf::from("/tmp/env-explicit.sqlite3")
+    );
+
+    std::env::remove_var("POS_DESKTOP_DB_PATH");
+    assert_eq!(
+        resolve_db_path_from_env(Some(PathBuf::from("/tmp/fallback"))),
+        PathBuf::from("/tmp/env-data-dir/pos-desktop.sqlite3")
+    );
+
+    std::env::remove_var("POS_DESKTOP_DATA_DIR");
+    assert_eq!(
+        resolve_db_path_from_env(Some(PathBuf::from("/tmp/fallback"))),
+        PathBuf::from("/tmp/fallback/pos-desktop.sqlite3")
+    );
+
+    match prev_db {
+        Some(v) => std::env::set_var("POS_DESKTOP_DB_PATH", v),
+        None => std::env::remove_var("POS_DESKTOP_DB_PATH"),
+    }
+    match prev_dir {
+        Some(v) => std::env::set_var("POS_DESKTOP_DATA_DIR", v),
+        None => std::env::remove_var("POS_DESKTOP_DATA_DIR"),
+    }
+}
+
+#[test]
+fn test_opening_migrated_db_without_app_settings_keeps_migrated_store() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("migrated_master.sqlite3");
+    let migrated_store_id = Uuid::new_v4().to_string();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        pos_core::db::sqlite::apply_migrations(&conn).unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO stores (id, code, name, role, is_active, created_at, updated_at)
+             VALUES (?1, 'master', 'Boutique Migrada', 'master', 1, ?2, ?2)",
+            params![migrated_store_id, now],
+        )
+        .unwrap();
+    }
+
+    let state = AppState::open(&db_path).unwrap();
+    let status = get_store_status_headless(&state).unwrap();
+    assert_eq!(status.store_id, migrated_store_id);
+    assert_eq!(status.store_name, "Boutique Migrada");
+    assert_eq!(status.role, "master");
+
+    let stores = list_stores_headless(&state).unwrap();
+    assert_eq!(stores.len(), 1);
+    assert_eq!(stores[0].id, migrated_store_id);
+}
+
+#[test]
+fn test_import_profile_reuses_migrated_store_by_code_and_applies_printer_config() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("migrated_with_stock.sqlite3");
+    let migrated_store_id = Uuid::new_v4().to_string();
+    let prod_id = Uuid::new_v4().to_string();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        pos_core::db::sqlite::apply_migrations(&conn).unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO stores (id, code, name, role, is_active, created_at, updated_at)
+             VALUES (?1, 'master', 'Matriz Legacy', 'master', 1, ?2, ?2)",
+            params![migrated_store_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO products (id, sku, barcode, name, size, color, price_cents, cost_cents, price_updated_at, price_updated_by_store_id, is_active, created_at, updated_at)
+             VALUES (?1, 'SKU-MIG', '750MIG01', 'Vestido Migrado', 'M', 'Rojo', 45000, 20000, ?3, ?2, 1, ?3, ?3)",
+            params![prod_id, migrated_store_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO store_inventory (store_id, product_id, quantity, min_stock, updated_at)
+             VALUES (?1, ?2, 12, 2, ?3)",
+            params![migrated_store_id, prod_id, now],
+        )
+        .unwrap();
+    }
+
+    let state = AppState::open(&db_path).unwrap();
+    let sk = generate_signing_keypair();
+    let mut printer_cfg = sample_printer_profile();
+    printer_cfg.printer_name_or_port = "COM3".to_string();
+    printer_cfg.drawer_kick = DrawerKickConfig {
+        pin: 0,
+        t1_pulse: 25,
+        t2_pulse: 250,
+        custom_hex: None,
+    };
+
+    let profile = StoreProfile {
+        profile_version: 1,
+        store_id: Uuid::new_v4(), // Different UUID from migrated store
+        store_code: "master".to_string(),
+        store_name: "Matriz Portable".to_string(),
+        store_role: StoreRole::Master,
+        master_api_url: "".to_string(),
+        printer_config: printer_cfg,
+        scanner_config: sample_scanner_profile(),
+        issued_at: Utc::now(),
+    };
+    let signed = SignedStoreProfile::sign(profile, &sk).unwrap();
+    let vk = signed.public_key_hex.clone();
+    let json = serde_json::to_string(&signed).unwrap();
+
+    let status = import_store_profile_headless(&state, json, Some(vk)).unwrap();
+    assert_eq!(status.store_id, migrated_store_id);
+    assert_eq!(status.store_name, "Matriz Portable");
+    assert_eq!(status.server_url, "");
+    assert_eq!(status.printer_name, "COM3");
+    assert!(status.cash_drawer_enabled);
+
+    let stores = list_stores_headless(&state).unwrap();
+    assert_eq!(stores.len(), 1);
+    assert_eq!(stores[0].id, migrated_store_id);
+
+    // Migrated product and inventory remain visible under the reused store ID
+    let inv = list_inventory_headless(&state, None, None).unwrap();
+    let item = inv.iter().find(|i| i.id == prod_id).unwrap();
+    assert_eq!(item.stock_qty, 12);
+
+    // Serial port persisted for COM3, and empty custom_hex / zero pulses disable cash drawer
+    {
+        let conn = state.conn().unwrap();
+        let loaded = load_printer_config(&conn).unwrap();
+        assert_eq!(loaded.printer_name, "COM3");
+        assert_eq!(loaded.serial_port.as_deref(), Some("COM3"));
+        assert!(loaded.cash_drawer_enabled);
+        assert_eq!(
+            get_setting(&conn, "printer_serial_port").unwrap().as_deref(),
+            Some("COM3")
+        );
+    }
+
+    let mut disabled_printer_cfg = sample_printer_profile();
+    disabled_printer_cfg.printer_name_or_port = "EPSON TM-T20III".to_string();
+    disabled_printer_cfg.drawer_kick = DrawerKickConfig {
+        pin: 0,
+        t1_pulse: 0,
+        t2_pulse: 0,
+        custom_hex: Some("".to_string()),
+    };
+    let profile2 = StoreProfile {
+        profile_version: 1,
+        store_id: Uuid::new_v4(),
+        store_code: "MASTER".to_string(),
+        store_name: "Matriz Portable".to_string(),
+        store_role: StoreRole::Master,
+        master_api_url: "".to_string(),
+        printer_config: disabled_printer_cfg,
+        scanner_config: sample_scanner_profile(),
+        issued_at: Utc::now(),
+    };
+    let signed2 = SignedStoreProfile::sign(profile2, &sk).unwrap();
+    let vk2 = signed2.public_key_hex.clone();
+    let status2 = import_store_profile_headless(
+        &state,
+        serde_json::to_string(&signed2).unwrap(),
+        Some(vk2),
+    )
+    .unwrap();
+    assert_eq!(status2.store_id, migrated_store_id);
+    assert_eq!(status2.printer_name, "EPSON TM-T20III");
+    assert!(!status2.cash_drawer_enabled);
+
+    let conn = state.conn().unwrap();
+    assert_eq!(
+        get_setting(&conn, "printer_serial_port").unwrap().as_deref(),
+        Some("")
+    );
+}
+
+fn encode_base64_for_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[b2 & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[test]
+fn test_decode_base64_valid_whitespace_and_invalid() {
+    assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+    assert_eq!(decode_base64("SGVs\n bG8h\r\n").unwrap(), b"Hello!");
+    assert_eq!(decode_base64("YQ==").unwrap(), b"a");
+    assert!(decode_base64("").is_err());
+    assert!(decode_base64("abc").is_err());
+    assert!(decode_base64("SGVs*G8=").is_err());
+    assert!(decode_base64("=GVsbG8=").is_err());
+}
+
+#[test]
+fn test_import_store_profile_preserves_existing_master_url_when_empty() {
+    let state = AppState::open_in_memory().unwrap();
+    {
+        let conn = state.conn().unwrap();
+        set_setting(&conn, "server_url", "https://100.64.0.10:8443").unwrap();
+    }
+
+    let sk = generate_signing_keypair();
+    let profile = StoreProfile {
+        profile_version: 1,
+        store_id: Uuid::new_v4(),
+        store_code: "SAT-01".to_string(),
+        store_name: "Sucursal Preserva URL".to_string(),
+        store_role: StoreRole::Satellite,
+        master_api_url: "   ".to_string(),
+        printer_config: sample_printer_profile(),
+        scanner_config: sample_scanner_profile(),
+        issued_at: Utc::now(),
+    };
+    let signed = SignedStoreProfile::sign(profile, &sk).unwrap();
+    let status = import_store_profile_headless(
+        &state,
+        serde_json::to_string(&signed).unwrap(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(status.server_url, "https://100.64.0.10:8443");
+}
+
+#[test]
+fn test_import_seed_database_swaps_creates_backup_and_rejects_invalid() {
+    let mem_state = AppState::open_in_memory().unwrap();
+    let mem_err = import_seed_database_headless(&mem_state, "U1FMaXRl".to_string()).unwrap_err();
+    assert!(mem_err.contains("in-memory"));
+
+    let dir = tempdir().unwrap();
+    let live_db = dir.path().join("live.sqlite3");
+    let state = AppState::open(&live_db).unwrap();
+    assert!(get_store_status_headless(&state).unwrap().is_default_empty_db);
+
+    // Reject non-SQLite bytes
+    assert!(
+        import_seed_database_headless(&state, encode_base64_for_test(b"not a sqlite file"))
+            .is_err()
+    );
+
+    // Reject SQLite DB missing required tables
+    let empty_sqlite_path = dir.path().join("empty_schema.sqlite3");
+    {
+        let conn = Connection::open(&empty_sqlite_path).unwrap();
+        conn.execute("CREATE TABLE dummy (id INTEGER PRIMARY KEY)", [])
+            .unwrap();
+    }
+    let empty_bytes = std::fs::read(&empty_sqlite_path).unwrap();
+    assert!(
+        import_seed_database_headless(&state, encode_base64_for_test(&empty_bytes)).is_err()
+    );
+
+    // Build valid seed SQLite DB
+    let seed_db_path = dir.path().join("seed_source.sqlite3");
+    let seed_store_id = Uuid::new_v4().to_string();
+    let seed_prod_id = Uuid::new_v4().to_string();
+    {
+        let conn = Connection::open(&seed_db_path).unwrap();
+        pos_core::db::sqlite::apply_migrations(&conn).unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO stores (id, code, name, role, is_active, created_at, updated_at)
+             VALUES (?1, 'SEED-01', 'Tienda Semilla', 'master', 1, ?2, ?2)",
+            params![seed_store_id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO products (id, sku, barcode, name, size, color, price_cents, cost_cents, price_updated_at, price_updated_by_store_id, is_active, created_at, updated_at)
+             VALUES (?1, 'SKU-SEED', '750SEED1', 'Blusa Semilla', 'M', 'Blanco', 35000, 15000, ?3, ?2, 1, ?3, ?3)",
+            params![seed_prod_id, seed_store_id, now],
+        )
+        .unwrap();
+    }
+    let seed_bytes = std::fs::read(&seed_db_path).unwrap();
+    let status =
+        import_seed_database_headless(&state, encode_base64_for_test(&seed_bytes)).unwrap();
+
+    assert_eq!(status.store_id, seed_store_id);
+    assert_eq!(status.store_name, "Tienda Semilla");
+    assert!(!status.is_default_empty_db);
+
+    let backups: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("live.sqlite3.bak-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+
+    let products = search_products_headless(&state, "750SEED1".to_string(), None).unwrap();
+    assert_eq!(products.len(), 1);
+    assert_eq!(products[0].id, seed_prod_id);
+}
+
+#[test]
+fn test_import_store_credentials_match_and_rejects_mismatch_or_empty() {
+    let state = AppState::open_in_memory().unwrap();
+    let sk = generate_signing_keypair();
+    let store_id = Uuid::new_v4();
+    let profile = StoreProfile {
+        profile_version: 1,
+        store_id,
+        store_code: "NORTE-01".to_string(),
+        store_name: "Sucursal Norte".to_string(),
+        store_role: StoreRole::Satellite,
+        master_api_url: "https://100.64.0.1:8443".to_string(),
+        printer_config: sample_printer_profile(),
+        scanner_config: sample_scanner_profile(),
+        issued_at: Utc::now(),
+    };
+    let signed = SignedStoreProfile::sign(profile, &sk).unwrap();
+    import_store_profile_headless(&state, serde_json::to_string(&signed).unwrap(), None).unwrap();
+
+    // Reject empty bearer_token
+    let empty_token_json = serde_json::json!({
+        "store_id": store_id,
+        "store_code": "NORTE-01",
+        "master_api_url": "https://100.64.0.2:8443",
+        "bearer_token": "   "
+    })
+    .to_string();
+    assert!(import_store_credentials_headless(&state, empty_token_json).is_err());
+
+    // Reject mismatched store_id and store_code
+    let mismatch_json = serde_json::json!({
+        "store_id": Uuid::new_v4(),
+        "store_code": "OTRA",
+        "master_api_url": "https://100.64.0.2:8443",
+        "bearer_token": "tok-abc"
+    })
+    .to_string();
+    assert!(import_store_credentials_headless(&state, mismatch_json).is_err());
+
+    // Valid credentials import
+    let valid_json = serde_json::json!({
+        "store_id": store_id,
+        "store_code": "NORTE-01",
+        "master_api_url": "https://100.64.0.9:8443",
+        "bearer_token": "tok-secret-123"
+    })
+    .to_string();
+    let status = import_store_credentials_headless(&state, valid_json).unwrap();
+    assert!(status.has_sync_token);
+    assert_eq!(status.server_url, "https://100.64.0.9:8443");
+    let conn = state.conn().unwrap();
+    assert_eq!(
+        get_setting(&conn, "sync_token").unwrap().as_deref(),
+        Some("tok-secret-123")
+    );
+}
+
+#[test]
+fn test_update_sync_config_and_supervisor_pin_and_status_flags() {
+    let state = AppState::open_in_memory().unwrap();
+    let initial = get_store_status_headless(&state).unwrap();
+    assert_eq!(initial.store_id, DEFAULT_STORE_ID);
+    assert!(initial.is_default_empty_db);
+    assert!(!initial.has_sync_token);
+
+    // Sync config: set URL + token, then update URL while preserving token
+    let s1 = update_sync_config_headless(
+        &state,
+        " https://100.64.0.5:8443 ".to_string(),
+        Some("tok-1".to_string()),
+    )
+    .unwrap();
+    assert_eq!(s1.server_url, "https://100.64.0.5:8443");
+    assert!(s1.has_sync_token);
+
+    let s2 = update_sync_config_headless(&state, "https://100.64.0.6:8443".to_string(), None)
+        .unwrap();
+    assert_eq!(s2.server_url, "https://100.64.0.6:8443");
+    assert!(s2.has_sync_token);
+    {
+        let conn = state.conn().unwrap();
+        assert_eq!(get_setting(&conn, "sync_token").unwrap().as_deref(), Some("tok-1"));
+    }
+
+    // Supervisor PIN: wrong current pin, too-short new pin, valid update + verify
+    assert!(
+        update_supervisor_pin_headless(
+            &state,
+            "0000".to_string(),
+            "9876".to_string(),
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        update_supervisor_pin_headless(
+            &state,
+            DEFAULT_SUPERVISOR_PIN.to_string(),
+            "123".to_string(),
+            None,
+        )
+        .is_err()
+    );
+    update_supervisor_pin_headless(
+        &state,
+        DEFAULT_SUPERVISOR_PIN.to_string(),
+        "9876".to_string(),
+        Some("Gerente Sur".to_string()),
+    )
+    .unwrap();
+
+    assert!(
+        !verify_exchange_pin_headless(&state, DEFAULT_SUPERVISOR_PIN.to_string())
+            .unwrap()
+            .valid
+    );
+    let verified = verify_exchange_pin_headless(&state, "9876".to_string()).unwrap();
+    assert!(verified.valid);
+    assert_eq!(verified.supervisor_name.as_deref(), Some("Gerente Sur"));
+
+    // Adding a product clears is_default_empty_db
+    seed_product(&state, "SKU-FLAG", "Prenda Flag", 10000, 1);
+    assert!(!get_store_status_headless(&state).unwrap().is_default_empty_db);
+}

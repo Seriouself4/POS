@@ -1,0 +1,1673 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="latte">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>POS Desktop — Comparador de Paletas Low-Glare</title>
+  <style>
+    /* =====================================================================
+       PALETTE TOKENS — ZERO PURE #FFFFFF ON PANELS, TABLES, MODALS, INPUTS
+       ===================================================================== */
+    :root,
+    [data-theme="latte"] {
+      --theme-name: "Catppuccin Latte";
+      --bg-app: #dce0e8;
+      --bg-surface: #e6e9ef;
+      --bg-panel: #eff1f5;
+      --bg-input: #f4f6fa;
+      --bg-header: #303446;
+      --bg-header-sub: #414559;
+      --bg-header-border: #232634;
+      --text-on-dark: #eff1f5;
+      --text-on-dark-muted: #c6d0f5;
+      --text-primary: #2e3142;
+      --text-muted: #5c5f77;
+      --border: #bcc0cc;
+      --border-strong: #9ca0b0;
+      --accent-blue: #1e56d9;
+      --accent-blue-hover: #1744b0;
+      --accent-green: #15803d;
+      --accent-green-hover: #116630;
+      --accent-amber: #b45309;
+      --accent-red: #be123c;
+      --accent-red-hover: #9f0f32;
+      --nav-action-bg: #264d9e;
+      --nav-action-border: #5a85e6;
+      --bg-btn: #e6e9ef;
+      --bg-btn-hover: #d4d9e4;
+      --bg-row-alt: #e6e9ef;
+      --bg-row-selected: #d5e2f7;
+      --bg-cant: #d7efe0;
+      --text-cant: #14532d;
+      --bg-warning: #f7ebd2;
+      --border-warning: #c97a16;
+      --text-warning: #713f12;
+      --bg-danger: #f6dce0;
+      --border-danger: #c63651;
+      --text-danger: #881337;
+      --bg-success: #d7efe0;
+      --border-success: #15803d;
+      --text-success: #14532d;
+      --badge-master: #15803d;
+      --badge-satellite: #1e56d9;
+    }
+
+    [data-theme="dawn"] {
+      --theme-name: "Rosé Pine Dawn";
+      --bg-app: #eae1d6;
+      --bg-surface: #f2e9e1;
+      --bg-panel: #faf4ed;
+      --bg-input: #f7f0e8;
+      --bg-header: #393552;
+      --bg-header-sub: #4a4566;
+      --bg-header-border: #2a273f;
+      --text-on-dark: #faf4ed;
+      --text-on-dark-muted: #e0def4;
+      --text-primary: #3b3752;
+      --text-muted: #6e6a86;
+      --border: #cfc5ba;
+      --border-strong: #b5a99c;
+      --accent-blue: #286983;
+      --accent-blue-hover: #1e5368;
+      --accent-green: #2b7a78;
+      --accent-green-hover: #21615f;
+      --accent-amber: #b36b12;
+      --accent-red: #b44564;
+      --accent-red-hover: #963651;
+      --nav-action-bg: #286983;
+      --nav-action-border: #56949f;
+      --bg-btn: #f2e9e1;
+      --bg-btn-hover: #e4d8cc;
+      --bg-row-alt: #f2e9e1;
+      --bg-row-selected: #dde8ec;
+      --bg-cant: #dcece9;
+      --text-cant: #1e5453;
+      --bg-warning: #f5e6cf;
+      --border-warning: #b36b12;
+      --text-warning: #6b3f08;
+      --bg-danger: #f5dce3;
+      --border-danger: #b44564;
+      --text-danger: #7a263e;
+      --bg-success: #dcece9;
+      --border-success: #2b7a78;
+      --text-success: #1b4f4e;
+      --badge-master: #2b7a78;
+      --badge-satellite: #286983;
+    }
+
+    [data-theme="stone"] {
+      --theme-name: "Tailwind / Radix Warm Stone";
+      --bg-app: #e7e5e4;
+      --bg-surface: #efeeec;
+      --bg-panel: #f5f5f4;
+      --bg-input: #fafaf9;
+      --bg-header: #292524;
+      --bg-header-sub: #44403c;
+      --bg-header-border: #1c1917;
+      --text-on-dark: #fafaf9;
+      --text-on-dark-muted: #d6d3d1;
+      --text-primary: #1c1917;
+      --text-muted: #57534e;
+      --border: #c7c2be;
+      --border-strong: #a8a29e;
+      --accent-blue: #1d4ed8;
+      --accent-blue-hover: #1e40af;
+      --accent-green: #15803d;
+      --accent-green-hover: #166534;
+      --accent-amber: #b45309;
+      --accent-red: #b91c1c;
+      --accent-red-hover: #991b1b;
+      --nav-action-bg: #1e40af;
+      --nav-action-border: #60a5fa;
+      --bg-btn: #efeeec;
+      --bg-btn-hover: #dfdcd9;
+      --bg-row-alt: #efeeec;
+      --bg-row-selected: #dbe7fb;
+      --bg-cant: #d9f0e1;
+      --text-cant: #14532d;
+      --bg-warning: #f6ebd1;
+      --border-warning: #b45309;
+      --text-warning: #78350f;
+      --bg-danger: #f5dcdc;
+      --border-danger: #b91c1c;
+      --text-danger: #7f1d1d;
+      --bg-success: #d9f0e1;
+      --border-success: #15803d;
+      --text-success: #14532d;
+      --badge-master: #15803d;
+      --badge-satellite: #1d4ed8;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      font-size: 13px;
+      color: var(--text-primary);
+      background: var(--bg-app);
+      transition: background-color 140ms ease, color 140ms ease;
+    }
+
+    /* =====================================================================
+       STICKY THEME SWITCHER BAR (META PREVIEW CONTROLS)
+       ===================================================================== */
+    .switcher-bar {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      background: #18181b;
+      color: #f4f4f5;
+      border-bottom: 2px solid #3f3f46;
+      padding: 8px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+    }
+
+    .switcher-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .switcher-title {
+      font-weight: 700;
+      letter-spacing: 0.2px;
+      color: #e4e4e7;
+      margin-right: 4px;
+    }
+
+    .theme-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 4px;
+      border: 1px solid #52525b;
+      background: #27272a;
+      color: #e4e4e7;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .theme-pill:hover {
+      background: #3f3f46;
+    }
+
+    .theme-pill.active {
+      background: #e4e4e7;
+      color: #18181b;
+      border-color: #f4f4f5;
+    }
+
+    .theme-pill kbd {
+      background: rgba(0, 0, 0, 0.22);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      border-radius: 3px;
+      padding: 0 4px;
+      font-family: monospace;
+      font-size: 11px;
+    }
+
+    .theme-pill.active kbd {
+      background: #d4d4d8;
+      border-color: #a1a1aa;
+      color: #18181b;
+    }
+
+    .swatch-dot {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.45);
+      display: inline-block;
+    }
+
+    .meta-btn {
+      padding: 5px 9px;
+      border-radius: 4px;
+      border: 1px solid #52525b;
+      background: #27272a;
+      color: #f4f4f5;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .meta-btn:hover {
+      background: #3f3f46;
+    }
+
+    .meta-btn.active {
+      background: #2563eb;
+      border-color: #60a5fa;
+      color: #f8fafc;
+    }
+
+    /* =====================================================================
+       POS DESKTOP SHELL (FAITHFUL TO apps/pos-desktop/src/styles.css)
+       ===================================================================== */
+    .preview-stage {
+      padding: 12px;
+      max-width: 1440px;
+      margin: 0 auto;
+    }
+
+    .pos-window {
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      overflow: hidden;
+      background: var(--bg-app);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+    }
+
+    .pos-topbar {
+      background: var(--bg-header);
+      color: var(--text-on-dark);
+      padding: 6px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .pos-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .pos-brand h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+    }
+
+    .role-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 3px;
+      text-transform: uppercase;
+      color: var(--text-on-dark);
+      cursor: pointer;
+      border: none;
+    }
+
+    .role-badge.master {
+      background: var(--badge-master);
+    }
+
+    .role-badge.satellite {
+      background: var(--badge-satellite);
+    }
+
+    .pos-status-strip {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--text-on-dark-muted);
+    }
+
+    .pos-nav {
+      background: var(--bg-header-sub);
+      padding: 4px 8px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      border-bottom: 2px solid var(--bg-header-border);
+    }
+
+    .nav-btn {
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      background: rgba(255, 255, 255, 0.08);
+      color: var(--text-on-dark);
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 3px;
+      cursor: pointer;
+    }
+
+    .nav-btn:hover {
+      background: rgba(255, 255, 255, 0.16);
+    }
+
+    .nav-btn.active {
+      background: var(--bg-panel);
+      color: var(--bg-header);
+      border-color: var(--bg-panel);
+    }
+
+    .nav-btn.action {
+      background: var(--nav-action-bg);
+      border-color: var(--nav-action-border);
+    }
+
+    .nav-btn.cobrar {
+      background: var(--accent-green);
+      border-color: rgba(255, 255, 255, 0.38);
+      margin-left: auto;
+    }
+
+    /* Banners */
+    .overdue-banner {
+      background: var(--bg-danger);
+      border-bottom: 2px solid var(--border-danger);
+      color: var(--text-danger);
+      padding: 6px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-weight: 600;
+    }
+
+    .overdue-banner button {
+      background: var(--accent-red);
+      color: var(--text-on-dark);
+      border: none;
+      border-radius: 3px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .pos-main {
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .notices-stack {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .notice-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 4px;
+      font-weight: 600;
+      font-size: 12px;
+    }
+
+    .notice-error {
+      background: var(--bg-danger);
+      border: 1px solid var(--border-danger);
+      color: var(--text-danger);
+    }
+
+    .notice-success {
+      background: var(--bg-success);
+      border: 1px solid var(--border-success);
+      color: var(--text-success);
+    }
+
+    .notice-readonly {
+      background: var(--bg-warning);
+      border: 1px solid var(--border-warning);
+      color: var(--text-warning);
+      padding: 7px 10px;
+      border-radius: 4px;
+      font-weight: 600;
+      font-size: 12px;
+    }
+
+    .notice-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      opacity: 0.85;
+    }
+
+    .notice-dismiss {
+      background: transparent;
+      border: 1px solid currentColor;
+      color: inherit;
+      border-radius: 3px;
+      padding: 1px 6px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    /* Panels & Controls */
+    .panel {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 10px;
+    }
+
+    .panel-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .panel-header h2 {
+      margin: 0;
+      font-size: 15px;
+      color: var(--bg-header);
+    }
+
+    .muted {
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    input[type="text"],
+    input[type="number"],
+    input[type="date"],
+    select {
+      border: 1px solid var(--border-strong);
+      border-radius: 3px;
+      padding: 5px 8px;
+      font-size: 13px;
+      font-family: inherit;
+      background: var(--bg-input);
+      color: var(--text-primary);
+    }
+
+    input:focus,
+    select:focus {
+      outline: 2px solid var(--accent-blue);
+      outline-offset: -1px;
+    }
+
+    .btn {
+      border: 1px solid var(--border-strong);
+      background: var(--bg-btn);
+      color: var(--text-primary);
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 3px;
+      cursor: pointer;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--bg-btn-hover);
+    }
+
+    .btn-primary {
+      background: var(--accent-blue);
+      border-color: var(--accent-blue-hover);
+      color: var(--text-on-dark);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--accent-blue-hover);
+    }
+
+    .btn-success {
+      background: var(--accent-green);
+      border-color: var(--accent-green-hover);
+      color: var(--text-on-dark);
+    }
+
+    .btn-success:hover:not(:disabled) {
+      background: var(--accent-green-hover);
+    }
+
+    .btn-danger {
+      background: var(--accent-red);
+      border-color: var(--accent-red-hover);
+      color: var(--text-on-dark);
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: var(--accent-red-hover);
+    }
+
+    /* Aligned Ventas Toolbar & Grid */
+    .sales-toolbar {
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .sales-toolbar-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .sales-toolbar-left input[type="text"] {
+      flex: 1;
+      min-width: 190px;
+    }
+
+    .sales-toolbar-right {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .sales-grid {
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 10px;
+      align-items: stretch;
+    }
+
+    /* Tables */
+    .pos-table-wrap {
+      overflow: auto;
+      border: 1px solid var(--border);
+      background: var(--bg-panel);
+      border-radius: 3px;
+    }
+
+    table.pos-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-variant-numeric: tabular-nums;
+    }
+
+    table.pos-table th {
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      text-align: left;
+      padding: 6px 8px;
+      font-size: 12px;
+      font-weight: 700;
+      border-bottom: 1px solid var(--border-strong);
+    }
+
+    table.pos-table td {
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    table.pos-table tbody tr:nth-child(even) {
+      background: var(--bg-row-alt);
+    }
+
+    table.pos-table tbody tr.selected {
+      background: var(--bg-row-selected);
+    }
+
+    table.pos-table td.cant-col {
+      background: var(--bg-cant);
+      color: var(--text-cant);
+      font-weight: 700;
+      text-align: center;
+    }
+
+    .num {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .stock-pair {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .stock-badge {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      color: var(--text-primary);
+      padding: 1px 6px;
+      border-radius: 3px;
+      font-weight: 600;
+    }
+
+    .apartados-badge {
+      background: var(--bg-warning);
+      border: 1px solid var(--border-warning);
+      color: var(--text-warning);
+      padding: 1px 6px;
+      border-radius: 3px;
+      font-weight: 600;
+    }
+
+    .sales-total-box {
+      margin-top: 10px;
+      background: var(--bg-surface);
+      border: 2px solid var(--bg-header);
+      border-radius: 4px;
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .sales-total-label {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-muted);
+      letter-spacing: 0.4px;
+    }
+
+    .sales-total-amount {
+      font-size: 30px;
+      font-weight: 800;
+      color: var(--accent-blue);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Secondary Mini Strip: Productos Cross-Store Stock + Corte KPIs */
+    .secondary-strip {
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 10px;
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+    }
+
+    .kpi-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px 10px;
+    }
+
+    .kpi-card.highlight {
+      border-color: var(--accent-blue);
+      background: var(--bg-row-selected);
+    }
+
+    .kpi-label {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+
+    .kpi-value {
+      font-size: 16px;
+      font-weight: 700;
+      margin-top: 3px;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Footer */
+    .pos-footer {
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border-strong);
+      padding: 5px 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 11px;
+      color: var(--text-primary);
+    }
+
+    .hotkey-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .hotkey-chip kbd {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-strong);
+      border-radius: 2px;
+      padding: 1px 4px;
+      font-family: monospace;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    /* Modal Preview */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(20, 22, 30, 0.52);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 200;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    .modal-card {
+      background: var(--bg-panel);
+      border: 2px solid var(--bg-header);
+      border-radius: 4px;
+      width: 100%;
+      max-width: 560px;
+      max-height: 90vh;
+      overflow: auto;
+      padding: 14px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.28);
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .field label {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-muted);
+    }
+
+    .payment-methods-bar {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
+    .method-btn {
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      padding: 7px 6px;
+      border-radius: 3px;
+      font-weight: 700;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .method-btn.active {
+      background: var(--accent-blue);
+      border-color: var(--accent-blue-hover);
+      color: var(--text-on-dark);
+    }
+
+    .legs-list {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px;
+      margin: 10px 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .leg-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      padding-bottom: 4px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .leg-item:last-child {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+
+    /* Comparison View (All 3 Themes Side by Side) */
+    .compare-grid {
+      display: none;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .compare-grid.open {
+      display: grid;
+    }
+
+    .compare-card {
+      border: 2px solid var(--border-strong);
+      border-radius: 6px;
+      overflow: hidden;
+      background: var(--bg-app);
+      color: var(--text-primary);
+      cursor: pointer;
+      transition: transform 120ms ease;
+    }
+
+    .compare-card:hover {
+      transform: translateY(-2px);
+    }
+
+    .compare-card-body {
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    /* Swatch Legend */
+    .swatch-legend {
+      margin-top: 12px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 10px 12px;
+    }
+
+    .swatch-legend-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .swatch-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(158px, 1fr));
+      gap: 8px;
+    }
+
+    .swatch-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 5px 7px;
+      font-size: 11px;
+    }
+
+    .swatch-chip {
+      width: 24px;
+      height: 24px;
+      border-radius: 3px;
+      border: 1px solid var(--border-strong);
+      flex-shrink: 0;
+    }
+
+    .swatch-meta {
+      display: flex;
+      flex-direction: column;
+      line-height: 1.25;
+    }
+
+    .swatch-meta code {
+      font-family: monospace;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    @media (max-width: 1024px) {
+      .sales-toolbar,
+      .sales-grid,
+      .secondary-strip,
+      .notices-stack,
+      .compare-grid {
+        grid-template-columns: 1fr;
+      }
+      .kpi-grid {
+        grid-template-columns: repeat(2, 1fr);
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- Sticky Theme Switcher Bar -->
+  <header class="switcher-bar">
+    <div class="switcher-group">
+      <span class="switcher-title">Paleta Low-Glare (0% #ffffff):</span>
+      <button type="button" class="theme-pill active" data-select-theme="latte">
+        <span class="swatch-dot" style="background:#eff1f5"></span>
+        <span>Catppuccin Latte</span>
+        <kbd>1</kbd>
+      </button>
+      <button type="button" class="theme-pill" data-select-theme="dawn">
+        <span class="swatch-dot" style="background:#faf4ed"></span>
+        <span>Rosé Pine Dawn</span>
+        <kbd>2</kbd>
+      </button>
+      <button type="button" class="theme-pill" data-select-theme="stone">
+        <span class="swatch-dot" style="background:#f5f5f4"></span>
+        <span>Tailwind / Radix Warm Stone</span>
+        <kbd>3</kbd>
+      </button>
+    </div>
+
+    <div class="switcher-group">
+      <button type="button" class="meta-btn" id="btn-compare">Comparar 3 paletas (C)</button>
+      <button type="button" class="meta-btn" id="btn-toggle-role">Rol: Master / Satélite</button>
+      <button type="button" class="meta-btn" id="btn-open-cobro">Abrir Modal Cobro (F12)</button>
+    </div>
+  </header>
+
+  <main class="preview-stage">
+    <!-- Optional Side-by-Side Comparison Strip -->
+    <section id="compare-grid" class="compare-grid" aria-label="Comparación de 3 paletas">
+      <article class="compare-card" data-theme="latte" data-pick-theme="latte">
+        <div class="pos-topbar">
+          <div class="pos-brand"><strong>1. Catppuccin Latte</strong></div>
+          <span class="role-badge master">Master</span>
+        </div>
+        <div class="pos-nav">
+          <span class="nav-btn active">F1 Venta</span>
+          <span class="nav-btn">F2 Clientes</span>
+          <span class="nav-btn">F3 Productos</span>
+          <span class="nav-btn cobrar">F12 Cobrar</span>
+        </div>
+        <div class="compare-card-body">
+          <div class="notice-banner notice-error"><span>No hay ticket reciente para reimprimir.</span></div>
+          <div class="panel">
+            <div class="panel-header"><h2>Ticket de Venta Actual</h2><span class="muted">Cool soft neutral</span></div>
+            <div class="pos-table-wrap">
+              <table class="pos-table">
+                <thead><tr><th>Prenda</th><th>Cant.</th><th class="num">Total</th></tr></thead>
+                <tbody>
+                  <tr class="selected"><td>Blusa Lino Arena M</td><td class="cant-col">2</td><td class="num">$690.00</td></tr>
+                  <tr><td>Pantalón Gabardina 30</td><td class="cant-col">1</td><td class="num">$555.00</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="sales-total-box">
+              <span class="sales-total-label">TOTAL A PAGAR</span>
+              <span class="sales-total-amount" style="font-size:22px">$1,245.00</span>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <article class="compare-card" data-theme="dawn" data-pick-theme="dawn">
+        <div class="pos-topbar">
+          <div class="pos-brand"><strong>2. Rosé Pine Dawn</strong></div>
+          <span class="role-badge master">Master</span>
+        </div>
+        <div class="pos-nav">
+          <span class="nav-btn active">F1 Venta</span>
+          <span class="nav-btn">F2 Clientes</span>
+          <span class="nav-btn">F3 Productos</span>
+          <span class="nav-btn cobrar">F12 Cobrar</span>
+        </div>
+        <div class="compare-card-body">
+          <div class="notice-banner notice-error"><span>No hay ticket reciente para reimprimir.</span></div>
+          <div class="panel">
+            <div class="panel-header"><h2>Ticket de Venta Actual</h2><span class="muted">Warm paper &amp; soft plum</span></div>
+            <div class="pos-table-wrap">
+              <table class="pos-table">
+                <thead><tr><th>Prenda</th><th>Cant.</th><th class="num">Total</th></tr></thead>
+                <tbody>
+                  <tr class="selected"><td>Blusa Lino Arena M</td><td class="cant-col">2</td><td class="num">$690.00</td></tr>
+                  <tr><td>Pantalón Gabardina 30</td><td class="cant-col">1</td><td class="num">$555.00</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="sales-total-box">
+              <span class="sales-total-label">TOTAL A PAGAR</span>
+              <span class="sales-total-amount" style="font-size:22px">$1,245.00</span>
+            </div>
+          </div>
+        </div>
+      </article>
+
+      <article class="compare-card" data-theme="stone" data-pick-theme="stone">
+        <div class="pos-topbar">
+          <div class="pos-brand"><strong>3. Tailwind / Radix Warm Stone</strong></div>
+          <span class="role-badge master">Master</span>
+        </div>
+        <div class="pos-nav">
+          <span class="nav-btn active">F1 Venta</span>
+          <span class="nav-btn">F2 Clientes</span>
+          <span class="nav-btn">F3 Productos</span>
+          <span class="nav-btn cobrar">F12 Cobrar</span>
+        </div>
+        <div class="compare-card-body">
+          <div class="notice-banner notice-error"><span>No hay ticket reciente para reimprimir.</span></div>
+          <div class="panel">
+            <div class="panel-header"><h2>Ticket de Venta Actual</h2><span class="muted">Ergonomic warm stone</span></div>
+            <div class="pos-table-wrap">
+              <table class="pos-table">
+                <thead><tr><th>Prenda</th><th>Cant.</th><th class="num">Total</th></tr></thead>
+                <tbody>
+                  <tr class="selected"><td>Blusa Lino Arena M</td><td class="cant-col">2</td><td class="num">$690.00</td></tr>
+                  <tr><td>Pantalón Gabardina 30</td><td class="cant-col">1</td><td class="num">$555.00</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="sales-total-box">
+              <span class="sales-total-label">TOTAL A PAGAR</span>
+              <span class="sales-total-amount" style="font-size:22px">$1,245.00</span>
+            </div>
+          </div>
+        </div>
+      </article>
+    </section>
+
+    <!-- Full-Size Interactive POS Desktop Preview -->
+    <section class="pos-window" aria-label="Vista previa POS Desktop">
+      <!-- Topbar -->
+      <div class="pos-topbar">
+        <div class="pos-brand">
+          <h1>Boutique POS — Sucursal Centro</h1>
+          <button type="button" id="role-badge" class="role-badge master" title="Clic para alternar Master / Satélite">MASTER</button>
+        </div>
+        <div class="pos-status-strip">
+          <span>Caja: <strong>María López</strong></span>
+          <span>Sync: <strong>En línea (0 pendientes)</strong></span>
+          <span>Impresora: <strong>Térmica 80mm</strong></span>
+        </div>
+      </div>
+
+      <!-- Refined 6-Tab Nav Bar + Right Actions -->
+      <nav class="pos-nav" aria-label="Navegación principal POS">
+        <button type="button" class="nav-btn active">F1 Venta</button>
+        <button type="button" class="nav-btn">F2 Clientes</button>
+        <button type="button" class="nav-btn">F3 Productos</button>
+        <button type="button" class="nav-btn">F4 Inventario</button>
+        <button type="button" class="nav-btn">F6 Corte</button>
+        <button type="button" class="nav-btn">F8 Config</button>
+        <button type="button" class="nav-btn action">F9 Cambio</button>
+        <button type="button" class="nav-btn action">F11 Cajón</button>
+        <button type="button" class="nav-btn cobrar" id="nav-cobrar">F12 Cobrar</button>
+      </nav>
+
+      <!-- Overdue >60d Layaway Banner -->
+      <div class="overdue-banner">
+        <span>⚠ 2 apartados vencidos (&gt;60 días) requieren seguimiento de cliente.</span>
+        <button type="button">Ver en F2 Clientes</button>
+      </div>
+
+      <div class="pos-main">
+        <!-- Sample Notices (5s auto-dismiss error + success) -->
+        <div class="notices-stack">
+          <div class="notice-banner notice-error" id="sample-error-notice">
+            <span>No hay ticket reciente para reimprimir.</span>
+            <span class="notice-meta">
+              <span>Auto-oculta en 5s</span>
+              <button type="button" class="notice-dismiss" onclick="this.closest('.notice-banner').style.opacity='0.45'">×</button>
+            </span>
+          </div>
+          <div class="notice-banner notice-success">
+            <span>Venta #T-1042 cobrada con éxito (VALETODO Ref: VT-88412).</span>
+            <span class="notice-meta">
+              <span>Auto-oculta en 5s</span>
+              <button type="button" class="notice-dismiss" onclick="this.closest('.notice-banner').style.opacity='0.45'">×</button>
+            </span>
+          </div>
+        </div>
+
+        <!-- Aligned Ventas Toolbar (2fr 1fr matching panels below) -->
+        <div class="panel">
+          <div class="sales-toolbar">
+            <div class="sales-toolbar-left">
+              <input type="text" value="7501234560012" aria-label="Buscar o escanear código de barras" placeholder="Escanear código de barras o buscar prenda..." />
+              <button type="button" class="btn btn-primary">Buscar / Agregar</button>
+              <button type="button" class="btn">INS Agregar</button>
+              <button type="button" class="btn btn-danger">DEL Quitar</button>
+            </div>
+            <div class="sales-toolbar-right">
+              <button type="button" class="btn">F9 Cambio</button>
+              <button type="button" class="btn">F10 Reimprimir</button>
+              <button type="button" class="btn btn-primary">Historial</button>
+              <button type="button" class="btn">F11 Cajón</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Ventas 2-Column Split -->
+        <div class="sales-grid">
+          <!-- Left: Ticket de Venta Actual -->
+          <div class="panel" style="display:flex; flex-direction:column; justify-content:space-between;">
+            <div>
+              <div class="panel-header">
+                <h2>Ticket de Venta Actual</h2>
+                <span class="muted">3 artículos · Folio pendiente</span>
+              </div>
+              <div class="pos-table-wrap">
+                <table class="pos-table">
+                  <thead>
+                    <tr>
+                      <th>Código</th>
+                      <th>Prenda</th>
+                      <th style="text-align:center">Cant.</th>
+                      <th class="num">Precio</th>
+                      <th class="num">Subtotal</th>
+                      <th>Stock</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr class="selected">
+                      <td><code>7501234560012</code></td>
+                      <td><strong>Blusa Lino Arena</strong> <span class="muted">M · Beige</span></td>
+                      <td class="cant-col">2</td>
+                      <td class="num">$345.00</td>
+                      <td class="num"><strong>$690.00</strong></td>
+                      <td>
+                        <span class="stock-pair">
+                          <span class="stock-badge">Exist: 8</span>
+                          <span class="apartados-badge">Apt: 2</span>
+                        </span>
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><code>7501234560098</code></td>
+                      <td><strong>Pantalón Gabardina Slim</strong> <span class="muted">30 · Marino</span></td>
+                      <td class="cant-col">1</td>
+                      <td class="num">$555.00</td>
+                      <td class="num"><strong>$555.00</strong></td>
+                      <td>
+                        <span class="stock-pair">
+                          <span class="stock-badge">Exist: 4</span>
+                        </span>
+                      </td>
+                    </tr>
+                    <tr>
+                      <td><code>7501234560144</code></td>
+                      <td><strong>Cinturón Piel Clásico</strong> <span class="muted">Única · Café</span></td>
+                      <td class="cant-col">0</td>
+                      <td class="num">$220.00</td>
+                      <td class="num">$0.00</td>
+                      <td>
+                        <span class="stock-pair">
+                          <span class="stock-badge">Exist: 0</span>
+                          <span class="apartados-badge">Alta rápida</span>
+                        </span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="sales-total-box">
+              <div>
+                <div class="sales-total-label">TOTAL A PAGAR</div>
+                <div class="muted">Presiona F12 para abrir Cobro (Efectivo / Tarjeta / VALETODO)</div>
+              </div>
+              <div class="row">
+                <div class="sales-total-amount">$1,245.00</div>
+                <button type="button" class="btn btn-success" id="inline-cobrar" style="padding:10px 14px; font-size:13px;">F12 Cobrar</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Catálogo Rápido -->
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Catálogo Rápido</h2>
+              <span class="muted">Enter o doble clic para agregar</span>
+            </div>
+            <div class="pos-table-wrap">
+              <table class="pos-table">
+                <thead>
+                  <tr>
+                    <th>Prenda</th>
+                    <th class="num">Precio</th>
+                    <th>Disponibilidad</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr class="selected">
+                    <td><strong>Blusa Lino Arena</strong><div class="muted">7501234560012 · M</div></td>
+                    <td class="num">$345.00</td>
+                    <td><span class="stock-badge">Exist: 8</span></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Pantalón Gabardina Slim</strong><div class="muted">7501234560098 · 30</div></td>
+                    <td class="num">$555.00</td>
+                    <td><span class="stock-badge">Exist: 4</span></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Vestido Midi Floral</strong><div class="muted">7501234560221 · CH</div></td>
+                    <td class="num">$680.00</td>
+                    <td>
+                      <span class="stock-pair">
+                        <span class="stock-badge">Exist: 3</span>
+                        <span class="apartados-badge">Apt: 1</span>
+                      </span>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td><strong>Chamarra Mezclilla</strong><div class="muted">7501234560309 · G</div></td>
+                    <td class="num">$890.00</td>
+                    <td><span class="stock-badge">Exist: 6</span></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Suéter Tejido Crema</strong><div class="muted">7501234560415 · M</div></td>
+                    <td class="num">$490.00</td>
+                    <td><span class="stock-badge">Exist: 0</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Mini Preview Strip: Productos (Cross-Store Stock) & Corte KPIs (incl. VALETODO) -->
+        <div class="secondary-strip">
+          <!-- Productos Cross-Store Stock -->
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Vista Productos — Existencias por Sucursal</h2>
+              <span class="muted" id="catalog-role-hint">Master: edición total + stock multi-sucursal</span>
+            </div>
+            <div class="notice-readonly" id="catalog-satellite-note" style="display:none; margin-bottom:8px;">
+              Modo Satélite: Puedes actualizar únicamente el Precio de prendas existentes; el stock por sucursal es solo lectura.
+            </div>
+            <div class="pos-table-wrap">
+              <table class="pos-table">
+                <thead>
+                  <tr>
+                    <th>Sucursal</th>
+                    <th>Rol</th>
+                    <th class="num">Existencia</th>
+                    <th class="num">Apartados</th>
+                    <th class="num" id="col-stock-action">Ajuste Master</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>Sucursal Centro</strong></td>
+                    <td><span class="stock-badge">Master</span></td>
+                    <td class="num"><strong>8</strong></td>
+                    <td class="num"><span class="apartados-badge">2</span></td>
+                    <td class="num master-only-cell">
+                      <button type="button" class="btn">-1</button>
+                      <button type="button" class="btn btn-primary">+1</button>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td><strong>Sucursal Norte</strong></td>
+                    <td><span class="stock-badge">Satélite</span></td>
+                    <td class="num"><strong>5</strong></td>
+                    <td class="num">0</td>
+                    <td class="num master-only-cell">
+                      <button type="button" class="btn">-1</button>
+                      <button type="button" class="btn btn-primary">+1</button>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td><strong>Sucursal Plaza Sur</strong></td>
+                    <td><span class="stock-badge">Satélite</span></td>
+                    <td class="num"><strong>2</strong></td>
+                    <td class="num"><span class="apartados-badge">1</span></td>
+                    <td class="num master-only-cell">
+                      <button type="button" class="btn">-1</button>
+                      <button type="button" class="btn btn-primary">+1</button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Corte de Caja KPI Cards (with VALETODO) -->
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Vista Corte de Caja — Resumen del Turno</h2>
+              <span class="muted">Incluye desglose VALETODO</span>
+            </div>
+            <div class="kpi-grid">
+              <div class="kpi-card">
+                <div class="kpi-label">Efectivo</div>
+                <div class="kpi-value">$6,420.00</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Tarjeta</div>
+                <div class="kpi-value">$3,890.00</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label">Transferencia</div>
+                <div class="kpi-value">$1,150.00</div>
+              </div>
+              <div class="kpi-card highlight">
+                <div class="kpi-label">VALETODO</div>
+                <div class="kpi-value" style="color:var(--accent-blue)">$2,340.00</div>
+              </div>
+            </div>
+            <div class="row" style="justify-content:space-between; margin-top:10px;">
+              <span class="muted">Total vendido hoy: <strong>$13,800.00</strong> (19 tickets)</span>
+              <button type="button" class="btn btn-success">Cerrar Corte X / Z</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Footer Hotkeys -->
+      <footer class="pos-footer">
+        <span class="hotkey-chip"><kbd>F1</kbd> Venta</span>
+        <span class="hotkey-chip"><kbd>F2</kbd> Clientes &amp; Apartados</span>
+        <span class="hotkey-chip"><kbd>F3</kbd> Productos</span>
+        <span class="hotkey-chip"><kbd>F4</kbd> Inventario</span>
+        <span class="hotkey-chip"><kbd>F6</kbd> Corte</span>
+        <span class="hotkey-chip"><kbd>F7</kbd> Historial del Día</span>
+        <span class="hotkey-chip"><kbd>F10</kbd> Reimprimir</span>
+        <span class="hotkey-chip"><kbd>F12</kbd> Cobrar</span>
+      </footer>
+    </section>
+
+    <!-- Swatch Legend for Active Theme -->
+    <section class="swatch-legend" aria-label="Leyenda de tokens de color activos">
+      <div class="swatch-legend-header">
+        <strong id="legend-title">Tokens Activos — Catppuccin Latte</strong>
+        <span class="muted">Atajos: <kbd>1</kbd> Latte · <kbd>2</kbd> Dawn · <kbd>3</kbd> Warm Stone · <kbd>C</kbd> Comparar · <kbd>F12</kbd> Modal Cobro</span>
+      </div>
+      <div class="swatch-grid" id="swatch-grid"></div>
+    </section>
+  </main>
+
+  <!-- Interactive Cobro Modal -->
+  <div class="modal-backdrop" id="cobro-modal" role="dialog" aria-modal="true" aria-labelledby="cobro-title">
+    <div class="modal-card">
+      <div class="panel-header">
+        <h2 id="cobro-title">Cobro de Ticket — Total $1,245.00</h2>
+        <button type="button" class="btn" id="btn-close-cobro">Cerrar (Esc)</button>
+      </div>
+
+      <div class="sales-total-box" style="margin-top:0; margin-bottom:10px; padding:8px 12px;">
+        <div>
+          <div class="sales-total-label">RESTANTE POR COBRAR</div>
+          <div class="muted">Pagos parciales agregados: $500.00</div>
+        </div>
+        <div class="sales-total-amount" style="font-size:26px">$745.00</div>
+      </div>
+
+      <!-- Mixed Payment Legs -->
+      <div class="legs-list">
+        <div class="leg-item">
+          <span><strong>Efectivo</strong> · Pago parcial</span>
+          <span><strong>$500.00</strong> <button type="button" class="btn" style="padding:1px 6px; font-size:11px;">Quitar</button></span>
+        </div>
+        <div class="leg-item" style="color:var(--text-muted)">
+          <span>Saldo pendiente para el siguiente método</span>
+          <strong>$745.00</strong>
+        </div>
+      </div>
+
+      <!-- Payment Method Selector -->
+      <div class="field" style="margin-bottom:8px;">
+        <label>Método de pago para el saldo restante</label>
+        <div class="payment-methods-bar" id="method-bar">
+          <button type="button" class="method-btn" data-method="cash">Efectivo</button>
+          <button type="button" class="method-btn" data-method="card">Tarjeta</button>
+          <button type="button" class="method-btn" data-method="transfer">Transferencia</button>
+          <button type="button" class="method-btn active" data-method="voucher">VALETODO</button>
+        </div>
+      </div>
+
+      <div class="row" style="align-items:flex-end; margin-bottom:10px;">
+        <div class="field" style="flex:1;">
+          <label for="cobro-amount">Monto a cobrar ($ MXN)</label>
+          <input id="cobro-amount" type="number" step="0.01" value="745.00" />
+        </div>
+        <div class="field" id="cobro-ref-field" style="flex:1.4;">
+          <label for="cobro-ref">Referencia / Confirmación (Tarjeta / VALETODO)</label>
+          <input id="cobro-ref" type="text" value="VT-88412" placeholder="Ej. Folio terminal o autorización" />
+        </div>
+      </div>
+
+      <div class="notice-banner notice-success" id="cobro-hint" style="margin-bottom:10px;">
+        <span>VALETODO prellenado al saldo exacto restante ($745.00). Se imprimirá como "VALETODO (Ref: VT-88412)".</span>
+      </div>
+
+      <div class="row" style="justify-content:space-between;">
+        <button type="button" class="btn">+ Agregar pago parcial</button>
+        <div class="row">
+          <button type="button" class="btn" id="btn-cancel-cobro">Cancelar</button>
+          <button type="button" class="btn btn-success" id="btn-confirm-cobro">Confirmar Cobro ($1,245.00)</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const THEMES = {
+        latte: {
+          label: 'Catppuccin Latte (Cool Soft Neutral)',
+          tokens: [
+            ['App / Crust', '#dce0e8'],
+            ['Surface / Mantle', '#e6e9ef'],
+            ['Panel / Base', '#eff1f5'],
+            ['Input Well', '#f4f6fa'],
+            ['Header Primary', '#303446'],
+            ['Header Subnav', '#414559'],
+            ['Text Primary', '#2e3142'],
+            ['Text Muted', '#5c5f77'],
+            ['Border Soft', '#bcc0cc'],
+            ['Border Strong', '#9ca0b0'],
+            ['Accent Blue', '#1e56d9'],
+            ['Accent Green', '#15803d'],
+            ['Accent Amber', '#b45309'],
+            ['Accent Red', '#be123c']
+          ]
+        },
+        dawn: {
+          label: 'Rosé Pine Dawn (Warm Paper & Soft Plum)',
+          tokens: [
+            ['App Backdrop', '#eae1d6'],
+            ['Surface / Mantle', '#f2e9e1'],
+            ['Panel / Base', '#faf4ed'],
+            ['Input Well', '#f7f0e8'],
+            ['Header Primary', '#393552'],
+            ['Header Subnav', '#4a4566'],
+            ['Text Primary', '#3b3752'],
+            ['Text Muted', '#6e6a86'],
+            ['Border Soft', '#cfc5ba'],
+            ['Border Strong', '#b5a99c'],
+            ['Accent Pine', '#286983'],
+            ['Accent Foam', '#2b7a78'],
+            ['Accent Gold', '#b36b12'],
+            ['Accent Love', '#b44564']
+          ]
+        },
+        stone: {
+          label: 'Tailwind / Radix Warm Stone (Ergonomic Warm Neutral)',
+          tokens: [
+            ['App Backdrop', '#e7e5e4'],
+            ['Surface / Mantle', '#efeeec'],
+            ['Panel / Base', '#f5f5f4'],
+            ['Input Well', '#fafaf9'],
+            ['Header Primary', '#292524'],
+            ['Header Subnav', '#44403c'],
+            ['Text Primary', '#1c1917'],
+            ['Text Muted', '#57534e'],
+            ['Border Soft', '#c7c2be'],
+            ['Border Strong', '#a8a29e'],
+            ['Accent Blue', '#1d4ed8'],
+            ['Accent Green', '#15803d'],
+            ['Accent Amber', '#b45309'],
+            ['Accent Red', '#b91c1c']
+          ]
+        }
+      };
+
+      const htmlEl = document.documentElement;
+      const themeButtons = document.querySelectorAll('[data-select-theme]');
+      const compareCards = document.querySelectorAll('[data-pick-theme]');
+      const compareGrid = document.getElementById('compare-grid');
+      const btnCompare = document.getElementById('btn-compare');
+      const btnToggleRole = document.getElementById('btn-toggle-role');
+      const roleBadge = document.getElementById('role-badge');
+      const catalogRoleHint = document.getElementById('catalog-role-hint');
+      const catalogSatNote = document.getElementById('catalog-satellite-note');
+      const colStockAction = document.getElementById('col-stock-action');
+      const masterCells = document.querySelectorAll('.master-only-cell');
+      const legendTitle = document.getElementById('legend-title');
+      const swatchGrid = document.getElementById('swatch-grid');
+
+      const cobroModal = document.getElementById('cobro-modal');
+      const btnOpenCobro = document.getElementById('btn-open-cobro');
+      const navCobrar = document.getElementById('nav-cobrar');
+      const inlineCobrar = document.getElementById('inline-cobrar');
+      const btnCloseCobro = document.getElementById('btn-close-cobro');
+      const btnCancelCobro = document.getElementById('btn-cancel-cobro');
+      const btnConfirmCobro = document.getElementById('btn-confirm-cobro');
+      const methodButtons = document.querySelectorAll('[data-method]');
+      const cobroAmount = document.getElementById('cobro-amount');
+      const cobroRefField = document.getElementById('cobro-ref-field');
+      const cobroRef = document.getElementById('cobro-ref');
+      const cobroHint = document.getElementById('cobro-hint');
+
+      let isMaster = true;
+
+      function renderLegend(themeKey) {
+        const info = THEMES[themeKey];
+        legendTitle.textContent = 'Tokens Activos — ' + info.label;
+        swatchGrid.innerHTML = '';
+        info.tokens.forEach(function (pair) {
+          const item = document.createElement('div');
+          item.className = 'swatch-item';
+          item.innerHTML =
+            '<span class="swatch-chip" style="background:' + pair[1] + '"></span>' +
+            '<span class="swatch-meta"><strong>' + pair[0] + '</strong><code>' + pair[1] + '</code></span>';
+          swatchGrid.appendChild(item);
+        });
+      }
+
+      function setTheme(themeKey) {
+        if (!THEMES[themeKey]) return;
+        htmlEl.setAttribute('data-theme', themeKey);
+        themeButtons.forEach(function (btn) {
+          btn.classList.toggle('active', btn.getAttribute('data-select-theme') === themeKey);
+        });
+        renderLegend(themeKey);
+      }
+
+      function toggleCompare() {
+        const isOpen = compareGrid.classList.toggle('open');
+        btnCompare.classList.toggle('active', isOpen);
+      }
+
+      function toggleRole() {
+        isMaster = !isMaster;
+        roleBadge.textContent = isMaster ? 'MASTER' : 'SATÉLITE';
+        roleBadge.className = 'role-badge ' + (isMaster ? 'master' : 'satellite');
+        catalogRoleHint.textContent = isMaster
+          ? 'Master: edición total + stock multi-sucursal'
+          : 'Satélite: actualización solo de precio + stock lectura';
+        catalogSatNote.style.display = isMaster ? 'none' : 'block';
+        colStockAction.style.display = isMaster ? '' : 'none';
+        masterCells.forEach(function (cell) {
+          cell.style.display = isMaster ? '' : 'none';
+        });
+      }
+
+      function openCobro() {
+        cobroModal.classList.add('open');
+      }
+
+      function closeCobro() {
+        cobroModal.classList.remove('open');
+      }
+
+      function selectMethod(method) {
+        methodButtons.forEach(function (btn) {
+          btn.classList.toggle('active', btn.getAttribute('data-method') === method);
+        });
+        const needsRef = method === 'card' || method === 'voucher';
+        cobroRefField.style.display = needsRef ? 'flex' : 'none';
+        if (method === 'voucher') {
+          cobroAmount.value = '745.00';
+          cobroRef.value = 'VT-88412';
+          cobroHint.textContent = 'VALETODO prellenado al saldo exacto restante ($745.00). Se imprimirá como "VALETODO (Ref: VT-88412)".';
+        } else if (method === 'card') {
+          cobroAmount.value = '745.00';
+          cobroRef.value = 'AUTH-904312';
+          cobroHint.textContent = 'Tarjeta prellenada al saldo exacto restante ($745.00). Se imprimirá como "Tarjeta (Ref: AUTH-904312)".';
+        } else if (method === 'transfer') {
+          cobroAmount.value = '745.00';
+          cobroHint.textContent = 'Transferencia bancaria por el saldo restante ($745.00).';
+        } else {
+          cobroAmount.value = '800.00';
+          cobroHint.textContent = 'Efectivo recibido $800.00 — Cambio a entregar: $55.00.';
+        }
+      }
+
+      themeButtons.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          setTheme(btn.getAttribute('data-select-theme'));
+        });
+      });
+
+      compareCards.forEach(function (card) {
+        card.addEventListener('click', function () {
+          setTheme(card.getAttribute('data-pick-theme'));
+        });
+      });
+
+      btnCompare.addEventListener('click', toggleCompare);
+      btnToggleRole.addEventListener('click', toggleRole);
+      roleBadge.addEventListener('click', toggleRole);
+      btnOpenCobro.addEventListener('click', openCobro);
+      navCobrar.addEventListener('click', openCobro);
+      inlineCobrar.addEventListener('click', openCobro);
+      btnCloseCobro.addEventListener('click', closeCobro);
+      btnCancelCobro.addEventListener('click', closeCobro);
+      btnConfirmCobro.addEventListener('click', closeCobro);
+      cobroModal.addEventListener('click', function (e) {
+        if (e.target === cobroModal) closeCobro();
+      });
+
+      methodButtons.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          selectMethod(btn.getAttribute('data-method'));
+        });
+      });
+
+      document.addEventListener('keydown', function (e) {
+        const tag = (e.target && e.target.tagName || '').toLowerCase();
+        const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select';
+        if (e.key === 'Escape') {
+          closeCobro();
+          return;
+        }
+        if (e.key === 'F12') {
+          e.preventDefault();
+          openCobro();
+          return;
+        }
+        if (isTyping) return;
+        if (e.key === '1') setTheme('latte');
+        else if (e.key === '2') setTheme('dawn');
+        else if (e.key === '3') setTheme('stone');
+        else if (e.key === 'c' || e.key === 'C') toggleCompare();
+      });
+
+      setTheme('latte');
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,211 @@
+# Guía de Migración y Corte a Producción (3 Sucursales) / 3-Store Cutover Runbook
+
+> **Idioma / Language:** Bilingüe (**Español / English**) — Despliegue de producción en Windows 10/11 (64-bit) mediante paquete **1-ZIP (`POS-Production-Kit.zip`)**, scripts numerados `.bat`, instalador NSIS `.exe` de `POS Boutique` e importación en 1 clic dentro de **`F8 Config`** (sin copiar manualmente a `%APPDATA%` ni ejecutar `mkdir` manual).
+
+---
+
+## 1. Descarga 1-ZIP y Aviso SmartScreen / 1-ZIP Extraction & Windows SmartScreen
+
+### Español
+1. Descargue **`POS-Production-Kit.zip`** desde el artefacto `windows-artifacts` del workflow `.github/workflows/build-windows.yml`.
+2. Descomprímalo en una carpeta de trabajo (ej. **`C:\POS-Kit\`**) en la PC Master y copie el mismo kit (o la carpeta completa en USB) para llevarlo a Sucursal 2 y Sucursal 3.
+3. **Windows Defender SmartScreen:** Al ejecutar por primera vez cualquier `.bat`, `.exe` o el instalador NSIS de `POS Boutique`, si aparece **"Windows protegió su PC"**:
+   - Haga clic en **"Más información"** (*More info*).
+   - Haga clic en **"Ejecutar de todas formas"** (*Run anyway*).
+4. **Contenido de `POS-Production-Kit\`:**
+   - `1-Capturar-Hardware-Tienda.bat` — Captura perfil de hardware y sucursal en cada una de las 3 PCs.
+   - `2-Preparar-Migracion-3-Tiendas.bat` — Toma segura de los 3 `PDVDATA.FDB`, inspección (`inspect`), revisión CSV y aplicación (`apply`) a PostgreSQL + SQLite semilla.
+   - `3-Instalar-Servidor-Master.bat` — Genera clave `age`, registra el Servicio Windows `PosMasterServer` y programa respaldo diario cifrado a Google Drive.
+   - `installer\` — Instalador NSIS `.exe` de **`POS Boutique`** (`pos-desktop`).
+   - `master-server.exe`, `store-port-wizard.exe`, `fdb-migrator-win32\` (con `fbembed/` si CI lo incluyó), `scripts\` (`apps/master-server/scripts/`) y `cutover-runbook.md`.
+
+### English
+1. Download **`POS-Production-Kit.zip`** from CI `windows-artifacts` and extract it to **`C:\POS-Kit\`** (no manual `mkdir` or `%APPDATA%` copying required).
+2. On **Windows Defender SmartScreen** (*"Windows protected your PC"*), click **"More info"** -> **"Run anyway"** for `.bat` scripts, CLI tools, and the NSIS `.exe` installer.
+
+---
+
+## 2. Prerrequisitos Externos Paso a Paso / External Prerequisites Step-by-Step
+
+### 2.1 Red Privada Tailscale VPN (en las 3 PCs: Master, Sucursal 2, Sucursal 3)
+- **Español:**
+  1. Descargue e instale **Tailscale para Windows** (`https://tailscale.com/download/windows`) o por `winget`:
+     ```powershell
+     winget install Tailscale.Tailscale
+     ```
+  2. Abra Tailscale desde la bandeja del sistema e inicie sesión con la **misma cuenta / tailnet del negocio** en **Master**, **Sucursal 2** y **Sucursal 3**.
+  3. En la PC Master, obtenga su IP Tailscale (`100.x.x.x`) y nombre MagicDNS:
+     ```powershell
+     tailscale ip -4
+     tailscale status
+     ```
+  4. Anote esa IP (ej. `100.64.0.1`) o MagicDNS; la URL del servidor será `http://<MASTER_TAILSCALE_IP>:8080` (o HTTPS si configura Tailscale Serve/Caddy).
+- **English:** Install Tailscale on all 3 PCs (`winget install Tailscale.Tailscale`), sign in to the same tailnet, and run `tailscale ip -4` + `tailscale status` on Master to record `<MASTER_TAILSCALE_IP>`.
+
+### 2.2 PostgreSQL 16 (solo PC Master)
+- **Español:**
+  1. Descargue el instalador de **PostgreSQL 16 para Windows x64** (EDB: `https://www.enterprisedb.com/downloads/postgres-postgresql-downloads`) y ejecútelo como Administrador.
+  2. En el asistente de instalación:
+     - **Directorio de instalación y datos:** Deje las rutas por defecto (`C:\Program Files\PostgreSQL\16`).
+     - **Contraseña de superusuario (`postgres`):** Defina una contraseña segura y guárdela (la usará en `2-Preparar-Migracion-3-Tiendas.bat` y `3-Instalar-Servidor-Master.bat`).
+     - **Puerto:** Mantenga **`5432`**.
+     - **Configuración regional (Locale):** Seleccione **`Spanish, Mexico`** o **`C.UTF-8` / `[Default locale]`**.
+     - **Stack Builder:** Desmarque (no es necesario).
+  3. Agregue `C:\Program Files\PostgreSQL\16\bin` a la variable de entorno **`PATH`** del sistema (*Configuración avanzada del sistema -> Variables de entorno -> Path del sistema*), abra una **nueva** ventana de PowerShell y confirme:
+     ```powershell
+     psql --version
+     pg_dump --version
+     pg_restore --version
+     ```
+- **English:** Run the PostgreSQL 16 Windows x64 installer (port **`5432`**, record `postgres` superuser password, choose Spanish/UTF-8 or Default locale, skip Stack Builder). Add `C:\Program Files\PostgreSQL\16\bin` to System `PATH` and verify `psql`, `pg_dump`, `pg_restore` in a fresh PowerShell.
+
+### 2.3 Herramientas `zstd` y `age` (solo PC Master)
+- **Español:** En PowerShell, instale ambas utilidades de respaldo cifrado con `winget`:
+  ```powershell
+  winget install facebook.zstd
+  winget install FiloSottile.age
+  ```
+  Cierre y abra una **nueva** ventana de PowerShell y verifique que están en `PATH`:
+  ```powershell
+  zstd --version
+  age --version
+  age-keygen --version
+  ```
+- **English:** Install `zstd` and `age` via `winget install facebook.zstd` and `winget install FiloSottile.age`, open a new PowerShell, and confirm `zstd --version`, `age --version`, and `age-keygen --version`.
+
+### 2.4 Google Drive for Desktop y `-BackupTaskUser` (solo PC Master)
+- **Español:**
+  1. Instale **Google Drive for Desktop** (`winget install Google.GoogleDrive`) e inicie sesión con la cuenta Google de respaldos de la boutique.
+  2. Verifique que la unidad virtual aparece montada (habitualmente **`G:\Mi unidad\`** o `G:\My Drive\`) y cree la carpeta **`G:\Mi unidad\POS-Backups`** (o déjela lista para el script).
+  3. **Muy importante sobre `-BackupTaskUser`:** En Windows, Google Drive (`G:\Mi unidad\...`) se monta **por sesión de usuario**, no para `SYSTEM`. Por ello, al instalar el servicio/tarea programada con `3-Instalar-Servidor-Master.bat` (o `install-windows-service.ps1`), indique **`-BackupTaskUser "$env:USERDOMAIN\$env:USERNAME"`** (el usuario de Windows que inició sesión en Google Drive) para que la tarea diaria `PosMasterServer-DailyBackup` a las `02:30` pueda copiar los respaldos a `G:\Mi unidad\POS-Backups`.
+- **English:** Install Google Drive for Desktop, sign in, and confirm `G:\Mi unidad\POS-Backups` (or `G:\My Drive\POS-Backups`). Because `G:\` is mounted per user rather than for `SYSTEM`, pass `-BackupTaskUser "$env:USERDOMAIN\$env:USERNAME"` so the `02:30` scheduled backup task can write to Google Drive.
+
+### 2.5 Firebird 2.5.9 Win32 Embedded (`fbembed.dll`)
+- **Español / English:** `POS-Production-Kit\fdb-migrator-win32\` ya incluye `fbembed/` si CI pudo descargarlo. Si falta `fbembed.dll`, descargue `Firebird-2.5.9.27139-0_Win32_embed.zip` desde `firebirdsql.org` y copie `fbembed.dll`, `gbak.exe`, `icudt30.dll`, `icuin30.dll`, `icuuc30.dll`, `ib_util.dll`, `firebird.msg` e `intl\fbintl.dll` dentro de `C:\POS-Kit\fdb-migrator-win32\`.
+
+---
+
+## 3. Paso 1 — Hardware y Perfil de las 3 PCs (`1-Capturar-Hardware-Tienda.bat`)
+
+### Español
+Ejecute **`1-Capturar-Hardware-Tienda.bat`** en **Master**, **Sucursal 2** y **Sucursal 3** (desde la carpeta `C:\POS-Kit\` o USB):
+1. El script lanza `store-port-wizard.exe` para descubrir `PDVDATA.FDB` legado, configurar `store_code` (`master`, `store2`, `store3`), `store_role` (`master` o `satellite`), la URL Tailscale (`http://<MASTER_TAILSCALE_IP>:8080`) y el token Bearer, y probar en vivo:
+   - Impresora térmica ESC/POS (`58` / `80` mm, `cp850` / `cp1252`).
+   - Cajón de dinero conectado a la impresora.
+   - Escáner de códigos de barras (`hid` o `serial` `COMx`).
+2. Genera el archivo firmado con Ed25519 (`store-profile-master.json`, `store-profile-store2.json`, `store-profile-store3.json`). Conserve los tres en el USB/kit de migración.
+
+### English
+Run **`1-Capturar-Hardware-Tienda.bat`** on **Master**, **Store 2**, and **Store 3** to discover legacy *Abarrotes PDV* config, test printer/drawer/scanner, and save each store's Ed25519-signed `store-profile-<store>.json`.
+
+---
+
+## 4. Paso 2 — Migración de las 3 Tiendas y Revisión CSV (`2-Preparar-Migracion-3-Tiendas.bat`)
+
+### ¿Dónde coloco las 3 bases de datos exportadas? / Where do I place the 3 exported databases?
+- **Español:**
+  - **Opción A (Más fácil — autodetección):** Coloque los 3 archivos exportados **directamente dentro de la carpeta descomprimida `POS-Production-Kit\`** (junto a `2-Preparar-Migracion-3-Tiendas.bat`, sin subcarpetas) con estos nombres:
+    - Tienda 1: `master.fdb` (o `tienda1.fdb` / `.fbk` / `.zip`, o `principal.fdb` / `.fbk`)
+    - Tienda 2: `tienda2.fdb` (o `store2...` / `sucursal2...` en `.fdb`, `.fbk` o `.zip`)
+    - Tienda 3: `tienda3.fdb` (o `store3...` / `sucursal3...` en `.fdb`, `.fbk` o `.zip`)
+  - **Opción B (Desde USB o cualquier carpeta):** Déjelos en su USB, Escritorio o Descargas con nombres distinguibles y seleccione cada uno en el selector de archivos de Windows cuando se ejecute `2-Preparar-Migracion-3-Tiendas.bat`.
+  - **Nota:** Los archivos exportados `.fdb`, `.fbk` y `.zip` se procesan automáticamente y los originales nunca se modifican.
+- **English:**
+  - **Option A (Easiest — auto-detect):** Put the 3 exported files directly inside the unzipped `POS-Production-Kit\` folder (next to `2-Preparar-Migracion-3-Tiendas.bat`, no subfolder needed) named `master.fdb` (or `tienda1.fdb`/`.fbk`/`.zip`), `tienda2.fdb` (`store2...`), and `tienda3.fdb` (`store3...`).
+  - **Option B (From USB or any folder):** Leave them on USB, Desktop, or Downloads with distinguishable names and pick each one in the Windows file picker when `2-Preparar-Migracion-3-Tiendas.bat` runs.
+  - **Note:** `.fdb`, `.fbk`, and `.zip` exports are all handled automatically and originals are never modified.
+
+### Español
+> **REGLA CRÍTICA:** Nunca modifique ni abra los `PDVDATA.FDB` originales dentro de *Abarrotes PDV*.
+
+1. Exporte o copie las 3 bases de datos (`.fdb`, `.fbk` o `.zip`) hacia la PC Master o USB (si lee directamente el `PDVDATA.FDB` activo, cierre *Abarrotes PDV* brevemente durante la copia; si ya exportó copias, no necesita cerrarlo). El script verifica SHA-256 bit a bit y marca cada copia `raw` como solo lectura (`+R`).
+2. En la **PC Master**, haga doble clic en **`2-Preparar-Migracion-3-Tiendas.bat`** en fase de **inspección**:
+   - Ejecuta `fdb-migrator.exe inspect` sobre copias temporales privadas (decodificando `CP1252` -> **UTF-8 NFC**).
+3. **Revisión obligatoria de CSVs con la/el dueña(o)** en `C:\POS\migration\plan\` (o ruta indicada por el script):
+   - **`product-merges.csv`:** Revisa duplicados entre las 3 sucursales; el ganador de precio/catálogo se elige automáticamente por **`MAX(VENDIDO_EN)`**. Confirme nombres, códigos y precios.
+   - **`layaway-review.csv`:** Lista apartados activos con saldo positivo (clientes en saldo cero ya podados) agrupados en **`<=60d`**, **`61-365d`** y **`>365d`**. Cambie la columna `action` de **`IMPORT`** a **`WRITE_OFF`** únicamente en los apartados antiguos incobrables que no deban pasar. Todos los apartados migrados quedan con **`stock_already_deducted = true`** para evitar doble descuento de inventario al liquidarse.
+4. **Aplicar migración:** Vuelva a ejecutar **`2-Preparar-Migracion-3-Tiendas.bat`** en modo **Apply** (o con la contraseña de `postgres` para `pos_master`). El script puebla PostgreSQL (`pos_master`) y genera las semillas por sucursal:
+   - `pos-master.db`
+   - `pos-store2.db`
+   - `pos-store3.db`
+
+### English
+Close *Abarrotes PDV* on all 3 PCs, run **`2-Preparar-Migracion-3-Tiendas.bat`** to verify SHA-256 read-only copies and run `fdb-migrator inspect`. Review **`product-merges.csv`** (winner by `MAX(VENDIDO_EN)`) and **`layaway-review.csv`** (`<=60d`, `61-365d`, `>365d`; `IMPORT` vs `WRITE_OFF`; `stock_already_deducted = true`) with the owner. Then run the **Apply** step to populate PostgreSQL `pos_master` and export `pos-master.db`, `pos-store2.db`, and `pos-store3.db`.
+
+---
+
+## 5. Paso 3 — Servidor Master, Respaldos y Copia Offline de `age-key.txt` (`3-Instalar-Servidor-Master.bat`)
+
+### Español
+1. En la **PC Master**, haga clic derecho en **`3-Instalar-Servidor-Master.bat`** -> **Ejecutar como administrador**.
+2. El script:
+   - Genera la llave de cifrado **`C:\POS\keys\age-key.txt`** (si no existe todavía) y extrae la llave pública `age1...`.
+   - **RESPALDO OFFLINE OBLIGATORIO DE `age-key.txt`:** Sin este archivo **nadie puede descifrar los respaldos de Google Drive**. Apenas termine de generarse:
+     - Copie `C:\POS\keys\age-key.txt` a una **memoria USB dedicada** guardada en lugar seguro / caja fuerte.
+     - **Imprima en papel** (o anote a mano con doble verificación) la clave secreta `AGE-SECRET-KEY-1...` y guárdela fuera de la tienda.
+   - Instala `master-server.exe` como el servicio Windows **`PosMasterServer`** (arranque automático y reinicio ante fallos) llamando a `C:\POS\scripts\install-windows-service.ps1` con `-BackupGDriveDir "G:\Mi unidad\POS-Backups"` y `-BackupTaskUser` del usuario de Google Drive.
+   - Programa la tarea diaria **`PosMasterServer-DailyBackup`** a las **`02:30`** (`pg_dump` -> `zstd` -> `age` + `.sha256` + `.manifest.json`, copia a Google Drive y rotación a 30 días).
+3. **Verificar servicio y respaldo inicial:**
+   ```powershell
+   Invoke-RestMethod http://127.0.0.1:8080/health
+   powershell -NoProfile -ExecutionPolicy Bypass -File C:\POS\scripts\backup.ps1
+   ```
+   Confirme desde Sucursal 2 y Sucursal 3 que responde `Invoke-RestMethod http://<MASTER_TAILSCALE_IP>:8080/health`.
+
+### English
+Run **`3-Instalar-Servidor-Master.bat`** as Administrator on Master. It generates `C:\POS\keys\age-key.txt`, installs the `PosMasterServer` Windows Service (`install-windows-service.ps1` with `-BackupGDriveDir` and `-BackupTaskUser`), and schedules daily encrypted backups at `02:30`. **Immediately copy `age-key.txt` to an offline USB AND print/write down `AGE-SECRET-KEY-1...` in a safe place**—backups cannot be decrypted without it. Verify `/health` over Tailscale from Store 2 and Store 3 and run an initial `backup.ps1`.
+
+---
+
+## 6. Paso 4 — Instalador NSIS `.exe` y Configuración In-App en `F8 Config` (3 PCs)
+
+### Español
+En **Master**, **Sucursal 2** y **Sucursal 3** (sin tocar `%APPDATA%` ni usar `mkdir` manual):
+1. Ejecute el **instalador NSIS `.exe`** de `POS Boutique` ubicado en `POS-Production-Kit\installer\` (acepte SmartScreen si aparece).
+2. Abra **`POS Boutique`**.
+3. Presione **`F8`** (**`F8 Config`**):
+   - En **Importar Perfil de Sucursal (1 clic)**, seleccione el archivo `store-profile-<master|store2|store3>.json` correspondiente a esa PC.
+   - Importe/sincronice la semilla inicial de la sucursal (`pos-master.db`, `pos-store2.db`, `pos-store3.db` o mediante **Sincronizar Ahora** contra el Master).
+   - Confirme en la cabecera y en `F8 Config` el **Rol** (`Master` o `Satélite`), el **Servidor Sync** (`http://<MASTER_TAILSCALE_IP>:8080`) y que **Sincronizar Ahora** responde sin errores.
+
+### English
+On Master, Store 2, and Store 3: run the NSIS `.exe` installer in `installer\`, launch **`POS Boutique`**, open **`F8 Config`**, import that store's `store-profile.json` in 1 click, load/sync the store's seeded data, and click **Sincronizar Ahora** (no manual `%APPDATA%` copying or `mkdir`).
+
+---
+
+## 7. Lista de Verificación Día 1 y Reversión / Day-1 Verification Checklist & Rollback
+
+### Español — Verificación Día 1
+Atajos exactos (`App.tsx`): `F1 Venta` · `F2 Clientes` (`F5`) · `F3 Productos` · `F4 Inventario` · `F6 Corte` · `F7` Historial · `F8 Config` · `F9 Cambio` · `F10`/`Ctrl+P` Reimprimir · `F11 Cajón` · `F12 Cobrar`.
+
+- [ ] **Venta con código de barras (`F1 Venta` -> `F12 Cobrar`):** Escanear prenda, validar datos y cobrar con **`F12 Cobrar`**.
+- [ ] **Impresión ESC/POS y cajón:** Ticket completo con acentos/`ñ`, apertura automática de cajón, **`F11 Cajón`** y reimpresión con **`F10`** / **`Ctrl+P`**.
+- [ ] **Modo offline y reconexión:** Desconectar red/Tailscale en Sucursal 2, realizar 1 venta (sube *Pendientes sync*), reconectar, pulsar **Sincronizar Ahora** en **`F8 Config`** y confirmar que llega a Master.
+- [ ] **Precios bidireccionales (`F3 Productos`):** Cambiar un precio de prueba en Sucursal 2, sincronizar y verificar que se refleja en Master y Sucursal 3 (luego restaurar precio real).
+- [ ] **Bloqueo de inventario en satélites (`F4 Inventario`):** Confirmar que el ajuste manual de inventario funciona en **Master** y está bloqueado en Sucursal 2 y Sucursal 3.
+- [ ] **Liquidación de apartado migrado (`F2 Clientes` / `F5`):** Confirmar que liquidar un apartado con `stock_already_deducted = true` **no vuelve a descontar stock**, y que el cliente se **elimina** al no quedar otros apartados abiertos.
+- [ ] **Prueba de respaldo cifrado y restauración:**
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File C:\POS\scripts\verify-backup.ps1 `
+    -ArchivePath "C:\POS\backups\pos_master_<TIMESTAMP>.dump.zst.age" `
+    -AgeIdentityFile "C:\POS\keys\age-key.txt"
+  ```
+  Confirmar que el `.dump.zst.age`, `.sha256` y `.manifest.json` también se sincronizaron en `G:\Mi unidad\POS-Backups` (y opcionalmente probar `restore.ps1` en una base temporal `pos_restore_test`).
+
+### Español — Plan de Reversión de Emergencia (Rollback a *Abarrotes PDV*)
+Si ocurre un incidente bloqueante el Día 1:
+1. Cerrar `POS Boutique` en las 3 PCs.
+2. En la PC Master (PowerShell como Administrador), detener el servicio:
+   ```powershell
+   Stop-Service PosMasterServer
+   ```
+3. Los archivos originales `PDVDATA.FDB` **nunca fueron alterados**. Reinicie el servicio Firebird legado si se detuvo y abra *Abarrotes PDV* en las 3 PCs.
+4. Conserve los tickets emitidos en `POS Boutique` durante la prueba para conciliarlos y mantenga `C:\POS\backups\` para diagnóstico.
+
+### English — Day-1 Verification & Rollback Summary
+- [ ] Barcode sale (`F1 Venta` -> `F12 Cobrar`), ESC/POS receipt + drawer (`F11 Cajón`, `F10`/`Ctrl+P`), and `F7` history.
+- [ ] Offline sale on Store 2 -> reconnect Tailscale -> **Sincronizar Ahora** in `F8 Config` drains to Master.
+- [ ] Bidirectional price sync (`F3 Productos`) and Master-only inventory lock (`F4 Inventario`).
+- [ ] Migrated layaway payoff (`F2 Clientes` / `F5`): `stock_already_deducted = true` prevents double stock deduction and deletes client when no open layaways remain.
+- [ ] Run `C:\POS\scripts\verify-backup.ps1` with `-AgeIdentityFile C:\POS\keys\age-key.txt` and confirm Google Drive sync (`G:\Mi unidad\POS-Backups`).
+- **Rollback:** Close `POS Boutique` on all 3 PCs, run `Stop-Service PosMasterServer` on Master, restart legacy Firebird if stopped, and launch *Abarrotes PDV* against the untouched original `PDVDATA.FDB` files.

@@ -1,0 +1,373 @@
+//! Master-only admin routes: store registration, inventory adjustments, and backups.
+
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use chrono::{DateTime, Utc};
+use pos_core::domain::inventory::StoreRole;
+use pos_core::sync::protocol::{InventoryAdjustedPayload, SyncEnvelope, SyncEvent};
+use serde::{Deserialize, Serialize};
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::auth::AdminPrincipal;
+use crate::backup::{run_backup, BackupRunResult};
+use crate::crypto::sha256_hex;
+use crate::routes::sync::apply_event_projection;
+use crate::routes::AppState;
+
+#[derive(Debug, Serialize)]
+struct AdminErrorBody {
+    error: String,
+}
+
+#[derive(Debug)]
+pub struct AdminError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl IntoResponse for AdminError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(AdminErrorBody {
+                error: self.message,
+            }),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StoreInfo {
+    pub id: Uuid,
+    pub code: String,
+    pub name: String,
+    pub role: String,
+    pub is_active: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpsertStoreRequest {
+    pub id: Option<Uuid>,
+    pub code: String,
+    pub name: String,
+    pub role: StoreRole,
+    pub api_token: String,
+    #[serde(default = "default_true")]
+    pub is_active: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AdminInventoryAdjustRequest {
+    pub target_store_id: Uuid,
+    pub product_id: Uuid,
+    pub delta: i64,
+    pub reason: String,
+    pub cashier_id: Option<Uuid>,
+    pub event_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AdminInventoryAdjustResponse {
+    pub event_id: Uuid,
+    pub server_seq: i64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InventoryQuery {
+    pub store_id: Option<Uuid>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StoreInventoryRow {
+    pub store_id: Uuid,
+    pub product_id: Uuid,
+    pub quantity: i64,
+}
+
+pub async fn list_stores(
+    _admin: AdminPrincipal,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<StoreInfo>>, AdminError> {
+    let rows = sqlx::query(
+        "SELECT id, code, name, role, is_active, created_at FROM stores ORDER BY created_at ASC",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| AdminError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: format!("list stores failed: {e}"),
+    })?;
+
+    let mut stores = Vec::with_capacity(rows.len());
+    for row in rows {
+        stores.push(StoreInfo {
+            id: row.try_get("id").map_err(|e| AdminError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: e.to_string(),
+            })?,
+            code: row.try_get("code").map_err(|e| AdminError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: e.to_string(),
+            })?,
+            name: row.try_get("name").map_err(|e| AdminError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: e.to_string(),
+            })?,
+            role: row.try_get("role").map_err(|e| AdminError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: e.to_string(),
+            })?,
+            is_active: row.try_get("is_active").map_err(|e| AdminError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: e.to_string(),
+            })?,
+            created_at: row.try_get("created_at").map_err(|e| AdminError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: e.to_string(),
+            })?,
+        });
+    }
+
+    Ok(Json(stores))
+}
+
+pub async fn upsert_store(
+    _admin: AdminPrincipal,
+    State(state): State<AppState>,
+    Json(req): Json<UpsertStoreRequest>,
+) -> Result<Json<StoreInfo>, AdminError> {
+    let store_id = req.id.unwrap_or_else(Uuid::new_v4);
+    let role_str = match req.role {
+        StoreRole::Master => "master",
+        StoreRole::Satellite => "satellite",
+    };
+    let token_hash = sha256_hex(req.api_token.as_bytes());
+
+    let row = sqlx::query(
+        "INSERT INTO stores (id, code, name, role, api_token_hash, is_active)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         ON CONFLICT (id) DO UPDATE SET
+            code = EXCLUDED.code,
+            name = EXCLUDED.name,
+            role = EXCLUDED.role,
+            api_token_hash = EXCLUDED.api_token_hash,
+            is_active = EXCLUDED.is_active
+         RETURNING id, code, name, role, is_active, created_at",
+    )
+    .bind(store_id)
+    .bind(&req.code)
+    .bind(&req.name)
+    .bind(role_str)
+    .bind(token_hash)
+    .bind(req.is_active)
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|e| AdminError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: format!("upsert store failed: {e}"),
+    })?;
+
+    Ok(Json(StoreInfo {
+        id: row.try_get("id").map_err(|e| AdminError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: e.to_string(),
+        })?,
+        code: row.try_get("code").map_err(|e| AdminError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: e.to_string(),
+        })?,
+        name: row.try_get("name").map_err(|e| AdminError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: e.to_string(),
+        })?,
+        role: row.try_get("role").map_err(|e| AdminError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: e.to_string(),
+        })?,
+        is_active: row.try_get("is_active").map_err(|e| AdminError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: e.to_string(),
+        })?,
+        created_at: row.try_get("created_at").map_err(|e| AdminError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: e.to_string(),
+        })?,
+    }))
+}
+
+pub async fn adjust_inventory(
+    admin: AdminPrincipal,
+    State(state): State<AppState>,
+    Json(req): Json<AdminInventoryAdjustRequest>,
+) -> Result<Json<AdminInventoryAdjustResponse>, AdminError> {
+    let origin_store_id = match admin.store {
+        Some(s) => s.store_id,
+        None => sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM stores WHERE role = 'master' AND is_active = TRUE LIMIT 1",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|e| AdminError {
+            status: StatusCode::BAD_REQUEST,
+            message: format!("no active master store configured: {e}"),
+        })?,
+    };
+
+    let event_id = req.event_id.unwrap_or_else(Uuid::new_v4);
+    let envelope = SyncEnvelope {
+        event_id,
+        origin_store_id,
+        origin_role: StoreRole::Master,
+        occurred_at: Utc::now(),
+        event: SyncEvent::InventoryAdjusted(InventoryAdjustedPayload {
+            store_id: req.target_store_id,
+            product_id: req.product_id,
+            delta: req.delta,
+            reason: req.reason,
+            cashier_id: req.cashier_id,
+        }),
+    };
+
+    let payload_json = serde_json::to_value(&envelope.event).map_err(|e| AdminError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: e.to_string(),
+    })?;
+
+    let mut tx = state.pool.begin().await.map_err(|e| AdminError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: e.to_string(),
+    })?;
+
+    let server_seq: i64 = sqlx::query_scalar(
+        "INSERT INTO sync_events (event_id, origin_store_id, origin_role, event_type, payload_json, occurred_at)
+         VALUES ($1, $2, 'master', 'inventory_adjusted', $3, $4)
+         RETURNING server_seq",
+    )
+    .bind(envelope.event_id)
+    .bind(envelope.origin_store_id)
+    .bind(payload_json)
+    .bind(envelope.occurred_at)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| AdminError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: format!("insert sync_events failed: {e}"),
+    })?;
+
+    apply_event_projection(&mut tx, &envelope)
+        .await
+        .map_err(|e| AdminError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("apply inventory adjustment failed: {e}"),
+        })?;
+
+    tx.commit().await.map_err(|e| AdminError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: e.to_string(),
+    })?;
+
+    Ok(Json(AdminInventoryAdjustResponse {
+        event_id,
+        server_seq,
+    }))
+}
+
+pub async fn get_inventory(
+    _admin: AdminPrincipal,
+    State(state): State<AppState>,
+    Query(query): Query<InventoryQuery>,
+) -> Result<Json<Vec<StoreInventoryRow>>, AdminError> {
+    let rows = match query.store_id {
+        Some(store_id) => sqlx::query(
+            "SELECT store_id, product_id, quantity FROM store_inventory WHERE store_id = $1 ORDER BY product_id ASC",
+        )
+        .bind(store_id)
+        .fetch_all(&state.pool)
+        .await,
+        None => sqlx::query(
+            "SELECT store_id, product_id, quantity FROM store_inventory ORDER BY store_id ASC, product_id ASC",
+        )
+        .fetch_all(&state.pool)
+        .await,
+    }
+    .map_err(|e| AdminError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: format!("query inventory failed: {e}"),
+    })?;
+
+    rows_to_inventory(rows)
+}
+
+pub async fn get_store_inventory(
+    _admin: AdminPrincipal,
+    State(state): State<AppState>,
+    AxumPath(store_id): AxumPath<Uuid>,
+) -> Result<Json<Vec<StoreInventoryRow>>, AdminError> {
+    let rows = sqlx::query(
+        "SELECT store_id, product_id, quantity FROM store_inventory WHERE store_id = $1 ORDER BY product_id ASC",
+    )
+    .bind(store_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| AdminError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: format!("query inventory failed: {e}"),
+    })?;
+
+    rows_to_inventory(rows)
+}
+
+fn rows_to_inventory(rows: Vec<sqlx::postgres::PgRow>) -> Result<Json<Vec<StoreInventoryRow>>, AdminError> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(StoreInventoryRow {
+            store_id: row.try_get("store_id").map_err(|e| AdminError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: e.to_string(),
+            })?,
+            product_id: row.try_get("product_id").map_err(|e| AdminError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: e.to_string(),
+            })?,
+            quantity: row.try_get("quantity").map_err(|e| AdminError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: e.to_string(),
+            })?,
+        });
+    }
+    Ok(Json(out))
+}
+
+pub async fn trigger_backup(
+    _admin: AdminPrincipal,
+    State(state): State<AppState>,
+) -> Result<Json<BackupRunResult>, AdminError> {
+    let Some(config) = state.backup_config.clone() else {
+        return Err(AdminError {
+            status: StatusCode::BAD_REQUEST,
+            message: "backup_config not configured".to_string(),
+        });
+    };
+
+    let res = tokio::task::spawn_blocking(move || run_backup(&config))
+        .await
+        .map_err(|e| AdminError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("backup task join error: {e}"),
+        })?
+        .map_err(|e| AdminError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("backup failed: {e}"),
+        })?;
+
+    Ok(Json(res))
+}

@@ -1,0 +1,1096 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import App from '../App';
+import { CatalogView } from '../components/CatalogView';
+import { ConfigView } from '../components/ConfigView';
+import * as ipc from '../lib/ipc';
+import type {
+  LayawayDto,
+  ProductStockDto,
+  StoreStatusDto,
+} from '../types/pos';
+
+vi.mock('../lib/ipc', () => ({
+  getStoreStatus: vi.fn(),
+  listStores: vi.fn(),
+  importStoreProfile: vi.fn(),
+  importSeedDatabase: vi.fn(),
+  importStoreCredentials: vi.fn(),
+  updateSyncConfig: vi.fn(),
+  updateSupervisorPin: vi.fn(),
+  triggerSync: vi.fn(),
+  updatePrinterConfig: vi.fn(),
+  searchProducts: vi.fn(),
+  upsertProduct: vi.fn(),
+  listInventory: vi.fn(),
+  listProductStoreInventories: vi.fn(),
+  adjustInventory: vi.fn(),
+  quickAddZeroStock: vi.fn(),
+  createSale: vi.fn(),
+  listSalesHistory: vi.fn(),
+  getSaleDetail: vi.fn(),
+  reprintLastReceipt: vi.fn(),
+  openCashDrawer: vi.fn(),
+  verifyExchangePin: vi.fn(),
+  previewExchange: vi.fn(),
+  completeExchange: vi.fn(),
+  listClients: vi.fn(),
+  createClient: vi.fn(),
+  listActiveLayaways: vi.fn(),
+  getOverdue60dLayaways: vi.fn(),
+  openLayaway: vi.fn(),
+  recordLayawayPayment: vi.fn(),
+  cancelLayaway: vi.fn(),
+  getCorteSummary: vi.fn(),
+  closeCorte: vi.fn(),
+}));
+
+const mockedIpc = vi.mocked(ipc);
+
+const SAMPLE_PRODUCTS: ProductStockDto[] = [
+  {
+    id: 'prod-1',
+    sku: 'CAM-AZ-M',
+    barcode: '7501001',
+    name: 'Camisa Oxford Azul',
+    category: 'Camisas',
+    size: 'M',
+    color: 'Azul',
+    priceCents: 49900,
+    costCents: 25000,
+    active: true,
+    stockQty: 12,
+    apartadosQty: 3,
+  },
+  {
+    id: 'prod-2',
+    sku: 'PAN-NG-32',
+    barcode: '7501002',
+    name: 'Pantalón Chino Negro',
+    category: 'Pantalones',
+    size: '32',
+    color: 'Negro',
+    priceCents: 69900,
+    costCents: 35000,
+    active: true,
+    stockQty: 8,
+    apartadosQty: 2,
+  },
+];
+
+const MASTER_STATUS: StoreStatusDto = {
+  storeId: 'suc-master',
+  storeName: 'Matriz Centro',
+  role: 'master',
+  serverUrl: 'http://192.168.1.10:8080',
+  syncPendingCount: 0,
+  lastSyncAt: '2026-12-14T00:00:00Z',
+  lastSyncError: null,
+  printerName: 'EPSON-TM',
+  cashDrawerEnabled: true,
+  hasSyncToken: true,
+  isDefaultEmptyDb: false,
+};
+
+const SATELLITE_STATUS: StoreStatusDto = {
+  ...MASTER_STATUS,
+  storeId: 'suc-sat-1',
+  storeName: 'Sucursal Norte',
+  role: 'satellite',
+};
+
+const OVERDUE_LAYAWAY: LayawayDto = {
+  id: 'lay-1',
+  folio: 'AP-001',
+  clientId: 'cli-1',
+  clientName: 'María López',
+  clientPhone: '5551234567',
+  createdAt: '2026-09-01T10:00:00Z',
+  daysOpen: 75,
+  isOverdue60d: true,
+  totalCents: 100000,
+  paidCents: 40000,
+  balanceCents: 60000,
+  status: 'active',
+  items: [
+    {
+      productId: 'prod-1',
+      productName: 'Camisa Oxford Azul',
+      barcode: '7501001',
+      qty: 2,
+      unitPriceCents: 50000,
+    },
+  ],
+};
+
+function setupDefaultMocks(status: StoreStatusDto = MASTER_STATUS) {
+  mockedIpc.getStoreStatus.mockResolvedValue(status);
+  mockedIpc.listStores.mockResolvedValue([
+    {
+      id: 'suc-master',
+      code: 'MATRIZ',
+      name: 'Matriz Centro',
+      role: 'master',
+      isActive: true,
+    },
+    {
+      id: 'suc-sat-1',
+      code: 'NORTE',
+      name: 'Sucursal Norte',
+      role: 'satellite',
+      isActive: true,
+    },
+  ]);
+  mockedIpc.getOverdue60dLayaways.mockResolvedValue([]);
+  mockedIpc.searchProducts.mockResolvedValue(SAMPLE_PRODUCTS);
+  mockedIpc.listInventory.mockResolvedValue(SAMPLE_PRODUCTS);
+  mockedIpc.listProductStoreInventories.mockResolvedValue([
+    {
+      storeId: 'suc-master',
+      storeCode: 'MATRIZ',
+      storeName: 'Matriz Centro',
+      role: 'master',
+      stockQty: 12,
+      apartadosQty: 3,
+    },
+    {
+      storeId: 'suc-sat-1',
+      storeCode: 'NORTE',
+      storeName: 'Sucursal Norte',
+      role: 'satellite',
+      stockQty: 5,
+      apartadosQty: 1,
+    },
+  ]);
+  mockedIpc.quickAddZeroStock.mockResolvedValue({
+    ...SAMPLE_PRODUCTS[0],
+    stockQty: 5,
+  });
+  mockedIpc.listClients.mockResolvedValue([
+    { id: 'cli-1', name: 'María López', phone: '5551234567', notes: null },
+  ]);
+  mockedIpc.listActiveLayaways.mockResolvedValue([OVERDUE_LAYAWAY]);
+  mockedIpc.getCorteSummary.mockResolvedValue({
+    date: '2026-12-14',
+    salesCount: 4,
+    salesTotalCents: 195000,
+    cashCents: 100000,
+    cardCents: 80000,
+    transferCents: 0,
+    voucherCents: 15000,
+    layawayDepositsCents: 20000,
+    exchangesNetCents: 0,
+    expectedDrawerCents: 120000,
+  });
+  mockedIpc.listSalesHistory.mockResolvedValue([
+    {
+      ticketId: 't-1',
+      folio: 'V-100',
+      createdAt: '2026-12-14T12:00:00Z',
+      totalCents: 49900,
+      itemCount: 1,
+      isReadonlyArchive: false,
+    },
+  ]);
+  mockedIpc.getSaleDetail.mockResolvedValue({
+    ticketId: 't-1',
+    folio: 'V-100',
+    createdAt: '2026-12-14T12:00:00Z',
+    cashierName: 'Cajero',
+    totalCents: 49900,
+    isReadonlyArchive: false,
+    items: [
+      {
+        productId: 'prod-1',
+        barcode: '7501001',
+        name: 'Camisa Oxford Azul',
+        qty: 1,
+        unitPriceCents: 49900,
+        lineTotalCents: 49900,
+      },
+    ],
+    payments: [{ method: 'card', amountCents: 49900, reference: 'AUTH-999' }],
+  });
+  mockedIpc.cancelLayaway.mockResolvedValue({
+    ...OVERDUE_LAYAWAY,
+    status: 'cancelled',
+  });
+  mockedIpc.reprintLastReceipt.mockResolvedValue({
+    reprinted: true,
+    ticketId: 't-1',
+  });
+  mockedIpc.openCashDrawer.mockResolvedValue({ opened: true });
+}
+
+describe('POS Desktop App', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setupDefaultMocks();
+  });
+
+  it('handles all hotkeys F1-F12, INS, DEL, CTRL+P, ESC', async () => {
+    render(<App />);
+
+    await screen.findByText('Camisa Oxford Azul');
+
+    // Add item via INS (adds highlighted search result in SalesView? No, INS on window increments selected cart item; add via button first then INS/DEL)
+    const addButtons = screen.getAllByRole('button', { name: '+' });
+    fireEvent.click(addButtons[0]);
+    expect(screen.getByTestId('sales-total')).toHaveTextContent('$499.00');
+
+    // INS increments selected cart line
+    fireEvent.keyDown(window, { key: 'Insert' });
+    expect(screen.getByTestId('sales-total')).toHaveTextContent('$998.00');
+
+    // F12 opens checkout modal, ESC closes it
+    fireEvent.keyDown(window, { key: 'F12' });
+    expect(
+      screen.getByRole('dialog', { name: 'Cobrar Venta' }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(
+      screen.queryByRole('dialog', { name: 'Cobrar Venta' }),
+    ).not.toBeInTheDocument();
+
+    // DEL removes selected cart line
+    fireEvent.keyDown(window, { key: 'Delete' });
+    expect(screen.getByTestId('sales-total')).toHaveTextContent('$0.00');
+
+    // Verify nav tabs
+    const nav = screen.getByRole('navigation', { name: 'Navegación principal' });
+    for (const label of [
+      'F1 Venta',
+      'F2 Clientes',
+      'F3 Productos',
+      'F4 Inventario',
+      'F6 Corte',
+      'F8 Config',
+      'F9 Cambio',
+      'F11 Cajón',
+      'F12 Cobrar',
+    ]) {
+      expect(within(nav).getByRole('button', { name: label })).toBeInTheDocument();
+    }
+
+    // F2..F8 switch views and F1 returns
+    fireEvent.keyDown(window, { key: 'F2' });
+    expect(
+      await screen.findByText(/Clientes \(F2 Clientes\)/i),
+    ).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'F3' });
+    expect(
+      await screen.findByText(/\(F3 Productos\)/i),
+    ).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'F4' });
+    expect(
+      await screen.findByText(/Inventario de Sucursal \(F4 Inventario\)/i),
+    ).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'F5' });
+    expect(
+      await screen.findByText(/Clientes \(F2 Clientes\)/i),
+    ).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'F6' });
+    expect(await screen.findByText(/Corte de Caja \(F6 Corte\)/i)).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'F7' });
+    expect(
+      await screen.findByRole('dialog', { name: 'Historial de Ventas del Día' }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(
+      screen.queryByRole('dialog', { name: 'Historial de Ventas del Día' }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'F8' });
+    expect(
+      await screen.findByText(/Estado de Sucursal y Sincronización \(F8 Config\)/i),
+    ).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'F1' });
+    expect(await screen.findByText('Ticket de Venta Actual')).toBeInTheDocument();
+
+    // F9 opens exchange modal, ESC closes it
+    fireEvent.keyDown(window, { key: 'F9' });
+    expect(
+      screen.getByRole('dialog', { name: 'Cambio de Prenda' }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(
+      screen.queryByRole('dialog', { name: 'Cambio de Prenda' }),
+    ).not.toBeInTheDocument();
+
+    // F10 & CTRL+P trigger reprintLastReceipt, F11 triggers openCashDrawer
+    fireEvent.keyDown(window, { key: 'F10' });
+    fireEvent.keyDown(window, { key: 'p', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'F11' });
+
+    await waitFor(() => {
+      expect(mockedIpc.reprintLastReceipt).toHaveBeenCalledTimes(2);
+      expect(mockedIpc.openCashDrawer).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('shows read-only Apartados: N next to Existencia in F1, F3, and F4', async () => {
+    render(<App />);
+
+    // F1 Ventas
+    await screen.findByText('Camisa Oxford Azul');
+    expect(screen.getAllByText('Existencia: 12').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Apartados: 3').length).toBeGreaterThan(0);
+
+    // F3 Productos (Existencias por Sucursal table after lookup)
+    fireEvent.keyDown(window, { key: 'F3' });
+    await screen.findByText(/\(F3 Productos\)/i);
+    const barcodeEl = document.querySelector('#prod-barcode') as HTMLInputElement;
+    fireEvent.change(barcodeEl, { target: { value: '7501001' } });
+    fireEvent.blur(barcodeEl);
+    await screen.findByText('Existencias por Sucursal');
+    const storeRow = screen.getByText('Matriz Centro', { selector: 'td' }).closest('tr')!;
+    expect(within(storeRow).getByText('12')).toBeInTheDocument();
+    expect(within(storeRow).getByText('3')).toBeInTheDocument();
+
+    // F4 Inventario
+    fireEvent.keyDown(window, { key: 'F4' });
+    await screen.findByText(/Inventario de Sucursal/i);
+    await waitFor(() => {
+      expect(screen.getByText('Existencia: 12')).toBeInTheDocument();
+      expect(screen.getByText('Apartados: 3')).toBeInTheDocument();
+    });
+  });
+
+  it('shows persistent >60d overdue banner and jumps to F2 Clientes', async () => {
+    mockedIpc.getOverdue60dLayaways.mockResolvedValue([OVERDUE_LAYAWAY]);
+    render(<App />);
+
+    const banner = await screen.findByRole('alert');
+    expect(banner).toHaveTextContent('Apartados vencidos (>60 días): 1');
+
+    fireEvent.click(screen.getByRole('button', { name: /Ver en F2 Clientes/i }));
+    expect(
+      await screen.findByText(/Clientes \(F2 Clientes\)/i),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('AP-001')).toBeInTheDocument();
+  });
+
+  it('enforces PIN gate on no-receipt F9 Cambio and allows receipted exchange directly', async () => {
+    mockedIpc.previewExchange.mockResolvedValue({
+      requiresPin: true,
+      returnCreditCents: 49900,
+      replacementTotalCents: 69900,
+      netDueCents: 20000,
+    });
+    mockedIpc.verifyExchangePin.mockResolvedValue({
+      valid: true,
+      supervisorName: 'Ana Supervisor',
+    });
+    mockedIpc.completeExchange.mockResolvedValue({
+      exchangeId: 'ex-1',
+      folio: 'C-001',
+      returnCreditCents: 49900,
+      replacementTotalCents: 69900,
+      netDueCents: 20000,
+    });
+
+    render(<App />);
+    fireEvent.keyDown(window, { key: 'F9' });
+
+    await screen.findByRole('dialog', { name: 'Cambio de Prenda' });
+    const returnBtns = await screen.findAllByRole('button', { name: '+ Devuelve' });
+    const replaceBtns = await screen.findAllByRole('button', { name: '+ Lleva' });
+    fireEvent.click(returnBtns[0]);
+    fireEvent.click(replaceBtns[1]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Calcular Vista Previa' }));
+    await waitFor(() => expect(mockedIpc.previewExchange).toHaveBeenCalledTimes(1));
+
+    const confirmBtn = screen.getByRole('button', { name: 'Confirmar Cambio' });
+    expect(confirmBtn).toBeDisabled();
+
+    fireEvent.change(screen.getByLabelText('PIN de supervisor'), {
+      target: { value: '1234' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar PIN' }));
+
+    await screen.findByText(/PIN autorizado: Ana Supervisor/i);
+    expect(screen.getAllByText(/PIN autorizado/i)).toHaveLength(1);
+    expect(confirmBtn).toBeEnabled();
+
+    fireEvent.click(confirmBtn);
+    await waitFor(() => expect(mockedIpc.completeExchange).toHaveBeenCalledTimes(1));
+
+    // Now test receipted exchange proceeds directly without PIN
+    mockedIpc.previewExchange.mockResolvedValueOnce({
+      requiresPin: false,
+      returnCreditCents: 49900,
+      replacementTotalCents: 49900,
+      netDueCents: 0,
+    });
+
+    fireEvent.keyDown(window, { key: 'F9' });
+    await screen.findByRole('dialog', { name: 'Cambio de Prenda' });
+    fireEvent.change(screen.getByLabelText(/Folio \/ ID de Ticket Original/i), {
+      target: { value: 'V-100' },
+    });
+    const returnBtns2 = await screen.findAllByRole('button', { name: '+ Devuelve' });
+    fireEvent.click(returnBtns2[0]);
+    fireEvent.click(screen.getByRole('button', { name: 'Calcular Vista Previa' }));
+
+    const confirmBtn2 = await screen.findByRole('button', {
+      name: 'Confirmar Cambio',
+    });
+    await waitFor(() => expect(confirmBtn2).toBeEnabled());
+    fireEvent.click(confirmBtn2);
+    await waitFor(() => expect(mockedIpc.completeExchange).toHaveBeenCalledTimes(2));
+  });
+
+  it('locks F4 Inventario on satellite and allows adjustInventory on master', async () => {
+    setupDefaultMocks(SATELLITE_STATUS);
+    const { unmount } = render(<App />);
+
+    await screen.findByText('Sucursal Norte');
+    fireEvent.keyDown(window, { key: 'F4' });
+    expect(
+      await screen.findByText(/Solo lectura en sucursal Satélite/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Ajustar' })).not.toBeInTheDocument();
+    unmount();
+
+    // Master mode allows adjustment
+    setupDefaultMocks(MASTER_STATUS);
+    mockedIpc.adjustInventory.mockResolvedValue({
+      ...SAMPLE_PRODUCTS[0],
+      stockQty: 15,
+    });
+
+    render(<App />);
+    await screen.findByText('Matriz Centro');
+    fireEvent.keyDown(window, { key: 'F4' });
+
+    const adjustButtons = await screen.findAllByRole('button', { name: 'Ajustar' });
+    fireEvent.click(adjustButtons[0]);
+    fireEvent.change(screen.getByLabelText(/Delta/i), { target: { value: '3' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Aplicar Ajuste' }));
+
+    await waitFor(() => {
+      expect(mockedIpc.adjustInventory).toHaveBeenCalledWith(
+        expect.objectContaining({ productId: 'prod-1', deltaQty: 3 }),
+      );
+    });
+  });
+
+  it('supports 1-click store-profile.json import in F8 Config', async () => {
+    mockedIpc.importStoreProfile.mockResolvedValue(SATELLITE_STATUS);
+    render(<App />);
+
+    fireEvent.keyDown(window, { key: 'F8' });
+    const fileInput = await screen.findByLabelText(/Seleccionar store-profile\.json/i);
+    const jsonText = JSON.stringify({ storeId: 'suc-sat-1', role: 'satellite' });
+    const file = new File([jsonText], 'store-profile.json', {
+      type: 'application/json',
+    });
+
+    fireEvent.change(fileInput, { target: { files: [file] } });
+
+    await waitFor(() => {
+      expect(mockedIpc.importStoreProfile).toHaveBeenCalledWith({
+        profileJson: jsonText,
+        verifyingKeyHex: undefined,
+      });
+    });
+    expect((await screen.findAllByText(/Sucursal Norte/)).length).toBeGreaterThan(0);
+  });
+
+  it('renders zero grocery terms anywhere in the UI', async () => {
+    const { container } = render(<App />);
+    await screen.findByText('Camisa Oxford Azul');
+
+    const tabs: Array<string> = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9'];
+    const forbidden = /(b[aá]scula|granel|caducidad|recarga)/i;
+
+    for (const key of tabs) {
+      fireEvent.keyDown(window, { key });
+      await waitFor(() => {
+        expect(container.textContent ?? '').not.toMatch(forbidden);
+      });
+    }
+  });
+
+  it('Suite 1: resets 5000ms notice timeout even on repeated reprint-empty message', async () => {
+    mockedIpc.reprintLastReceipt.mockResolvedValue({
+      reprinted: false,
+      ticketId: null,
+    });
+    render(<App />);
+    await screen.findByText('Camisa Oxford Azul');
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        fireEvent.keyDown(window, { key: 'F10' });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'No hay ticket reciente para reimprimir.',
+      );
+
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'No hay ticket reciente para reimprimir.',
+      );
+
+      // Trigger identical notice again; timer should reset to 5000ms
+      await act(async () => {
+        fireEvent.keyDown(window, { key: 'F10' });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'No hay ticket reciente para reimprimir.',
+      );
+
+      await act(async () => {
+        vi.advanceTimersByTime(2500);
+      });
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Suite 2: ClientsView creates client, opens layaway with voucher/ref, records payment, and cancels inline', async () => {
+    mockedIpc.createClient.mockResolvedValue({
+      id: 'cli-2',
+      name: 'Juan Pérez',
+      phone: '5559998888',
+      notes: 'VIP',
+    });
+    mockedIpc.openLayaway.mockResolvedValue({
+      ...OVERDUE_LAYAWAY,
+      id: 'lay-2',
+      folio: 'AP-002',
+    });
+    mockedIpc.recordLayawayPayment.mockResolvedValue({
+      ...OVERDUE_LAYAWAY,
+      paidCents: 60000,
+      balanceCents: 40000,
+    });
+
+    const { container } = render(<App />);
+    await screen.findByText('Camisa Oxford Azul');
+    fireEvent.keyDown(window, { key: 'F2' });
+    await screen.findByText(/Clientes \(F2 Clientes\)/i);
+
+    // Create client
+    fireEvent.click(screen.getByRole('button', { name: '+ Nuevo Cliente' }));
+    fireEvent.change(container.querySelector('#client-name')!, {
+      target: { value: 'Juan Pérez' },
+    });
+    fireEvent.change(container.querySelector('#client-phone')!, {
+      target: { value: '5559998888' },
+    });
+    fireEvent.change(container.querySelector('#client-notes')!, {
+      target: { value: 'VIP' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar Cliente' }));
+
+    await waitFor(() => {
+      expect(mockedIpc.createClient).toHaveBeenCalledWith({
+        name: 'Juan Pérez',
+        phone: '5559998888',
+        notes: 'VIP',
+      });
+    });
+
+    // Open layaway with voucher + reference
+    const selectButtons = await screen.findAllByRole('button', {
+      name: 'Seleccionar',
+    });
+    fireEvent.click(selectButtons[0]);
+    const addProductButtons = await screen.findAllByRole('button', {
+      name: 'Agregar',
+    });
+    fireEvent.click(addProductButtons[0]);
+
+    fireEvent.change(container.querySelector('#layaway-deposit')!, {
+      target: { value: '100' },
+    });
+    fireEvent.change(container.querySelector('#layaway-open-method')!, {
+      target: { value: 'voucher' },
+    });
+    fireEvent.change(container.querySelector('#layaway-open-reference')!, {
+      target: { value: 'VALE-01' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Abrir Apartado' }));
+
+    await waitFor(() => {
+      expect(mockedIpc.openLayaway).toHaveBeenCalledWith({
+        input: expect.objectContaining({
+          clientId: 'cli-1',
+          depositCents: 10000,
+          paymentMethod: 'voucher',
+          reference: 'VALE-01',
+        }),
+      });
+    });
+
+    // Pay layaway (select card first so custom partial amount isn't overwritten by auto-fill)
+    const abonarButtons = await screen.findAllByRole('button', { name: 'Abonar' });
+    fireEvent.click(abonarButtons[0]);
+    fireEvent.change(container.querySelector('#layaway-pay-method')!, {
+      target: { value: 'card' },
+    });
+    fireEvent.change(container.querySelector('#layaway-pay-amount')!, {
+      target: { value: '200' },
+    });
+    fireEvent.change(container.querySelector('#layaway-pay-reference')!, {
+      target: { value: 'TARJ-12' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirmar Abono' }));
+
+    await waitFor(() => {
+      expect(mockedIpc.recordLayawayPayment).toHaveBeenCalledWith(
+        expect.objectContaining({
+          layawayId: 'lay-1',
+          amountCents: 20000,
+          paymentMethod: 'card',
+          reference: 'TARJ-12',
+        }),
+      );
+    });
+
+    // Cancel layaway via inline Confirmar
+    const cancelButtons = await screen.findAllByRole('button', {
+      name: 'Cancelar',
+    });
+    fireEvent.click(cancelButtons[0]);
+    const confirmCancelBtn = await screen.findByRole('button', {
+      name: 'Confirmar',
+    });
+    fireEvent.click(confirmCancelBtn);
+
+    await waitFor(() => {
+      expect(mockedIpc.cancelLayaway).toHaveBeenCalledWith({
+        layawayId: 'lay-1',
+      });
+    });
+  });
+
+  it('Suite 3: HistoryView opens via Historial button and F7, defaults date to todayLocalIso, and loads sale detail with Ref', async () => {
+    const now = new Date();
+    const expectedToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+    render(<App />);
+    await screen.findByText('Camisa Oxford Azul');
+
+    fireEvent.click(screen.getByRole('button', { name: /Historial/i }));
+    await screen.findByRole('dialog', { name: 'Historial de Ventas del Día' });
+
+    const dateInput = screen.getByLabelText('Fecha del historial') as HTMLInputElement;
+    expect(dateInput.value).toBe(expectedToday);
+
+    const saleRow = await screen.findByText('V-100');
+    fireEvent.click(saleRow);
+
+    await waitFor(() => {
+      expect(mockedIpc.getSaleDetail).toHaveBeenCalledWith({ ticketId: 't-1' });
+    });
+    expect(await screen.findByText(/· Ref: AUTH-999/)).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(
+      screen.queryByRole('dialog', { name: 'Historial de Ventas del Día' }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'F7' });
+    expect(
+      await screen.findByRole('dialog', { name: 'Historial de Ventas del Día' }),
+    ).toBeInTheDocument();
+  });
+
+  it('Suite 4: SalesView checkout auto-fills remainingCents for card/voucher and submits partial payments', async () => {
+    mockedIpc.createSale.mockResolvedValue({
+      ticketId: 't-new',
+      folio: 'V-101',
+      createdAt: '2026-12-14T13:00:00Z',
+      totalCents: 49900,
+      payments: [],
+      items: [],
+      printed: true,
+    });
+
+    const { container } = render(<App />);
+    await screen.findByText('Camisa Oxford Azul');
+
+    const addButtons = screen.getAllByRole('button', { name: '+' });
+    fireEvent.click(addButtons[0]);
+
+    fireEvent.keyDown(window, { key: 'F12' });
+    await screen.findByRole('dialog', { name: 'Cobrar Venta' });
+
+    const methodEl = container.querySelector('#checkout-method') as HTMLSelectElement;
+    fireEvent.change(methodEl, { target: { value: 'card' } });
+
+    const amountEl = container.querySelector('#checkout-amount') as HTMLInputElement;
+    expect(Number(amountEl.value)).toBe(499);
+    const refEl = container.querySelector('#checkout-reference') as HTMLInputElement;
+    expect(refEl).toBeInTheDocument();
+
+    fireEvent.change(amountEl, { target: { value: '200' } });
+    fireEvent.change(refEl, { target: { value: 'CARD-1' } });
+    fireEvent.click(screen.getByRole('button', { name: '+ Agregar pago parcial' }));
+
+    fireEvent.change(methodEl, { target: { value: 'voucher' } });
+    expect(Number((container.querySelector('#checkout-amount') as HTMLInputElement).value)).toBe(299);
+    fireEvent.change(container.querySelector('#checkout-reference')!, {
+      target: { value: 'VALE-2' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '+ Agregar pago parcial' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Confirmar Cobro' }));
+    await waitFor(() => {
+      expect(mockedIpc.createSale).toHaveBeenCalledWith({
+        input: expect.objectContaining({
+          payments: [
+            { method: 'card', amountCents: 20000, reference: 'CARD-1' },
+            { method: 'voucher', amountCents: 29900, reference: 'VALE-2' },
+          ],
+        }),
+      });
+    });
+  });
+
+  it('Suite 5: SalesView zero-stock modal calls quickAddZeroStock and adds 1 unit to cart', async () => {
+    const zeroProduct: ProductStockDto = {
+      ...SAMPLE_PRODUCTS[0],
+      id: 'prod-zero',
+      name: 'Chamarra Agotada',
+      barcode: '7509999',
+      stockQty: 0,
+      apartadosQty: 0,
+    };
+    mockedIpc.searchProducts.mockResolvedValue([zeroProduct]);
+    mockedIpc.quickAddZeroStock.mockResolvedValue({
+      ...zeroProduct,
+      stockQty: 5,
+    });
+
+    const { container } = render(<App />);
+    await screen.findByText('Chamarra Agotada');
+
+    fireEvent.click(screen.getByRole('button', { name: '+' }));
+    await screen.findByRole('dialog', {
+      name: 'Sin existencia — Alta rápida temporal',
+    });
+
+    fireEvent.change(container.querySelector('#zero-stock-qty')!, {
+      target: { value: '5' },
+    });
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Ingresar y Agregar al Ticket' }),
+    );
+
+    await waitFor(() => {
+      expect(mockedIpc.quickAddZeroStock).toHaveBeenCalledWith({
+        productId: 'prod-zero',
+        qty: 5,
+      });
+    });
+    expect(screen.getByTestId('sales-total')).toHaveTextContent('$499.00');
+  });
+
+  it('Suite 6: CatalogView hides #prod-sku, loads store inventories on blur, and enforces Master vs Satellite permissions', async () => {
+    const { container, unmount } = render(<App />);
+    await screen.findByText('Camisa Oxford Azul');
+
+    fireEvent.keyDown(window, { key: 'F3' });
+    await screen.findByText(/\(F3 Productos\)/i);
+
+    expect(container.querySelector('#prod-sku')).toBeNull();
+    expect(
+      screen.getByRole('button', { name: 'Guardar Prenda' }),
+    ).toBeInTheDocument();
+
+    const barcodeInput = container.querySelector('#prod-barcode') as HTMLInputElement;
+    fireEvent.change(barcodeInput, { target: { value: '7501001' } });
+    fireEvent.blur(barcodeInput);
+
+    await waitFor(() => {
+      expect(mockedIpc.listProductStoreInventories).toHaveBeenCalledWith({
+        productId: 'prod-1',
+      });
+    });
+    expect(
+      await screen.findByRole('button', { name: 'Actualizar Prenda' }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText(/Prenda existente encontrada/i)).toHaveLength(1);
+    expect(await screen.findByText('Existencias por Sucursal')).toBeInTheDocument();
+    expect(
+      screen.getAllByRole('button', { name: 'Ajustar' }).length,
+    ).toBeGreaterThan(0);
+
+    const invCallsBeforeReblur = mockedIpc.listProductStoreInventories.mock.calls.length;
+    fireEvent.blur(barcodeInput);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 180));
+    });
+    expect(mockedIpc.listProductStoreInventories).toHaveBeenCalledTimes(invCallsBeforeReblur);
+    expect(screen.getAllByText(/Prenda existente encontrada/i)).toHaveLength(1);
+
+    unmount();
+
+    // Satellite mode
+    setupDefaultMocks(SATELLITE_STATUS);
+    const satRender = render(<App />);
+    await satRender.findByText('Sucursal Norte');
+    fireEvent.keyDown(window, { key: 'F3' });
+    await satRender.findByText(/\(F3 Productos\)/i);
+
+    const nameInput = satRender.container.querySelector('#prod-name') as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: 'Camisa Oxford Azul' } });
+    fireEvent.blur(nameInput);
+
+    await waitFor(() => {
+      expect(mockedIpc.listProductStoreInventories).toHaveBeenCalledWith({
+        productId: 'prod-1',
+      });
+    });
+    expect(
+      await satRender.findByRole('button', { name: 'Actualizar Precio' }),
+    ).toBeInTheDocument();
+    expect(
+      await satRender.findByText('Existencias por Sucursal'),
+    ).toBeInTheDocument();
+    expect(
+      satRender.queryByRole('button', { name: 'Ajustar' }),
+    ).not.toBeInTheDocument();
+    expect(satRender.getAllByText(/Prenda existente encontrada/i)).toHaveLength(1);
+
+    // Let CatalogView blur suggestion timeout settle before test teardown
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 180));
+    });
+    satRender.unmount();
+
+    // Selecting a suggestion via mouseDown + blur must fire onNotify only once
+    const onNotify = vi.fn();
+    const directRender = render(
+      <CatalogView storeStatus={MASTER_STATUS} onNotify={onNotify} />,
+    );
+    const directBarcode = directRender.container.querySelector('#prod-barcode') as HTMLInputElement;
+    fireEvent.change(directBarcode, { target: { value: '7501001' } });
+    const suggestionBtn = await directRender.findByRole('button', {
+      name: /Camisa Oxford Azul/i,
+    });
+    fireEvent.mouseDown(suggestionBtn);
+    fireEvent.blur(directBarcode);
+    await waitFor(() => {
+      expect(onNotify).toHaveBeenCalledWith(
+        'Prenda existente encontrada — modo actualización',
+      );
+    });
+    expect(onNotify).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 180));
+    });
+  });
+
+  it('Suite 7: InventoryView switches store in Master mode and supports barcode scan -> qty focus -> adjustInventory', async () => {
+    mockedIpc.adjustInventory.mockResolvedValue({
+      ...SAMPLE_PRODUCTS[0],
+      stockQty: 16,
+    });
+
+    const { container } = render(<App />);
+    await screen.findByText('Camisa Oxford Azul');
+
+    fireEvent.keyDown(window, { key: 'F4' });
+    await screen.findByText(/Inventario de Sucursal \(F4 Inventario\)/i);
+    await screen.findByText('Camisa Oxford Azul');
+
+    const storeSelect = container.querySelector('#inv-store-select') as HTMLSelectElement;
+    expect(storeSelect).toBeInTheDocument();
+    fireEvent.change(storeSelect, { target: { value: 'suc-sat-1' } });
+
+    await waitFor(() => {
+      expect(mockedIpc.listInventory).toHaveBeenCalledWith(
+        expect.objectContaining({ storeId: 'suc-sat-1' }),
+      );
+    });
+    await screen.findByText('Camisa Oxford Azul');
+
+    const scanBarcode = container.querySelector('#inv-scan-barcode') as HTMLInputElement;
+    const scanQty = container.querySelector('#inv-scan-qty') as HTMLInputElement;
+    fireEvent.change(scanBarcode, { target: { value: '7501001' } });
+    fireEvent.keyDown(scanBarcode, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(document.activeElement).toBe(scanQty);
+    });
+
+    fireEvent.change(scanQty, { target: { value: '4' } });
+    fireEvent.keyDown(scanQty, { key: 'Enter' });
+
+    await waitFor(() => {
+      expect(mockedIpc.adjustInventory).toHaveBeenCalledWith({
+        productId: 'prod-1',
+        storeId: 'suc-sat-1',
+        deltaQty: 4,
+        reason: 'Ingreso por escaneo Master',
+      });
+    });
+  });
+
+  it('Suite 8: CorteView renders VALETODO KPI with formatted voucherCents', async () => {
+    render(<App />);
+    await screen.findByText('Camisa Oxford Azul');
+
+    fireEvent.keyDown(window, { key: 'F6' });
+    await screen.findByText(/Corte de Caja \(F6 Corte\)/i);
+
+    expect(await screen.findByText('VALETODO')).toBeInTheDocument();
+    expect(await screen.findByText('$150.00')).toBeInTheDocument();
+  });
+
+  it('Suite 9: First-run empty DB banner renders, navigates to Config, and is dismissible', async () => {
+    setupDefaultMocks({
+      ...MASTER_STATUS,
+      isDefaultEmptyDb: true,
+      hasSyncToken: false,
+    });
+
+    render(<App />);
+    const banner = await screen.findByRole('region', {
+      name: 'Configuración inicial',
+    });
+    expect(banner).toHaveTextContent(/Base de datos inicial vacía/i);
+
+    fireEvent.click(within(banner).getByRole('button', { name: 'Ir a F8 Config' }));
+    await screen.findByText(/Estado de Sucursal y Sincronización \(F8 Config\)/i);
+
+    fireEvent.click(
+      within(banner).getByRole('button', { name: 'Ocultar aviso inicial' }),
+    );
+    expect(
+      screen.queryByRole('region', { name: 'Configuración inicial' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('Suite 10: ConfigView imports seed .db, store credentials, sync config, and updates supervisor PIN', async () => {
+    const onStatusUpdated = vi.fn();
+    const onNotify = vi.fn();
+
+    mockedIpc.importSeedDatabase.mockResolvedValue({
+      ...MASTER_STATUS,
+      storeName: 'Sucursal Semilla',
+      isDefaultEmptyDb: false,
+    });
+    mockedIpc.importStoreCredentials.mockResolvedValue({
+      ...MASTER_STATUS,
+      hasSyncToken: true,
+      serverUrl: 'https://100.64.0.20:8443',
+    });
+    mockedIpc.updateSyncConfig.mockResolvedValue({
+      ...MASTER_STATUS,
+      serverUrl: 'https://100.64.0.30:8443',
+      hasSyncToken: true,
+    });
+    mockedIpc.updateSupervisorPin.mockResolvedValue(MASTER_STATUS);
+
+    const { container } = render(
+      <ConfigView
+        storeStatus={{ ...MASTER_STATUS, hasSyncToken: false, serverUrl: '' }}
+        onStatusUpdated={onStatusUpdated}
+        onNotify={onNotify}
+      />,
+    );
+
+    // 1. Seed .db import
+    const dbInput = container.querySelector('#cfg-seed-db-file') as HTMLInputElement;
+    const dbFile = new File([new Uint8Array([0x53, 0x51, 0x4c, 0x69])], 'seed.db', {
+      type: 'application/octet-stream',
+    });
+    Object.defineProperty(dbFile, 'arrayBuffer', {
+      value: async () => new Uint8Array([0x53, 0x51, 0x4c, 0x69]).buffer,
+    });
+    fireEvent.change(dbInput, { target: { files: [dbFile] } });
+
+    await waitFor(() => {
+      expect(mockedIpc.importSeedDatabase).toHaveBeenCalledWith({
+        dbBase64: 'U1FMaQ==',
+      });
+    });
+    expect(onNotify).toHaveBeenCalledWith('Base de datos importada: Sucursal Semilla');
+
+    // 2. Store credentials JSON import
+    const credsInput = container.querySelector('#cfg-credentials-file') as HTMLInputElement;
+    const credsPayload = '{"store_id":"suc-master","bearer_token":"tok-123"}';
+    const credsFile = new File([credsPayload], 'store-credentials.json', {
+      type: 'application/json',
+    });
+    Object.defineProperty(credsFile, 'text', {
+      value: async () => credsPayload,
+    });
+    fireEvent.change(credsInput, { target: { files: [credsFile] } });
+
+    await waitFor(() => {
+      expect(mockedIpc.importStoreCredentials).toHaveBeenCalledWith({
+        credentialsJson: credsPayload,
+      });
+    });
+    expect(onNotify).toHaveBeenCalledWith(
+      'Credenciales de sincronización importadas.',
+    );
+
+    // 3. Sync config form
+    fireEvent.change(container.querySelector('#cfg-server-url') as HTMLInputElement, {
+      target: { value: 'https://100.64.0.30:8443' },
+    });
+    fireEvent.change(container.querySelector('#cfg-sync-token') as HTMLInputElement, {
+      target: { value: 'tok-updated' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar Sync' }));
+
+    await waitFor(() => {
+      expect(mockedIpc.updateSyncConfig).toHaveBeenCalledWith({
+        serverUrl: 'https://100.64.0.30:8443',
+        syncToken: 'tok-updated',
+      });
+    });
+    expect(onNotify).toHaveBeenCalledWith(
+      'Configuración de sincronización guardada.',
+    );
+
+    // 4. Supervisor PIN form
+    fireEvent.change(container.querySelector('#cfg-current-pin') as HTMLInputElement, {
+      target: { value: '1234' },
+    });
+    fireEvent.change(container.querySelector('#cfg-new-pin') as HTMLInputElement, {
+      target: { value: '5678' },
+    });
+    fireEvent.change(
+      container.querySelector('#cfg-supervisor-name') as HTMLInputElement,
+      { target: { value: 'Gerente Turno' } },
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Actualizar PIN' }));
+
+    await waitFor(() => {
+      expect(mockedIpc.updateSupervisorPin).toHaveBeenCalledWith({
+        currentPin: '1234',
+        newPin: '5678',
+        supervisorName: 'Gerente Turno',
+      });
+    });
+    expect(onNotify).toHaveBeenCalledWith('PIN de supervisor actualizado.');
+  });
+});

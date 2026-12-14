@@ -1,0 +1,264 @@
+name: Windows Build & Workspace CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    name: Workspace Tests & Frontend Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libudev-dev pkg-config
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588924cb7e132bf80153c306ac2fb33e85e7 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@a7487c4e8975a5d8719cb0741215234208a4058d # v4.0.0
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@39370e3998a6bb59f236f0141680512cf10f91fef # v4.0.0
+        with:
+          node-version: "22"
+
+      - name: Run frontend typecheck and tests
+        run: |
+          if [ -f "apps/pos-desktop/package.json" ]; then
+            pnpm --dir apps/pos-desktop install --frozen-lockfile
+            pnpm --dir apps/pos-desktop typecheck
+            pnpm --dir apps/pos-desktop test
+          elif [ -f "package.json" ]; then
+            pnpm install --frozen-lockfile
+            pnpm typecheck
+            pnpm test
+          else
+            echo "No frontend package.json scaffolded yet; skipping frontend checks."
+          fi
+
+  build-windows:
+    name: Build Windows Artifacts
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain with Windows x64 and Win32 targets
+        uses: dtolnay/rust-toolchain@683b588924cb7e132bf80153c306ac2fb33e85e7 # master
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@a7487c4e8975a5d8719cb0741215234208a4058d # v4.0.0
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@39370e3998a6bb59f236f0141680512cf10f91fef # v4.0.0
+        with:
+          node-version: "22"
+
+      - name: Build pos-desktop (Windows x64)
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (Test-Path "apps/pos-desktop/package.json") {
+            pnpm --dir apps/pos-desktop install --frozen-lockfile
+            pnpm --dir apps/pos-desktop tauri build --target x86_64-pc-windows-msvc
+          } else {
+            cargo build --release -p pos-desktop --target x86_64-pc-windows-msvc
+          }
+
+      - name: Build store-port-wizard (Windows x64)
+        shell: pwsh
+        run: cargo build --release -p store-port-wizard --target x86_64-pc-windows-msvc
+
+      - name: Build master-server (Windows x64)
+        shell: pwsh
+        run: cargo build --release -p master-server --target x86_64-pc-windows-msvc
+
+      - name: Build fdb-migrator (Win32 i686 for Firebird 2.5.9 fbembed.dll and x64)
+        shell: pwsh
+        run: |
+          cargo build --release -p fdb-migrator --target i686-pc-windows-msvc
+          cargo build --release -p fdb-migrator --target x86_64-pc-windows-msvc
+
+      - name: Download Firebird 2.5.9 Win32 Embedded (best-effort)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $fbDir = "dist-windows/fbembed"
+          New-Item -ItemType Directory -Force -Path $fbDir | Out-Null
+          $zipPath = Join-Path $env:RUNNER_TEMP "Firebird-2.5.9.27139-0_Win32_embed.zip"
+          $urls = @(
+            "https://github.com/FirebirdSQL/firebird/releases/download/R2_5_9/Firebird-2.5.9.27139-0_Win32_embed.zip",
+            "https://sourceforge.net/projects/firebird/files/firebird-win32/2.5.9-Release/Firebird-2.5.9.27139-0_Win32_embed.zip/download"
+          )
+          $downloaded = $false
+          foreach ($url in $urls) {
+            try {
+              Write-Host "Downloading Firebird Win32 Embedded from $url ..."
+              Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing -TimeoutSec 60
+              if ((Test-Path $zipPath) -and ((Get-Item $zipPath).Length -gt 1000000)) {
+                $downloaded = $true
+                break
+              }
+            } catch {
+              Write-Warning "Failed to download from $url : $_"
+            }
+          }
+          if (-not $downloaded) {
+            throw "Could not download Firebird 2.5.9 Win32 Embedded archive from mirrors."
+          }
+          $extractTmp = Join-Path $env:RUNNER_TEMP "fbembed-extract"
+          if (Test-Path $extractTmp) { Remove-Item -Recurse -Force $extractTmp }
+          Expand-Archive -Path $zipPath -DestinationPath $extractTmp -Force
+          $requiredFiles = @("fbembed.dll", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg")
+          foreach ($f in $requiredFiles) {
+            $found = Get-ChildItem -Path $extractTmp -Filter $f -Recurse -File | Select-Object -First 1
+            if ($found) { Copy-Item -Force $found.FullName (Join-Path $fbDir $f) }
+          }
+          $fbintl = Get-ChildItem -Path $extractTmp -Filter "fbintl.dll" -Recurse -File | Select-Object -First 1
+          if ($fbintl) {
+            New-Item -ItemType Directory -Force -Path (Join-Path $fbDir "intl") | Out-Null
+            Copy-Item -Force $fbintl.FullName (Join-Path $fbDir "intl/fbintl.dll")
+          }
+          $gbak = Get-ChildItem -Path $extractTmp -Filter "gbak.exe" -Recurse -File | Select-Object -First 1
+          if ($gbak) { Copy-Item -Force $gbak.FullName (Join-Path $fbDir "gbak.exe") }
+          if (-not (Test-Path (Join-Path $fbDir "fbembed.dll"))) {
+            throw "fbembed.dll missing after extraction."
+          }
+
+      - name: Stage Windows artifacts, POS-LocalTest, and POS-Production-Kit
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-windows/pos-desktop | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-windows/pos-desktop-portable | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-windows/store-port-wizard | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-windows/master-server | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-windows/fdb-migrator-win32 | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-windows/local-test | Out-Null
+
+          $localKit = "dist-windows/POS-LocalTest"
+          $prodKit = "dist-windows/POS-Production-Kit"
+          New-Item -ItemType Directory -Force -Path "$localKit/fdb-migrator-win32", "$localKit/fbembed", "$localKit/installer", "$localKit/tools/local-test" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$prodKit/installer", "$prodKit/fdb-migrator-win32", "$prodKit/fbembed", "$prodKit/scripts", "$prodKit/tools/production-setup" | Out-Null
+
+          if (Test-Path "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle") {
+            Copy-Item -Recurse -Force "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/*" dist-windows/pos-desktop/
+            Get-ChildItem -Path "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle" -Recurse -Include "*.exe","*.msi" | ForEach-Object {
+              Copy-Item -Force $_.FullName "$localKit/installer/"
+              Copy-Item -Force $_.FullName "$prodKit/installer/"
+            }
+          } elseif (Test-Path "target/x86_64-pc-windows-msvc/release/pos-desktop.exe") {
+            Copy-Item -Force "target/x86_64-pc-windows-msvc/release/pos-desktop.exe" dist-windows/pos-desktop/
+          }
+
+          if (Test-Path "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/pos-desktop.exe") {
+            Copy-Item -Force "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/pos-desktop.exe" dist-windows/pos-desktop-portable/
+            Copy-Item -Force "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/pos-desktop.exe" "$localKit/"
+          } elseif (Test-Path "target/x86_64-pc-windows-msvc/release/pos-desktop.exe") {
+            Copy-Item -Force "target/x86_64-pc-windows-msvc/release/pos-desktop.exe" dist-windows/pos-desktop-portable/
+            Copy-Item -Force "target/x86_64-pc-windows-msvc/release/pos-desktop.exe" "$localKit/"
+          }
+
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/store-port-wizard.exe" dist-windows/store-port-wizard/
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/store-port-wizard.exe" "$localKit/"
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/store-port-wizard.exe" "$prodKit/"
+
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/master-server.exe" dist-windows/master-server/
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/master-server.exe" "$prodKit/"
+
+          Copy-Item -Force "target/i686-pc-windows-msvc/release/fdb-migrator.exe" dist-windows/fdb-migrator-win32/
+          Copy-Item -Force "target/i686-pc-windows-msvc/release/fdb-migrator.exe" "$localKit/fdb-migrator-win32/"
+          Copy-Item -Force "target/i686-pc-windows-msvc/release/fdb-migrator.exe" "$prodKit/fdb-migrator-win32/"
+
+          if (Test-Path "dist-windows/fbembed/fbembed.dll") {
+            Copy-Item -Recurse -Force "dist-windows/fbembed/*" "$localKit/fbembed/"
+            Copy-Item -Recurse -Force "dist-windows/fbembed/*" "$localKit/fdb-migrator-win32/"
+            Copy-Item -Recurse -Force "dist-windows/fbembed/*" "$prodKit/fbembed/"
+            Copy-Item -Recurse -Force "dist-windows/fbembed/*" "$prodKit/fdb-migrator-win32/"
+          }
+
+          if (Test-Path "tools/local-test") {
+            Copy-Item -Recurse -Force "tools/local-test/*" dist-windows/local-test/
+            Copy-Item -Recurse -Force "tools/local-test/*" "$localKit/tools/local-test/"
+            Get-ChildItem -Path "tools/local-test" -Filter "*.bat" -File | ForEach-Object {
+              Copy-Item -Force $_.FullName "$localKit/"
+            }
+          }
+          if (Test-Path "tools/production-setup") {
+            Copy-Item -Recurse -Force "tools/production-setup/*" "$prodKit/tools/production-setup/"
+            Get-ChildItem -Path "tools/production-setup" -Filter "*.bat" -File | ForEach-Object {
+              Copy-Item -Force $_.FullName "$prodKit/"
+            }
+          }
+          if (Test-Path "apps/master-server/scripts") {
+            Copy-Item -Recurse -Force "apps/master-server/scripts/*" "$prodKit/scripts/"
+          }
+
+          if (Test-Path "docs/local-test-handbook.md") {
+            Copy-Item -Force "docs/local-test-handbook.md" dist-windows/local-test/
+            Copy-Item -Force "docs/local-test-handbook.md" "$localKit/local-test-handbook.md"
+          }
+          if (Test-Path "docs/cutover-runbook.md") {
+            Copy-Item -Force "docs/cutover-runbook.md" "$prodKit/cutover-runbook.md"
+          }
+
+          @"
+          Firebird 2.5.9 Win32 Embedded Reader Bundle Instructions
+          =========================================================
+          1. Obtain the official Firebird 2.5.9 Win32 (32-bit, x86) Embedded ZIP archive
+             (Firebird-2.5.9.27139-0_Win32_embed.zip) from firebirdsql.org.
+          2. If not already bundled in fbembed/ and fdb-migrator-win32/, place
+             fbembed.dll, icudt30.dll, icuin30.dll, icuuc30.dll, ib_util.dll,
+             firebird.msg, and intl/fbintl.dll in the same directory as 32-bit fdb-migrator.exe.
+          3. Run fdb-migrator.exe on the store Windows PC to read legacy .FDB files
+             offline without installing a Firebird service.
+          "@ | Set-Content -Encoding UTF8 dist-windows/fdb-migrator-win32/README-fbembed.txt
+          Copy-Item -Force dist-windows/fdb-migrator-win32/README-fbembed.txt "$localKit/fdb-migrator-win32/README-fbembed.txt"
+          Copy-Item -Force dist-windows/fdb-migrator-win32/README-fbembed.txt "$prodKit/fdb-migrator-win32/README-fbembed.txt"
+
+          Compress-Archive -Path "$localKit" -DestinationPath "dist-windows/POS-LocalTest.zip" -Force
+          Compress-Archive -Path "$prodKit" -DestinationPath "dist-windows/POS-Production-Kit.zip" -Force
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb480a # v4.4.0
+        with:
+          name: windows-artifacts
+          path: dist-windows/
+          if-no-files-found: error

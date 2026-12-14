@@ -1,0 +1,595 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  adjustInventory,
+  listProductStoreInventories,
+  searchProducts,
+  upsertProduct,
+} from '../lib/ipc';
+import { formatCents, parsePesosToCents } from '../lib/format';
+import type {
+  ProductStockDto,
+  ProductStoreStockDto,
+  ProductUpsertInput,
+  StoreStatusDto,
+} from '../types/pos';
+
+interface CatalogViewProps {
+  storeStatus: StoreStatusDto | null;
+  onNotify: (text: string, isError?: boolean) => void;
+}
+
+const EMPTY_FORM: {
+  id: string | null;
+  barcode: string;
+  name: string;
+  category: string;
+  size: string;
+  color: string;
+  pricePesos: string;
+  costPesos: string;
+  active: boolean;
+} = {
+  id: null,
+  barcode: '',
+  name: '',
+  category: 'Ropa',
+  size: 'M',
+  color: 'Negro',
+  pricePesos: '0.00',
+  costPesos: '0.00',
+  active: true,
+};
+
+export const CatalogView: React.FC<CatalogViewProps> = ({
+  storeStatus,
+  onNotify,
+}) => {
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [loadedProduct, setLoadedProduct] = useState<ProductStockDto | null>(null);
+  const [storeInventories, setStoreInventories] = useState<ProductStoreStockDto[]>([]);
+  const [barcodeSuggestions, setBarcodeSuggestions] = useState<ProductStockDto[]>([]);
+  const [nameSuggestions, setNameSuggestions] = useState<ProductStockDto[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [storeDeltas, setStoreDeltas] = useState<Record<string, string>>({});
+  const [adjustingStoreId, setAdjustingStoreId] = useState<string | null>(null);
+
+  const lookupSeqRef = useRef(0);
+  const loadedProductIdRef = useRef<string | null>(null);
+  const selectingSuggestionRef = useRef(false);
+  const isMaster = storeStatus?.role === 'master';
+
+  async function loadStoreStocks(productId: string) {
+    try {
+      const stocks = await listProductStoreInventories({ productId });
+      setStoreInventories(stocks);
+    } catch (err) {
+      onNotify(
+        err instanceof Error
+          ? err.message
+          : 'Error cargando existencias por sucursal',
+        true,
+      );
+    }
+  }
+
+  async function selectExistingProduct(p: ProductStockDto) {
+    if (loadedProductIdRef.current === p.id) return;
+    loadedProductIdRef.current = p.id;
+    setLoadedProduct(p);
+    setForm({
+      id: p.id,
+      barcode: p.barcode,
+      name: p.name,
+      category: p.category,
+      size: p.size,
+      color: p.color,
+      pricePesos: (p.priceCents / 100).toFixed(2),
+      costPesos: (p.costCents / 100).toFixed(2),
+      active: p.active,
+    });
+    setBarcodeSuggestions([]);
+    setNameSuggestions([]);
+    onNotify('Prenda existente encontrada — modo actualización');
+    await loadStoreStocks(p.id);
+  }
+
+  function handleReset() {
+    lookupSeqRef.current += 1;
+    loadedProductIdRef.current = null;
+    selectingSuggestionRef.current = false;
+    setForm(EMPTY_FORM);
+    setLoadedProduct(null);
+    setStoreInventories([]);
+    setBarcodeSuggestions([]);
+    setNameSuggestions([]);
+    setStoreDeltas({});
+  }
+
+  async function runSuggestions(
+    query: string,
+    target: 'barcode' | 'name',
+  ) {
+    const trimmed = query.trim();
+    if (!trimmed || form.id) {
+      if (target === 'barcode') setBarcodeSuggestions([]);
+      else setNameSuggestions([]);
+      return;
+    }
+    const seq = ++lookupSeqRef.current;
+    try {
+      const matches = await searchProducts({ query: trimmed, limit: 8 });
+      if (seq !== lookupSeqRef.current) return;
+      if (target === 'barcode') setBarcodeSuggestions(matches);
+      else setNameSuggestions(matches);
+    } catch {
+      // ignore live suggestion errors
+    }
+  }
+
+  async function handleBarcodeBlur() {
+    setTimeout(() => setBarcodeSuggestions([]), 150);
+    if (
+      selectingSuggestionRef.current ||
+      loadedProductIdRef.current ||
+      form.id ||
+      !form.barcode.trim()
+    ) {
+      return;
+    }
+    const code = form.barcode.trim().toLowerCase();
+    try {
+      const matches = await searchProducts({ query: form.barcode.trim(), limit: 10 });
+      if (selectingSuggestionRef.current || loadedProductIdRef.current) return;
+      const exact = matches.find((p) => p.barcode.toLowerCase() === code);
+      if (exact) {
+        await selectExistingProduct(exact);
+      }
+    } catch {
+      // ignore blur lookup failure
+    }
+  }
+
+  async function handleNameBlur() {
+    setTimeout(() => setNameSuggestions([]), 150);
+    if (
+      selectingSuggestionRef.current ||
+      loadedProductIdRef.current ||
+      form.id ||
+      !form.name.trim()
+    ) {
+      return;
+    }
+    const nameLower = form.name.trim().toLowerCase();
+    try {
+      const matches = await searchProducts({ query: form.name.trim(), limit: 10 });
+      if (selectingSuggestionRef.current || loadedProductIdRef.current) return;
+      const exact = matches.find((p) => p.name.toLowerCase() === nameLower);
+      if (exact) {
+        await selectExistingProduct(exact);
+      }
+    } catch {
+      // ignore blur lookup failure
+    }
+  }
+
+  useEffect(() => {
+    if (loadedProduct?.id) {
+      void loadStoreStocks(loadedProduct.id);
+    }
+  }, [loadedProduct?.id]);
+
+  async function handleSave(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isMaster && !form.id) {
+      onNotify(
+        'En sucursal Satélite está bloqueado crear nuevas prendas.',
+        true,
+      );
+      return;
+    }
+    if (!form.name.trim() || !form.barcode.trim()) {
+      onNotify('Código de barras y descripción son obligatorios.', true);
+      return;
+    }
+    setSaving(true);
+    try {
+      const input: ProductUpsertInput = {
+        id: form.id,
+        sku: loadedProduct ? loadedProduct.sku : form.barcode.trim(),
+        barcode: form.barcode.trim(),
+        name: form.name.trim(),
+        category: form.category.trim() || 'General',
+        size: form.size.trim() || 'Unitalla',
+        color: form.color.trim() || 'Surtido',
+        priceCents: parsePesosToCents(form.pricePesos),
+        costCents: parsePesosToCents(form.costPesos),
+        active: form.active,
+      };
+      const saved = await upsertProduct({ input });
+      loadedProductIdRef.current = saved.id;
+      setLoadedProduct(saved);
+      setForm({
+        id: saved.id,
+        barcode: saved.barcode,
+        name: saved.name,
+        category: saved.category,
+        size: saved.size,
+        color: saved.color,
+        pricePesos: (saved.priceCents / 100).toFixed(2),
+        costPesos: (saved.costCents / 100).toFixed(2),
+        active: saved.active,
+      });
+      onNotify(
+        form.id
+          ? isMaster
+            ? `Prenda "${saved.name}" actualizada.`
+            : `Precio actualizado para "${saved.name}".`
+          : `Prenda "${saved.name}" guardada.`,
+      );
+      await loadStoreStocks(saved.id);
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Error guardando prenda',
+        true,
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleStoreAdjust(storeStock: ProductStoreStockDto) {
+    if (!isMaster || !form.id) return;
+    const raw = storeDeltas[storeStock.storeId] ?? '';
+    const parsedDelta = parseInt(raw, 10);
+    if (!Number.isFinite(parsedDelta) || parsedDelta === 0) {
+      onNotify('Ingresa una cantidad de ajuste distinta de 0.', true);
+      return;
+    }
+    setAdjustingStoreId(storeStock.storeId);
+    try {
+      await adjustInventory({
+        productId: form.id,
+        storeId: storeStock.storeId,
+        deltaQty: parsedDelta,
+        reason: 'Ajuste desde catálogo Master',
+      });
+      setStoreDeltas((prev) => ({ ...prev, [storeStock.storeId]: '' }));
+      onNotify(
+        `Existencia ajustada en ${storeStock.storeName} (${parsedDelta > 0 ? `+${parsedDelta}` : parsedDelta}).`,
+      );
+      await loadStoreStocks(form.id);
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Error ajustando existencia',
+        true,
+      );
+    } finally {
+      setAdjustingStoreId(null);
+    }
+  }
+
+  const nonPriceDisabled = !isMaster && Boolean(form.id);
+  const metadataDisabled = !isMaster;
+
+  const submitLabel = saving
+    ? 'Guardando...'
+    : form.id
+      ? isMaster
+        ? 'Actualizar Prenda'
+        : 'Actualizar Precio'
+      : 'Guardar Prenda';
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {!isMaster && (
+        <div className="notice-readonly" role="status">
+          Sucursal Satélite: no es posible crear nuevas prendas. Busca una prenda existente por código o descripción para actualizar su precio.
+        </div>
+      )}
+
+      <div className="panel">
+        <div className="panel-header">
+          <h2>
+            {form.id
+              ? isMaster
+                ? 'Actualizar Prenda (F3 Productos)'
+                : 'Actualizar Precio (F3 Productos)'
+              : 'Nueva Prenda (F3 Productos)'}
+          </h2>
+          <button type="button" className="btn" onClick={handleReset}>
+            Limpiar / Nueva Prenda
+          </button>
+        </div>
+
+        <form
+          onSubmit={handleSave}
+          style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+        >
+          <div className="grid-2">
+            <div className="field" style={{ position: 'relative' }}>
+              <label htmlFor="prod-barcode">Código de barras *</label>
+              <input
+                id="prod-barcode"
+                type="text"
+                value={form.barcode}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setForm((prev) => ({ ...prev, barcode: val }));
+                  void runSuggestions(val, 'barcode');
+                }}
+                onBlur={() => void handleBarcodeBlur()}
+                disabled={nonPriceDisabled}
+                required
+                autoComplete="off"
+              />
+              {barcodeSuggestions.length > 0 && (
+                <div
+                  className="panel"
+                  style={{
+                    position: 'absolute',
+                    top: '100%',
+                    left: 0,
+                    right: 0,
+                    zIndex: 20,
+                    padding: 4,
+                    maxHeight: 200,
+                    overflowY: 'auto',
+                  }}
+                >
+                  {barcodeSuggestions.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className="btn"
+                      style={{
+                        width: '100%',
+                        justifyContent: 'space-between',
+                        textAlign: 'left',
+                        marginBottom: 2,
+                      }}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        selectingSuggestionRef.current = true;
+                        void selectExistingProduct(p).finally(() => {
+                          selectingSuggestionRef.current = false;
+                        });
+                      }}
+                    >
+                      <span>
+                        <strong>{p.barcode}</strong> — {p.name}
+                      </span>
+                      <span>{formatCents(p.priceCents)}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="field" style={{ position: 'relative' }}>
+              <label htmlFor="prod-name">Descripción de la prenda *</label>
+              <input
+                id="prod-name"
+                type="text"
+                value={form.name}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setForm((prev) => ({ ...prev, name: val }));
+                  void runSuggestions(val, 'name');
+                }}
+                onBlur={() => void handleNameBlur()}
+                disabled={nonPriceDisabled}
+                required
+                autoComplete="off"
+              />
+              {nameSuggestions.length > 0 && (
+                <div
+                  className="panel"
+                  style={{
+                    position: 'absolute',
+                    top: '100%',
+                    left: 0,
+                    right: 0,
+                    zIndex: 20,
+                    padding: 4,
+                    maxHeight: 200,
+                    overflowY: 'auto',
+                  }}
+                >
+                  {nameSuggestions.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className="btn"
+                      style={{
+                        width: '100%',
+                        justifyContent: 'space-between',
+                        textAlign: 'left',
+                        marginBottom: 2,
+                      }}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        selectingSuggestionRef.current = true;
+                        void selectExistingProduct(p).finally(() => {
+                          selectingSuggestionRef.current = false;
+                        });
+                      }}
+                    >
+                      <span>
+                        <strong>{p.name}</strong> ({p.barcode})
+                      </span>
+                      <span>{formatCents(p.priceCents)}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="grid-3">
+            <div className="field">
+              <label htmlFor="prod-category">Categoría</label>
+              <input
+                id="prod-category"
+                type="text"
+                value={form.category}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, category: e.target.value }))
+                }
+                disabled={metadataDisabled}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="prod-size">Talla</label>
+              <input
+                id="prod-size"
+                type="text"
+                value={form.size}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, size: e.target.value }))
+                }
+                disabled={metadataDisabled}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="prod-color">Color</label>
+              <input
+                id="prod-color"
+                type="text"
+                value={form.color}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, color: e.target.value }))
+                }
+                disabled={metadataDisabled}
+              />
+            </div>
+          </div>
+
+          <div className="grid-2">
+            <div className="field">
+              <label htmlFor="prod-price">Precio Venta ($)</label>
+              <input
+                id="prod-price"
+                type="text"
+                value={form.pricePesos}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, pricePesos: e.target.value }))
+                }
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="prod-cost">Costo ($)</label>
+              <input
+                id="prod-cost"
+                type="text"
+                value={form.costPesos}
+                onChange={(e) =>
+                  setForm((prev) => ({ ...prev, costPesos: e.target.value }))
+                }
+                disabled={metadataDisabled}
+              />
+            </div>
+          </div>
+
+          <label className="row" style={{ fontSize: 12 }}>
+            <input
+              type="checkbox"
+              checked={form.active}
+              onChange={(e) =>
+                setForm((prev) => ({ ...prev, active: e.target.checked }))
+              }
+              disabled={metadataDisabled}
+            />
+            Prenda activa para venta
+          </label>
+
+          <div className="row">
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={saving || (!isMaster && !form.id)}
+            >
+              {submitLabel}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      {form.id && (
+        <div className="panel">
+          <div className="panel-header">
+            <h2>Existencias por Sucursal</h2>
+            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+              {loadedProduct?.barcode} — {loadedProduct?.name}
+            </span>
+          </div>
+          <div className="pos-table-wrap">
+            <table className="pos-table">
+              <thead>
+                <tr>
+                  <th>Sucursal</th>
+                  <th>Rol</th>
+                  <th className="num">Existencia</th>
+                  <th className="num">Apartados</th>
+                  {isMaster && <th>Ajuste (Master)</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {storeInventories.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={isMaster ? 5 : 4}
+                      style={{
+                        textAlign: 'center',
+                        color: 'var(--text-muted)',
+                        padding: 16,
+                      }}
+                    >
+                      Sin registros de inventario por sucursal.
+                    </td>
+                  </tr>
+                ) : (
+                  storeInventories.map((s) => (
+                    <tr key={s.storeId}>
+                      <td style={{ fontWeight: 600 }}>{s.storeName}</td>
+                      <td>{s.role === 'master' ? 'Master' : 'Satélite'}</td>
+                      <td className="num">{s.stockQty}</td>
+                      <td className="num">{s.apartadosQty}</td>
+                      {isMaster && (
+                        <td>
+                          <div className="row" style={{ gap: 6 }}>
+                            <input
+                              type="number"
+                              value={storeDeltas[s.storeId] ?? ''}
+                              onChange={(e) =>
+                                setStoreDeltas((prev) => ({
+                                  ...prev,
+                                  [s.storeId]: e.target.value,
+                                }))
+                              }
+                              placeholder="+/-"
+                              style={{ width: 80 }}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={adjustingStoreId === s.storeId}
+                              onClick={() => void handleStoreAdjust(s)}
+                            >
+                              {adjustingStoreId === s.storeId
+                                ? '...'
+                                : 'Ajustar'}
+                            </button>
+                          </div>
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

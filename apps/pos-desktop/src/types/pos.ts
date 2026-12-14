@@ -1,0 +1,243 @@
+export type StoreRole = 'master' | 'satellite';
+
+export type PaymentMethod = 'cash' | 'card' | 'transfer' | 'voucher';
+
+export type PosTab =
+  | 'ventas'
+  | 'clientes'
+  | 'productos'
+  | 'inventario'
+  | 'corte'
+  | 'config';
+
+export interface StoreDto {
+  id: string;
+  code: string;
+  name: string;
+  role: string;
+  isActive: boolean;
+}
+
+export interface ProductStoreStockDto {
+  storeId: string;
+  storeCode: string;
+  storeName: string;
+  role: string;
+  stockQty: number;
+  apartadosQty: number;
+}
+
+export interface StoreStatusDto {
+  storeId: string;
+  storeName: string;
+  role: StoreRole;
+  serverUrl: string | null;
+  syncPendingCount: number;
+  lastSyncAt: string | null;
+  lastSyncError: string | null;
+  printerName: string | null;
+  cashDrawerEnabled: boolean;
+  hasSyncToken: boolean;
+  isDefaultEmptyDb: boolean;
+}
+
+export interface SyncResultDto {
+  pushed: number;
+  pulled: number;
+  lastSyncAt: string | null;
+  error: string | null;
+}
+
+export interface ProductStockDto {
+  id: string;
+  sku: string;
+  barcode: string;
+  name: string;
+  category: string;
+  size: string;
+  color: string;
+  priceCents: number;
+  costCents: number;
+  active: boolean;
+  stockQty: number;
+  apartadosQty: number;
+}
+
+export interface ProductUpsertInput {
+  id?: string | null;
+  sku?: string | null;
+  barcode: string;
+  name: string;
+  category: string;
+  size: string;
+  color: string;
+  priceCents: number;
+  costCents: number;
+  active: boolean;
+}
+
+export interface SaleItemInput {
+  productId: string;
+  qty: number;
+  unitPriceCents: number;
+}
+
+export interface PaymentInput {
+  method: PaymentMethod;
+  amountCents: number;
+  reference?: string | null;
+}
+
+export interface CreateSaleInput {
+  items: SaleItemInput[];
+  payments: PaymentInput[];
+  cashierName: string;
+  printReceipt?: boolean;
+}
+
+export interface SaleReceiptDto {
+  ticketId: string;
+  folio: string;
+  createdAt: string;
+  totalCents: number;
+  payments: PaymentInput[];
+  items: SaleItemInput[];
+  printed: boolean;
+}
+
+export interface SaleSummaryDto {
+  ticketId: string;
+  folio: string;
+  createdAt: string;
+  totalCents: number;
+  itemCount: number;
+  isReadonlyArchive: boolean;
+}
+
+export interface SaleDetailItemDto {
+  productId: string;
+  barcode: string;
+  name: string;
+  qty: number;
+  unitPriceCents: number;
+  lineTotalCents: number;
+}
+
+export interface SaleDetailDto {
+  ticketId: string;
+  folio: string;
+  createdAt: string;
+  cashierName: string;
+  totalCents: number;
+  isReadonlyArchive: boolean;
+  items: SaleDetailItemDto[];
+  payments: PaymentInput[];
+}
+
+export interface ExchangePinVerifyDto {
+  valid: boolean;
+  supervisorName: string | null;
+}
+
+export interface ExchangeItemInput {
+  productId: string;
+  qty: number;
+}
+
+export interface ExchangePreviewInput {
+  originalTicketId?: string | null;
+  returnedItems: ExchangeItemInput[];
+  replacementItems: ExchangeItemInput[];
+}
+
+export interface ExchangePreviewDto {
+  requiresPin: boolean;
+  returnCreditCents: number;
+  replacementTotalCents: number;
+  netDueCents: number;
+}
+
+export interface CompleteExchangeInput {
+  originalTicketId?: string | null;
+  supervisorPin?: string | null;
+  returnedItems: ExchangeItemInput[];
+  replacementItems: ExchangeItemInput[];
+  extraPayments: PaymentInput[];
+  cashierName: string;
+}
+
+export interface ExchangeResultDto {
+  exchangeId: string;
+  folio?: string;
+  createdAt?: string;
+  returnCreditCents: number;
+  replacementTotalCents: number;
+  netDueCents: number;
+}
+
+export interface ClientDto {
+  id: string;
+  name: string;
+  phone: string | null;
+  notes: string | null;
+}
+
+export interface LayawayItemDto {
+  productId: string;
+  productName: string;
+  barcode: string;
+  qty: number;
+  unitPriceCents: number;
+}
+
+export interface LayawayDto {
+  id: string;
+  folio: string;
+  clientId: string;
+  clientName: string;
+  clientPhone: string | null;
+  createdAt: string;
+  daysOpen: number;
+  isOverdue60d: boolean;
+  totalCents: number;
+  paidCents: number;
+  balanceCents: number;
+  status: string;
+  items: LayawayItemDto[];
+}
+
+export interface OpenLayawayInput {
+  clientId: string;
+  items: SaleItemInput[];
+  depositCents: number;
+  paymentMethod: PaymentMethod;
+  cashierName: string;
+  reference?: string | null;
+}
+
+export interface CorteSummaryDto {
+  date: string;
+  salesCount: number;
+  salesTotalCents: number;
+  cashCents: number;
+  cardCents: number;
+  transferCents: number;
+  voucherCents: number;
+  layawayDepositsCents: number;
+  exchangesNetCents: number;
+  expectedDrawerCents: number;
+}
+
+export interface CorteClosedDto {
+  id: string;
+  closedAt: string;
+  countedCashCents: number;
+  expectedDrawerCents: number;
+  differenceCents: number;
+}
+
+export interface CartLine {
+  product: ProductStockDto;
+  qty: number;
+  unitPriceCents: number;
+}

@@ -1,0 +1,1003 @@
+//! Firebird `.FDB` (ODS 11.2 & ODS 10.1 via Wine `gbak`) and JSON fixture extractor.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use pos_core::Money;
+use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
+
+use crate::cp1252::decode_cp1252_nfc_trimmed;
+use crate::dedup::StoreProductRecord;
+use crate::epoch::{detect_epoch, EpochSignals, SchemaEpoch};
+use crate::layaway_reconcile::{
+    LegacyAbono, LegacyCreditTicket, LegacyCreditTicketItem, LegacyLayawayAccount,
+};
+
+const DEFAULT_FB_LINUX_DIR: &str = "/data/Apps/gemini_cli/brain/3a382756-3053-44f6-9098-334057597aac/scratch/fb25/linux/FirebirdCS-2.5.9.27139-0.amd64/root/opt/firebird";
+const DEFAULT_FB_WIN32_DIR: &str =
+    "/data/Apps/gemini_cli/brain/3a382756-3053-44f6-9098-334057597aac/scratch/fb25/win32";
+
+/// Legacy department record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyDepartment {
+    pub legacy_id: i64,
+    pub name: String,
+    pub is_active: bool,
+}
+
+/// Legacy historical sales ticket (`VENTATICKETS`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacySalesTicket {
+    pub legacy_ticket_id: i64,
+    pub ticket_number: String,
+    pub subtotal_cents: Money,
+    pub discount_cents: Money,
+    pub total_cents: Money,
+    pub status: String,
+    pub sold_at: DateTime<Utc>,
+    pub items: Vec<LegacySalesTicketItem>,
+    pub payments: Vec<LegacyMixedPayment>,
+}
+
+/// Legacy sales ticket line item (`VENTATICKETS_ARTICULOS`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacySalesTicketItem {
+    pub barcode: String,
+    pub product_name: String,
+    pub quantity: i64,
+    pub unit_price_cents: Money,
+    pub discount_cents: Money,
+    pub line_total_cents: Money,
+    pub used_wholesale: bool,
+}
+
+/// Legacy mixed payment line (`PAGOS_MIXTOS` or fallback from `VENTATICKETS.FORMA_PAGO`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyMixedPayment {
+    pub payment_method: String,
+    pub amount_cents: Money,
+    pub tendered_cents: Money,
+    pub change_cents: Money,
+    pub reference: Option<String>,
+}
+
+/// Legacy register shift / corte (`OPERACIONES`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyCorte {
+    pub legacy_corte_id: i64,
+    pub opened_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+    pub opening_cash_cents: Money,
+    pub cash_sales_cents: Money,
+    pub card_sales_cents: Money,
+    pub other_sales_cents: Money,
+    pub layaway_payments_cents: Money,
+    pub cash_in_cents: Money,
+    pub cash_out_cents: Money,
+    pub expected_cash_cents: Money,
+    pub counted_cash_cents: Money,
+    pub difference_cents: Money,
+    pub notes: Option<String>,
+}
+
+/// Legacy cash drawer movement (`MOVIMIENTOS`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyCashMovement {
+    pub legacy_movement_id: i64,
+    pub legacy_corte_id: Option<i64>,
+    pub movement_type: String,
+    pub amount_cents: Money,
+    pub reason: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Full normalized extract for a single store (`.FDB` or `.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoreExtract {
+    pub store_code: String,
+    pub store_rank: usize,
+    pub store_name: String,
+    pub epoch: SchemaEpoch,
+    pub epoch_signals: EpochSignals,
+    #[serde(default)]
+    pub departments: Vec<LegacyDepartment>,
+    #[serde(default)]
+    pub products: Vec<StoreProductRecord>,
+    #[serde(default)]
+    pub layaway_accounts: Vec<LegacyLayawayAccount>,
+    #[serde(default)]
+    pub sales_tickets: Vec<LegacySalesTicket>,
+    #[serde(default)]
+    pub cortes: Vec<LegacyCorte>,
+    #[serde(default)]
+    pub cash_movements: Vec<LegacyCashMovement>,
+}
+
+#[derive(Debug, Clone)]
+struct FirebirdPaths {
+    linux_dir: PathBuf,
+    win32_dir: PathBuf,
+}
+
+impl FirebirdPaths {
+    fn from_env() -> Self {
+        let linux_dir = std::env::var_os("POS_FB_LINUX_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_FB_LINUX_DIR));
+        let win32_dir = std::env::var_os("POS_FB_WIN32_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_FB_WIN32_DIR));
+        Self {
+            linux_dir,
+            win32_dir,
+        }
+    }
+}
+
+/// Extracts a store database from either a `.fdb` file (read-only temp copy) or `.json` fixture.
+pub fn extract_store(
+    path: &Path,
+    store_code: &str,
+    store_rank: usize,
+    store_name: Option<&str>,
+) -> Result<StoreExtract> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ext == "json" {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("reading JSON store fixture {}", path.display()))?;
+        let mut extract: StoreExtract = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing JSON store fixture {}", path.display()))?;
+        extract.store_code = store_code.to_string();
+        extract.store_rank = store_rank;
+        if let Some(name) = store_name {
+            extract.store_name = name.to_string();
+        }
+        for p in &mut extract.products {
+            p.store_code = store_code.to_string();
+            p.store_rank = store_rank;
+        }
+        for a in &mut extract.layaway_accounts {
+            a.store_code = store_code.to_string();
+        }
+        return Ok(extract);
+    }
+
+    extract_firebird_fdb(
+        path,
+        store_code,
+        store_rank,
+        store_name.unwrap_or(store_code),
+    )
+}
+
+fn copy_readonly_to_temp(src: &Path) -> Result<(TempDir, PathBuf)> {
+    let dir = TempDir::new().context("creating temporary Firebird workspace")?;
+    let dst = dir.path().join("source.fdb");
+    fs::copy(src, &dst)
+        .with_context(|| format!("copying {} to {}", src.display(), dst.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("setting 0600 permissions on {}", dst.display()))?;
+    }
+    Ok((dir, dst))
+}
+
+fn run_isql_raw(paths: &FirebirdPaths, db_path: &Path, sql: &str) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        let isql_exe = paths.win32_dir.join("isql.exe");
+        let output = Command::new(&isql_exe)
+            .arg("-u")
+            .arg("SYSDBA")
+            .arg("-p")
+            .arg("masterkey")
+            .arg("-q")
+            .arg(db_path)
+            .env("FIREBIRD", &paths.win32_dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(stdin) = child.stdin.as_mut() {
+                    stdin.write_all(sql.as_bytes())?;
+                }
+                child.wait_with_output()
+            })
+            .with_context(|| format!("executing {}", isql_exe.display()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("isql.exe failed ({}): {}", output.status, stderr.trim());
+        }
+        return Ok(output.stdout);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let lock_dir = TempDir::new().context("creating FIREBIRD_LOCK temp dir")?;
+        let tmp_dir = TempDir::new().context("creating FIREBIRD_TMP temp dir")?;
+        let isql_bin = paths.linux_dir.join("bin").join("isql");
+        let lib_dir = paths.linux_dir.join("lib");
+        let mut child = Command::new(&isql_bin)
+            .arg("-u")
+            .arg("SYSDBA")
+            .arg("-p")
+            .arg("masterkey")
+            .arg("-q")
+            .arg(db_path)
+            .env("FIREBIRD", &paths.linux_dir)
+            .env("LD_LIBRARY_PATH", &lib_dir)
+            .env("FIREBIRD_LOCK", lock_dir.path())
+            .env("FIREBIRD_TMP", tmp_dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .with_context(|| format!("spawning {}", isql_bin.display()))?;
+        {
+            use std::io::Write;
+            if let Some(stdin) = child.stdin.as_mut() {
+                stdin.write_all(sql.as_bytes())?;
+            }
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("isql failed ({}): {}", output.status, stderr.trim());
+        }
+        Ok(output.stdout)
+    }
+}
+
+#[cfg(not(windows))]
+fn convert_ods10_via_wine_gbak(paths: &FirebirdPaths, src_fdb: &Path, work_dir: &Path) -> Result<PathBuf> {
+    let fbk_path = work_dir.join("backup.fbk");
+    let dst_fdb = work_dir.join("upgraded_ods11.fdb");
+    let gbak_exe = paths.win32_dir.join("gbak.exe");
+
+    let wine_out = Command::new("wine")
+        .arg(&gbak_exe)
+        .arg("-b")
+        .arg("-g")
+        .arg("-user")
+        .arg("SYSDBA")
+        .arg("-pass")
+        .arg("masterkey")
+        .arg(src_fdb)
+        .arg(&fbk_path)
+        .env("FIREBIRD", &paths.win32_dir)
+        .output()
+        .with_context(|| format!("running wine {} -b -g", gbak_exe.display()))?;
+    if !wine_out.status.success() {
+        let stderr = String::from_utf8_lossy(&wine_out.stderr);
+        bail!("wine gbak.exe backup failed: {}", stderr.trim());
+    }
+
+    let lock_dir = TempDir::new().context("creating FIREBIRD_LOCK for gbak restore")?;
+    let tmp_dir = TempDir::new().context("creating FIREBIRD_TMP for gbak restore")?;
+    let gbak_linux = paths.linux_dir.join("bin").join("gbak");
+    let lib_dir = paths.linux_dir.join("lib");
+    let restore_out = Command::new(&gbak_linux)
+        .arg("-c")
+        .arg("-user")
+        .arg("SYSDBA")
+        .arg("-pass")
+        .arg("masterkey")
+        .arg(&fbk_path)
+        .arg(&dst_fdb)
+        .env("FIREBIRD", &paths.linux_dir)
+        .env("LD_LIBRARY_PATH", &lib_dir)
+        .env("FIREBIRD_LOCK", lock_dir.path())
+        .env("FIREBIRD_TMP", tmp_dir.path())
+        .output()
+        .with_context(|| format!("running {} -c", gbak_linux.display()))?;
+    if !restore_out.status.success() {
+        let stderr = String::from_utf8_lossy(&restore_out.stderr);
+        bail!("linux gbak -c restore failed: {}", stderr.trim());
+    }
+    Ok(dst_fdb)
+}
+
+fn prepare_queryable_fdb(paths: &FirebirdPaths, src: &Path) -> Result<(TempDir, PathBuf)> {
+    let (work_dir, copy_path) = copy_readonly_to_temp(src)?;
+    let probe = run_isql_raw(
+        paths,
+        &copy_path,
+        "SET HEADING OFF;\nSELECT 1 FROM RDB$DATABASE;\n",
+    );
+    match probe {
+        Ok(_) => Ok((work_dir, copy_path.to_path_buf())),
+        Err(err) => {
+            #[cfg(not(windows))]
+            {
+                let msg = err.to_string();
+                if msg.contains("unsupported on-disk structure")
+                    || msg.contains("ODS")
+                    || msg.contains("is not a valid database")
+                {
+                    let upgraded = convert_ods10_via_wine_gbak(paths, &copy_path, work_dir.path())?;
+                    return Ok((work_dir, upgraded));
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+type RawRow = HashMap<String, Option<Vec<u8>>>;
+
+/// Parses `SET LIST ON;` raw byte stdout into rows keyed by uppercase column name.
+fn parse_isql_list_bytes(bytes: &[u8]) -> Vec<RawRow> {
+    let mut rows = Vec::new();
+    let mut current: RawRow = HashMap::new();
+
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            if !current.is_empty() {
+                rows.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let Some(split_pos) = line.iter().position(|b| b.is_ascii_whitespace()) else {
+            continue;
+        };
+        let key = String::from_utf8_lossy(&line[..split_pos]).trim().to_ascii_uppercase();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val_start = split_pos;
+        while val_start < line.len() && line[val_start].is_ascii_whitespace() {
+            val_start += 1;
+        }
+        let val_slice = &line[val_start..];
+        let trimmed_end = val_slice
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let val = &val_slice[..trimmed_end];
+        if val == b"<null>" {
+            current.insert(key, None);
+        } else {
+            current.insert(key, Some(val.to_vec()));
+        }
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    rows
+}
+
+fn query_rows(paths: &FirebirdPaths, db_path: &Path, sql: &str) -> Result<Vec<RawRow>> {
+    let script = format!("SET LIST ON;\n{sql}\n");
+    let bytes = run_isql_raw(paths, db_path, &script)?;
+    Ok(parse_isql_list_bytes(&bytes))
+}
+
+fn row_text(row: &RawRow, col: &str) -> Option<String> {
+    row.get(col)
+        .and_then(|opt| opt.as_ref())
+        .map(|b| decode_cp1252_nfc_trimmed(b))
+        .filter(|s| !s.is_empty())
+}
+
+fn row_i64(row: &RawRow, col: &str) -> Option<i64> {
+    row_text(row, col).and_then(|s| s.parse::<i64>().ok())
+}
+
+fn row_f64(row: &RawRow, col: &str) -> Option<f64> {
+    row_text(row, col).and_then(|s| s.parse::<f64>().ok())
+}
+
+fn parse_fb_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f") {
+        return Some(DateTime::from_naive_utc_and_offset(ndt, Utc));
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Some(DateTime::from_naive_utc_and_offset(ndt, Utc));
+    }
+    if let Ok(nd) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        let ndt = nd.and_hms_opt(0, 0, 0)?;
+        return Some(DateTime::from_naive_utc_and_offset(ndt, Utc));
+    }
+    None
+}
+
+fn row_ts(row: &RawRow, col: &str) -> Option<DateTime<Utc>> {
+    row_text(row, col).and_then(|s| parse_fb_timestamp(&s))
+}
+
+fn is_fb_true(row: &RawRow, col: &str) -> bool {
+    matches!(
+        row_text(row, col)
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("t" | "true" | "1" | "s" | "y")
+    )
+}
+
+fn map_payment_method(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("t") => "card".to_string(),
+        Some("v") => "voucher".to_string(),
+        Some("r" | "b") => "transfer".to_string(),
+        Some("c") => "credit_applied".to_string(),
+        _ => "cash".to_string(),
+    }
+}
+
+fn map_movement_type(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("s") => "out".to_string(),
+        Some("p") => "layaway_payment".to_string(),
+        _ => "in".to_string(),
+    }
+}
+
+fn extract_firebird_fdb(
+    src: &Path,
+    store_code: &str,
+    store_rank: usize,
+    store_name: &str,
+) -> Result<StoreExtract> {
+    let paths = FirebirdPaths::from_env();
+    let (_work_dir, db_path) = prepare_queryable_fdb(&paths, src)?;
+
+    // 1. Epoch detection
+    let epoch_rows = query_rows(
+        &paths,
+        &db_path,
+        "SELECT
+            (SELECT MAX(CREADO_EN) FROM VENTATICKETS) AS OVERALL_MAX_SOLD_AT,
+            (SELECT MAX(CREADO_EN) FROM VENTATICKETS WHERE CLIENTESV2_CREDITO_ID IS NOT NULL) AS V4V5_MAX_SOLD_AT,
+            (SELECT MAX(DTFECHA) FROM ABONOS) AS V2_MAX_ABONO_AT,
+            (SELECT MAX(PAGADO_EN) FROM ABONOS) AS V4V5_MAX_ABONO_AT
+         FROM RDB$DATABASE;",
+    )?;
+    let epoch_signals = epoch_rows
+        .first()
+        .map(|r| EpochSignals {
+            overall_max_sold_at: row_ts(r, "OVERALL_MAX_SOLD_AT"),
+            v4v5_max_sold_at: row_ts(r, "V4V5_MAX_SOLD_AT"),
+            v2_max_abono_at: row_ts(r, "V2_MAX_ABONO_AT"),
+            v4v5_max_abono_at: row_ts(r, "V4V5_MAX_ABONO_AT"),
+        })
+        .unwrap_or_default();
+    let epoch = detect_epoch(&epoch_signals);
+
+    // 2. Departments
+    let dept_rows = query_rows(
+        &paths,
+        &db_path,
+        "SELECT ID, REPLACE(REPLACE(COALESCE(NOMBRE, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS NOMBRE, ACTIVO FROM DEPARTAMENTOS;",
+    )?;
+    let mut departments = Vec::with_capacity(dept_rows.len());
+    let mut dept_map: HashMap<i64, String> = HashMap::new();
+    for r in &dept_rows {
+        let Some(id) = row_i64(r, "ID") else {
+            continue;
+        };
+        let Some(name) = row_text(r, "NOMBRE") else {
+            continue;
+        };
+        let is_active = is_fb_true(r, "ACTIVO");
+        dept_map.insert(id, name.clone());
+        departments.push(LegacyDepartment {
+            legacy_id: id,
+            name,
+            is_active,
+        });
+    }
+
+    // 3. Product activity timestamps for dedup tie-breaking
+    let last_sold_rows = query_rows(
+        &paths,
+        &db_path,
+        "SELECT PRODUCTO_CODIGO, MAX(COALESCE(PAGADO_EN, AGREGADO_EN)) AS LAST_SOLD_AT
+         FROM VENTATICKETS_ARTICULOS
+         WHERE PRODUCTO_CODIGO IS NOT NULL
+         GROUP BY PRODUCTO_CODIGO;",
+    )?;
+    let mut last_sold_by_barcode: HashMap<String, DateTime<Utc>> = HashMap::new();
+    for r in &last_sold_rows {
+        if let (Some(code), Some(ts)) = (row_text(r, "PRODUCTO_CODIGO"), row_ts(r, "LAST_SOLD_AT")) {
+            last_sold_by_barcode.insert(code, ts);
+        }
+    }
+
+    let last_hist_rows = query_rows(
+        &paths,
+        &db_path,
+        "SELECT PRODUCTO_ID, MAX(CUANDO_FUE) AS LAST_HIST_AT
+         FROM INVENTARIO_HISTORIAL
+         WHERE PRODUCTO_ID IS NOT NULL
+         GROUP BY PRODUCTO_ID;",
+    )?;
+    let mut last_hist_by_pid: HashMap<i64, DateTime<Utc>> = HashMap::new();
+    for r in &last_hist_rows {
+        if let (Some(pid), Some(ts)) = (row_i64(r, "PRODUCTO_ID"), row_ts(r, "LAST_HIST_AT")) {
+            last_hist_by_pid.insert(pid, ts);
+        }
+    }
+
+    // 4. Products
+    let prod_rows = query_rows(
+        &paths,
+        &db_path,
+        "SELECT ID,
+                REPLACE(REPLACE(COALESCE(CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS CODIGO,
+                REPLACE(REPLACE(COALESCE(DESCRIPCION, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS DESCRIPCION,
+                PCOSTO, PVENTA, MAYOREO, DEPT, DINVENTARIO, DINVMINIMO, CHECADO_EN, USA_INVENTARIO, ELIMINADO_EN
+         FROM PRODUCTOS
+         WHERE CODIGO IS NOT NULL;",
+    )?;
+    let mut products = Vec::with_capacity(prod_rows.len());
+    for r in &prod_rows {
+        let Some(barcode) = row_text(r, "CODIGO") else {
+            continue;
+        };
+        let pid = row_i64(r, "ID").unwrap_or(0);
+        let name = row_text(r, "DESCRIPCION").unwrap_or_else(|| barcode.clone());
+        let department_name = row_i64(r, "DEPT").and_then(|d| dept_map.get(&d).cloned());
+        let cost_cents = Money::from_f64(row_f64(r, "PCOSTO").unwrap_or(0.0));
+        let price_cents = Money::from_f64(row_f64(r, "PVENTA").unwrap_or(0.0));
+        let wholesale_cents = Money::from_f64(row_f64(r, "MAYOREO").unwrap_or(0.0));
+        let tracks_inventory = is_fb_true(r, "USA_INVENTARIO");
+        let stock_qty = row_f64(r, "DINVENTARIO").unwrap_or(0.0).round() as i64;
+        let min_stock = row_f64(r, "DINVMINIMO").unwrap_or(0.0).round() as i64;
+        let is_active = r.get("ELIMINADO_EN").and_then(|o| o.as_ref()).is_none();
+        let checked_at = row_ts(r, "CHECADO_EN");
+        let last_sold_at = last_sold_by_barcode.get(&barcode).copied();
+        let last_history_at = last_hist_by_pid.get(&pid).copied();
+
+        products.push(StoreProductRecord {
+            store_code: store_code.to_string(),
+            store_rank,
+            barcode,
+            name,
+            department_name,
+            cost_cents,
+            price_cents,
+            wholesale_cents,
+            tracks_inventory,
+            stock_qty,
+            min_stock,
+            is_active,
+            last_sold_at,
+            last_history_at,
+            checked_at,
+        });
+    }
+
+    // 5. Client mapping + abonos + tickets
+    let v2_map_rows = query_rows(
+        &paths,
+        &db_path,
+        "SELECT ID, OLD_CLIENTE_ID FROM CLIENTESV2 WHERE OLD_CLIENTE_ID IS NOT NULL;",
+    )?;
+    let mut v2_to_old_client: HashMap<i64, i64> = HashMap::new();
+    for r in &v2_map_rows {
+        if let (Some(v2_id), Some(old_id)) = (row_i64(r, "ID"), row_i64(r, "OLD_CLIENTE_ID")) {
+            v2_to_old_client.insert(v2_id, old_id);
+        }
+    }
+
+    // All ticket line items grouped by TICKET_ID
+    let item_rows = query_rows(
+        &paths,
+        &db_path,
+        "SELECT TICKET_ID,
+                REPLACE(REPLACE(COALESCE(PRODUCTO_CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS PRODUCTO_CODIGO,
+                REPLACE(REPLACE(COALESCE(PRODUCTO_NOMBRE, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS PRODUCTO_NOMBRE,
+                CANTIDAD, PRECIO_USADO, PRECIO_FINAL, TOTAL_ARTICULO, PORCENTAJE_DESCUENTO, USA_MAYOREO, FUE_DEVUELTO
+         FROM VENTATICKETS_ARTICULOS;",
+    )?;
+    let mut items_by_ticket: HashMap<i64, Vec<LegacySalesTicketItem>> = HashMap::new();
+    for r in &item_rows {
+        if is_fb_true(r, "FUE_DEVUELTO") {
+            continue;
+        }
+        let Some(ticket_id) = row_i64(r, "TICKET_ID") else {
+            continue;
+        };
+        let barcode = row_text(r, "PRODUCTO_CODIGO").unwrap_or_else(|| "UNKNOWN".to_string());
+        let product_name = row_text(r, "PRODUCTO_NOMBRE").unwrap_or_else(|| barcode.clone());
+        let qty_f = row_f64(r, "CANTIDAD").unwrap_or(1.0);
+        if qty_f <= 0.0 {
+            continue;
+        }
+        let quantity = (qty_f.round() as i64).max(1);
+        let unit_price_cents = Money::from_f64(
+            row_f64(r, "PRECIO_FINAL")
+                .or_else(|| row_f64(r, "PRECIO_USADO"))
+                .unwrap_or(0.0),
+        );
+        let line_total_cents = Money::from_f64(row_f64(r, "TOTAL_ARTICULO").unwrap_or(0.0));
+        let gross = unit_price_cents.cents().saturating_mul(quantity);
+        let discount_cents = Money::from_cents((gross - line_total_cents.cents()).max(0));
+        let used_wholesale = is_fb_true(r, "USA_MAYOREO");
+        items_by_ticket
+            .entry(ticket_id)
+            .or_default()
+            .push(LegacySalesTicketItem {
+                barcode,
+                product_name,
+                quantity,
+                unit_price_cents,
+                discount_cents,
+                line_total_cents,
+                used_wholesale,
+            });
+    }
+
+    // Mixed payments grouped by TICKET_ID
+    let pm_rows = query_rows(
+        &paths,
+        &db_path,
+        "SELECT TICKET_ID, FORMA_DE_PAGO, MONTO,
+                REPLACE(REPLACE(COALESCE(REFERENCIA, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS REFERENCIA
+         FROM PAGOS_MIXTOS
+         WHERE TICKET_ID IS NOT NULL;",
+    )?;
+    let mut pm_by_ticket: HashMap<i64, Vec<LegacyMixedPayment>> = HashMap::new();
+    for r in &pm_rows {
+        let Some(ticket_id) = row_i64(r, "TICKET_ID") else {
+            continue;
+        };
+        let amount_cents = Money::from_f64(row_f64(r, "MONTO").unwrap_or(0.0));
+        let payment_method = map_payment_method(row_text(r, "FORMA_DE_PAGO").as_deref());
+        let reference = row_text(r, "REFERENCIA");
+        pm_by_ticket
+            .entry(ticket_id)
+            .or_default()
+            .push(LegacyMixedPayment {
+                payment_method,
+                amount_cents,
+                tendered_cents: amount_cents,
+                change_cents: Money::ZERO,
+                reference,
+            });
+    }
+
+    // Abonos
+    let abono_rows = query_rows(
+        &paths,
+        &db_path,
+        "SELECT ID, CLIENTE_ID, CLIENTESV2_CREDITO_ID, DMONTO, DTFECHA, PAGADO_EN, FORMA_DE_PAGO, DEVUELTO_EN
+         FROM ABONOS;",
+    )?;
+    let mut abonos_by_client: HashMap<i64, Vec<LegacyAbono>> = HashMap::new();
+    for r in &abono_rows {
+        if r.get("DEVUELTO_EN").and_then(|o| o.as_ref()).is_some() {
+            continue;
+        }
+        let Some(abono_id) = row_i64(r, "ID") else {
+            continue;
+        };
+        let amount_cents = Money::from_f64(row_f64(r, "DMONTO").unwrap_or(0.0));
+        if amount_cents.cents() <= 0 {
+            continue;
+        }
+        let paid_at = match epoch {
+            SchemaEpoch::V2xActive => row_ts(r, "DTFECHA").or_else(|| row_ts(r, "PAGADO_EN")),
+            SchemaEpoch::V4V5Active => row_ts(r, "PAGADO_EN").or_else(|| row_ts(r, "DTFECHA")),
+        }
+        .unwrap_or_else(Utc::now);
+        let reference = row_text(r, "FORMA_DE_PAGO").map(|m| map_payment_method(Some(&m)));
+        let client_key = match epoch {
+            SchemaEpoch::V2xActive => row_i64(r, "CLIENTE_ID").or_else(|| {
+                row_i64(r, "CLIENTESV2_CREDITO_ID").and_then(|cid| v2_to_old_client.get(&cid).copied())
+            }),
+            SchemaEpoch::V4V5Active => row_i64(r, "CLIENTESV2_CREDITO_ID").or_else(|| {
+                row_i64(r, "CLIENTE_ID").and_then(|old| {
+                    v2_to_old_client
+                        .iter()
+                        .find_map(|(&v2, &o)| (o == old).then_some(v2))
+                })
+            }),
+        };
+        if let Some(cid) = client_key {
+            abonos_by_client.entry(cid).or_default().push(LegacyAbono {
+                abono_id,
+                amount_cents,
+                paid_at,
+                reference,
+            });
+        }
+    }
+
+    // Tickets (both open credit tickets for layaway reconciliation and historical archive tickets)
+    let ticket_rows = query_rows(
+        &paths,
+        &db_path,
+        "SELECT ID, FOLIO, CREADO_EN, VENDIDO_EN, PAGADO_EN, SUBTOTAL, TOTAL, TOTAL_AHORRADO,
+                ESTA_CANCELADO, FORMA_PAGO, PAGO_CON,
+                REPLACE(REPLACE(COALESCE(REFERENCIA, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS REFERENCIA,
+                CLIENTE_ID, CLIENTESV2_ID, CLIENTESV2_CREDITO_ID
+         FROM VENTATICKETS;",
+    )?;
+    let mut open_credit_by_client: HashMap<i64, Vec<LegacyCreditTicket>> = HashMap::new();
+    let mut sales_tickets = Vec::with_capacity(ticket_rows.len());
+
+    for r in &ticket_rows {
+        let Some(ticket_id) = row_i64(r, "ID") else {
+            continue;
+        };
+        let folio = row_i64(r, "FOLIO")
+            .map(|f| f.to_string())
+            .unwrap_or_else(|| ticket_id.to_string());
+        let sold_at = row_ts(r, "VENDIDO_EN")
+            .or_else(|| row_ts(r, "CREADO_EN"))
+            .unwrap_or_else(Utc::now);
+        let is_voided = is_fb_true(r, "ESTA_CANCELADO");
+        let forma_pago = row_text(r, "FORMA_PAGO").map(|s| s.to_ascii_lowercase());
+        let is_unpaid = r.get("PAGADO_EN").and_then(|o| o.as_ref()).is_none();
+
+        let ticket_items = items_by_ticket.remove(&ticket_id).unwrap_or_default();
+
+        if !is_voided && forma_pago.as_deref() == Some("c") && is_unpaid {
+            let client_key = match epoch {
+                SchemaEpoch::V2xActive => row_i64(r, "CLIENTE_ID").or_else(|| {
+                    row_i64(r, "CLIENTESV2_ID").and_then(|v2| v2_to_old_client.get(&v2).copied())
+                }),
+                SchemaEpoch::V4V5Active => row_i64(r, "CLIENTESV2_CREDITO_ID")
+                    .or_else(|| row_i64(r, "CLIENTESV2_ID"))
+                    .or_else(|| {
+                        row_i64(r, "CLIENTE_ID").and_then(|old| {
+                            v2_to_old_client
+                                .iter()
+                                .find_map(|(&v2, &o)| (o == old).then_some(v2))
+                        })
+                    }),
+            };
+            if let Some(cid) = client_key {
+                let credit_amount_cents = Money::from_f64(row_f64(r, "TOTAL").unwrap_or(0.0));
+                let credit_items = ticket_items
+                    .iter()
+                    .map(|it| LegacyCreditTicketItem {
+                        barcode: it.barcode.clone(),
+                        product_name: it.product_name.clone(),
+                        quantity: it.quantity,
+                        unit_price_cents: it.unit_price_cents,
+                        line_total_cents: it.line_total_cents,
+                    })
+                    .collect();
+                open_credit_by_client
+                    .entry(cid)
+                    .or_default()
+                    .push(LegacyCreditTicket {
+                        ticket_id,
+                        folio: folio.clone(),
+                        sold_at,
+                        credit_amount_cents,
+                        items: credit_items,
+                    });
+            }
+        }
+
+        let subtotal_cents = Money::from_f64(row_f64(r, "SUBTOTAL").unwrap_or(0.0));
+        let discount_cents = Money::from_f64(row_f64(r, "TOTAL_AHORRADO").unwrap_or(0.0));
+        let total_cents = Money::from_f64(row_f64(r, "TOTAL").unwrap_or(0.0));
+        let tendered_cents = Money::from_f64(row_f64(r, "PAGO_CON").unwrap_or(0.0));
+        let reference = row_text(r, "REFERENCIA");
+
+        let payments = match pm_by_ticket.remove(&ticket_id) {
+            Some(list) if !list.is_empty() => list,
+            _ => {
+                let method = map_payment_method(forma_pago.as_deref());
+                let change = Money::from_cents((tendered_cents.cents() - total_cents.cents()).max(0));
+                vec![LegacyMixedPayment {
+                    payment_method: method,
+                    amount_cents: total_cents,
+                    tendered_cents: if tendered_cents.cents() > 0 {
+                        tendered_cents
+                    } else {
+                        total_cents
+                    },
+                    change_cents: change,
+                    reference,
+                }]
+            }
+        };
+
+        sales_tickets.push(LegacySalesTicket {
+            legacy_ticket_id: ticket_id,
+            ticket_number: format!("{folio}-{ticket_id}"),
+            subtotal_cents,
+            discount_cents,
+            total_cents,
+            status: if is_voided {
+                "voided".to_string()
+            } else {
+                "completed".to_string()
+            },
+            sold_at,
+            items: ticket_items,
+            payments,
+        });
+    }
+
+    // Legacy customer accounts according to detected epoch
+    let mut layaway_accounts = Vec::new();
+    match epoch {
+        SchemaEpoch::V2xActive => {
+            let client_rows = query_rows(
+                &paths,
+                &db_path,
+                "SELECT NUMERO,
+                        REPLACE(REPLACE(COALESCE(NOMBRE, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS NOMBRE,
+                        REPLACE(REPLACE(COALESCE(DIRECCION, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS DIRECCION,
+                        REPLACE(REPLACE(COALESCE(TELEFONO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS TELEFONO,
+                        DSALDOACTUAL
+                 FROM CLIENTES;",
+            )?;
+            for r in &client_rows {
+                let Some(numero) = row_i64(r, "NUMERO") else {
+                    continue;
+                };
+                let full_name = row_text(r, "NOMBRE")
+                    .unwrap_or_else(|| format!("Cliente #{numero}"));
+                let address = row_text(r, "DIRECCION");
+                let phone = row_text(r, "TELEFONO");
+                let bal = row_f64(r, "DSALDOACTUAL").unwrap_or(0.0);
+                layaway_accounts.push(LegacyLayawayAccount {
+                    store_code: store_code.to_string(),
+                    legacy_client_id: numero,
+                    full_name,
+                    phone,
+                    address,
+                    notes: None,
+                    authoritative_balance_raw: bal,
+                    open_credit_tickets: open_credit_by_client.remove(&numero).unwrap_or_default(),
+                    abonos: abonos_by_client.remove(&numero).unwrap_or_default(),
+                });
+            }
+        }
+        SchemaEpoch::V4V5Active => {
+            let client_rows = query_rows(
+                &paths,
+                &db_path,
+                "SELECT c.ID,
+                        REPLACE(REPLACE(TRIM(COALESCE(c.NOMBRES, '') || ' ' || COALESCE(c.APELLIDOS, '')), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS FULL_NAME,
+                        REPLACE(REPLACE(COALESCE(c.TELEFONO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS TELEFONO,
+                        REPLACE(REPLACE(COALESCE(c.DOMICILIO1, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS DOMICILIO1,
+                        REPLACE(REPLACE(COALESCE(c.NOTAS, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS NOTAS,
+                        cr.SALDO_ACTUAL
+                 FROM CLIENTESV2 c
+                 JOIN CLIENTESV2_CREDITO cr ON cr.CLIENTESV2_ID = c.ID
+                 WHERE cr.ELIMINADO_EN IS NULL;",
+            )?;
+            for r in &client_rows {
+                let Some(cid) = row_i64(r, "ID") else {
+                    continue;
+                };
+                let full_name =
+                    row_text(r, "FULL_NAME").unwrap_or_else(|| format!("Cliente #{cid}"));
+                let bal = row_f64(r, "SALDO_ACTUAL").unwrap_or(0.0);
+                layaway_accounts.push(LegacyLayawayAccount {
+                    store_code: store_code.to_string(),
+                    legacy_client_id: cid,
+                    full_name,
+                    phone: row_text(r, "TELEFONO"),
+                    address: row_text(r, "DOMICILIO1"),
+                    notes: row_text(r, "NOTAS"),
+                    authoritative_balance_raw: bal,
+                    open_credit_tickets: open_credit_by_client.remove(&cid).unwrap_or_default(),
+                    abonos: abonos_by_client.remove(&cid).unwrap_or_default(),
+                });
+            }
+        }
+    }
+
+    // 6. Cortes (OPERACIONES)
+    let corte_rows = query_rows(
+        &paths,
+        &db_path,
+        "SELECT ID, INICIO_EN, CERRO_EN, DINERO_EN_CAJA, VENTAS, SALIDAS, ENTRADAS, PAGOS,
+                INGRESOS_TARJETA, INGRESOS_VALES, INGRESOS_EFECTIVO
+         FROM OPERACIONES;",
+    )?;
+    let mut cortes = Vec::with_capacity(corte_rows.len());
+    for r in &corte_rows {
+        let Some(cid) = row_i64(r, "ID") else {
+            continue;
+        };
+        let opened_at = row_ts(r, "INICIO_EN").unwrap_or_else(Utc::now);
+        let closed_at = row_ts(r, "CERRO_EN");
+        let opening_cash_cents = Money::from_f64(row_f64(r, "DINERO_EN_CAJA").unwrap_or(0.0));
+        let cash_sales_cents = Money::from_f64(row_f64(r, "INGRESOS_EFECTIVO").unwrap_or(0.0));
+        let card_sales_cents = Money::from_f64(row_f64(r, "INGRESOS_TARJETA").unwrap_or(0.0));
+        let other_sales_cents = Money::from_f64(row_f64(r, "INGRESOS_VALES").unwrap_or(0.0));
+        let layaway_payments_cents = Money::from_f64(row_f64(r, "PAGOS").unwrap_or(0.0));
+        let cash_in_cents = Money::from_f64(row_f64(r, "ENTRADAS").unwrap_or(0.0));
+        let cash_out_cents = Money::from_f64(row_f64(r, "SALIDAS").unwrap_or(0.0));
+        let expected_cash_cents = Money::from_cents(
+            opening_cash_cents.cents()
+                + cash_sales_cents.cents()
+                + layaway_payments_cents.cents()
+                + cash_in_cents.cents()
+                - cash_out_cents.cents(),
+        );
+        cortes.push(LegacyCorte {
+            legacy_corte_id: cid,
+            opened_at,
+            closed_at,
+            opening_cash_cents,
+            cash_sales_cents,
+            card_sales_cents,
+            other_sales_cents,
+            layaway_payments_cents,
+            cash_in_cents,
+            cash_out_cents,
+            expected_cash_cents,
+            counted_cash_cents: expected_cash_cents,
+            difference_cents: Money::ZERO,
+            notes: None,
+        });
+    }
+
+    // 7. Cash movements (MOVIMIENTOS)
+    let mov_rows = query_rows(
+        &paths,
+        &db_path,
+        "SELECT ID, OPERACION_ID, MONTO, CUANDO_FUE,
+                REPLACE(REPLACE(COALESCE(COMENTARIOS, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS COMENTARIOS,
+                TIPO
+         FROM MOVIMIENTOS;",
+    )?;
+    let mut cash_movements = Vec::with_capacity(mov_rows.len());
+    for r in &mov_rows {
+        let Some(mid) = row_i64(r, "ID") else {
+            continue;
+        };
+        let amount_cents = Money::from_f64(row_f64(r, "MONTO").unwrap_or(0.0).max(0.0));
+        let created_at = row_ts(r, "CUANDO_FUE").unwrap_or_else(Utc::now);
+        let reason = row_text(r, "COMENTARIOS").unwrap_or_else(|| "(migrated)".to_string());
+        let movement_type = map_movement_type(row_text(r, "TIPO").as_deref());
+        cash_movements.push(LegacyCashMovement {
+            legacy_movement_id: mid,
+            legacy_corte_id: row_i64(r, "OPERACION_ID"),
+            movement_type,
+            amount_cents,
+            reason,
+            created_at,
+        });
+    }
+
+    // Ensure deterministic product order by barcode
+    let mut dedup_order: BTreeMap<String, StoreProductRecord> = BTreeMap::new();
+    for p in products {
+        dedup_order.entry(p.barcode.clone()).or_insert(p);
+    }
+
+    Ok(StoreExtract {
+        store_code: store_code.to_string(),
+        store_rank,
+        store_name: store_name.to_string(),
+        epoch,
+        epoch_signals,
+        departments,
+        products: dedup_order.into_values().collect(),
+        layaway_accounts,
+        sales_tickets,
+        cortes,
+        cash_movements,
+    })
+}

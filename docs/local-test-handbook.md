@@ -1,0 +1,133 @@
+# Guía Práctica de Prueba Local Aislada / Local Isolated Test Handbook
+
+> **Idioma / Language:** Bilingüe (**Español / English**) — Paquete **1-ZIP listo para descomprimir (`POS-LocalTest.zip`)** con scripts numerados `.bat` para probar `POS Boutique` en la PC real de la tienda con datos reales migrados de *Abarrotes PDV* y hardware real (escáner, impresora térmica, cajón de dinero), **sin instalar servicios, sin crear carpetas manualmente y sin alterar el sistema actual**.
+
+---
+
+## 1. Garantías de Aislamiento / Isolation & Safety Guarantees
+
+### Español
+Esta prueba local funciona como una **caja de arena 100% portable** dentro de `C:\POS-LocalTest\` (al descomprimir `POS-LocalTest.zip`):
+- **Cero cambios a *Abarrotes PDV* / *eleventa*:** Nunca se abre ni se modifica el archivo `PDVDATA.FDB` original. Solo se toma una copia verificada con SHA-256 y marcada como solo lectura (`+R`).
+- **Cero cambios en `%APPDATA%` ni creación manual de carpetas (`mkdir`):** Los scripts `.bat` crean automáticamente las subcarpetas de trabajo y configuran `POS_DESKTOP_DB_PATH=C:\POS-LocalTest\data\pos-master.db`, dejando intacto `%APPDATA%\com.pos.boutique.desktop`.
+- **Sin PostgreSQL, Tailscale ni Servicios de Windows:** Todo corre localmente en modo **offline** (`Servidor Sync: No configurado`).
+- **Sin impacto en producción:** [`docs/cutover-runbook.md`](./cutover-runbook.md) y `apps/master-server/` no se ejecutan ni modifican aquí.
+
+### English
+This local test runs as a **100% portable sandbox** inside `C:\POS-LocalTest\` (after extracting `POS-LocalTest.zip`):
+- **Zero changes to *Abarrotes PDV* / *eleventa*:** The original `PDVDATA.FDB` is never opened or modified—only copied, SHA-256 verified, and set read-only (`+R`).
+- **Zero `%APPDATA%` changes and no manual `mkdir`:** Numbered `.bat` launchers manage subdirectories automatically and set `POS_DESKTOP_DB_PATH=C:\POS-LocalTest\data\pos-master.db`.
+- **No PostgreSQL, Tailscale, or Windows Services:** Runs completely offline (`No configurado`).
+- **No impact on 3-store cutover files:** [`docs/cutover-runbook.md`](./cutover-runbook.md) and `apps/master-server/` remain untouched.
+
+---
+
+## 2. Descompresión 1-ZIP y Estructura / 1-ZIP Extraction & Layout
+
+1. Descargue **`POS-LocalTest.zip`** (desde los artefactos de CI `windows-artifacts`) y descomprímalo en **`C:\POS-LocalTest\`** (clic derecho -> *Extraer todo...* -> `C:\POS-LocalTest`).
+2. Contenido incluido en `C:\POS-LocalTest\`:
+```text
+C:\POS-LocalTest\
+├── 1-Preparar-Prueba-Local.bat      # Paso 1: copia solo lectura + inspect
+├── 2-Configurar-Hardware-Local.bat  # Paso 2: store-port-wizard --local-only
+├── 3-Aplicar-Datos-Prueba.bat       # Paso 3: aplica plan tras revisar CSVs
+├── 4-Abrir-POS-Prueba.bat           # Paso 4: abre pos-desktop aislado (-ResetDb opcional)
+├── 5-Limpiar-Prueba-Local.bat       # Paso 5: limpia la caja de arena (pide YES)
+├── pos-desktop.exe                  # Binario portable x64 de POS Boutique
+├── installer\                       # Instalador NSIS .exe (solo referencia; no requerido aquí)
+├── store-port-wizard.exe            # Asistente portable de hardware/perfil
+├── fdb-migrator-win32\              # Migrador Win32 x86 + DLLs Firebird 2.5.9 Win32 Embedded
+│   ├── fdb-migrator.exe
+│   ├── fbembed.dll                  # Requerido (precargado en fbembed/ si CI lo descargó)
+│   └── ... (icudt30.dll, icuin30.dll, icuuc30.dll, ib_util.dll, firebird.msg, intl\fbintl.dll)
+├── tools\local-test\                # Scripts PowerShell subyacentes
+└── local-test-handbook.md           # Esta guía / This handbook
+```
+
+---
+
+## 3. Aviso de Windows SmartScreen / Windows SmartScreen Prompt
+
+### Español
+Como los binarios internos no están firmados con certificado comercial de Microsoft, Windows Defender SmartScreen puede mostrar **"Windows protegió su PC"** al abrir un `.bat` o `.exe` por primera vez:
+1. Haga clic en **"Más información"** (*More info*).
+2. Haga clic en **"Ejecutar de todas formas"** (*Run anyway*).
+*(Si extrajo el ZIP sin desbloquearlo, también puede abrir Propiedades del `.zip` antes de extraer y marcar **Desbloquear**.)*
+
+### English
+Because internal binaries are not EV-signed, Windows SmartScreen may show **"Windows protected your PC"** on first run: click **"More info"** -> **"Run anyway"**.
+
+---
+
+## 4. Flujo Paso a Paso (Scripts Numerados `.bat`) / Step-by-Step Numbered `.bat` Flow
+
+### Paso 1 — `1-Preparar-Prueba-Local.bat` (Toma segura e inspección)
+
+#### ¿Dónde coloco la base de datos exportada? / Where do I place the exported database?
+- **Español:**
+  - **Opción A (Más fácil — autodetección):** Coloque su archivo exportado (`.fdb`, `.fbk` o `.zip`) **directamente dentro de la carpeta descomprimida `POS-LocalTest\`** (junto a `1-Preparar-Prueba-Local.bat`, sin crear subcarpetas y con cualquier nombre). El script lo detectará automáticamente y solo pedirá confirmar con `Enter`.
+  - **Opción B (Dejarlo donde se exportó):** Déjelo en Escritorio, Descargas o en una USB y selecciónelo cuando `1-Preparar-Prueba-Local.bat` pregunte o abra el selector de archivos de Windows.
+  - **Nota importante:** Si ya exportó una copia (`.fdb`, `.fbk` o `.zip`), **no necesita cerrar *Abarrotes PDV***; los archivos originales nunca se modifican.
+- **English:**
+  - **Option A (Easiest — auto-detect):** Drop your exported `.fdb`, `.fbk`, or `.zip` directly into the unzipped `POS-LocalTest\` folder (right next to `1-Preparar-Prueba-Local.bat`, no subfolder needed, any filename works).
+  - **Option B (Leave it where exported):** Leave it on Desktop, Downloads, or USB and pick it when `1-Preparar-Prueba-Local.bat` asks or opens the Windows file picker.
+  - **Note:** If you already exported a copy, you do not need to close *Abarrotes PDV*; originals are never modified.
+
+- **Español:**
+  1. Si va a leer directamente el `PDVDATA.FDB` en uso, cierre *Abarrotes PDV* por ~5 segundos mientras el script toma la copia (si usa una copia ya exportada `.fdb` / `.fbk` / `.zip`, puede dejarlo abierto). En cuanto muestre `SHA-256 verificado` y `attrib +R`, puede **reabrir *Abarrotes PDV*** de inmediato.
+  2. Haga doble clic en **`1-Preparar-Prueba-Local.bat`** (o pase `-SourceFdb "D:\Ruta\PDVDATA.FDB"` por línea de comandos si lo prefiere).
+  3. El script decodifica Firebird 1.5 ODS 10.1 (`NONE` -> **`CP1252`** -> **UTF-8 NFC**), poda clientes en saldo cero y genera los CSVs en `C:\POS-LocalTest\plan\`.
+- **English:** If reading the live `PDVDATA.FDB`, close *Abarrotes PDV* briefly (~5s) while copying (no need to close if using an already-exported `.fdb`/`.fbk`/`.zip`). Double-click **`1-Preparar-Prueba-Local.bat`**, confirm your exported file (or pick it via Windows file dialog), wait for SHA-256 + `+R` confirmation, and inspect outputs in `C:\POS-LocalTest\plan\`.
+
+### Revisión de CSVs antes de aplicar / CSV Review (`product-merges.csv` & `layaway-review.csv`)
+- **`C:\POS-LocalTest\plan\product-merges.csv`:** Revise los productos normalizados y duplicados detectados; confirme nombres, precios y códigos de barras.
+- **`C:\POS-LocalTest\plan\layaway-review.csv`:** Apartados con saldo positivo agrupados por antigüedad (**`<=60d`**, **`61-365d`**, **`>365d`**). La columna `action` viene en **`IMPORT`**; cámbiela a **`WRITE_OFF`** en apartados incobrables antiguos si desea excluirlos. Todos los apartados importados llevan **`stock_already_deducted = true`** (no vuelven a descontar inventario al liquidarse).
+
+### Paso 2 — `2-Configurar-Hardware-Local.bat` (Hardware y coexistencia)
+- **Español:** Haga doble clic en **`2-Configurar-Hardware-Local.bat`**. Ejecuta `store-port-wizard.exe --local-only` para probar impresora térmica ESC/POS, cajón de dinero y escáner, y genera `C:\POS-LocalTest\store-profile.json`.
+  - **Escáner HID (teclado):** Funciona en la ventana activa.
+  - **Impresora USB / Spooler Windows:** Se comparte de forma segura con *Abarrotes PDV*.
+  - **Puerto `COMx` (Serial):** Exclusivo de una app a la vez; cierre temporalmente *Abarrotes PDV* durante la prueba serial si recibe error de puerto ocupado.
+- **English:** Double-click **`2-Configurar-Hardware-Local.bat`** to generate `C:\POS-LocalTest\store-profile.json` and test ESC/POS printer, cash drawer, and barcode scanner. Close *Abarrotes PDV* temporarily only if your scanner/printer uses an exclusive `COMx` serial port.
+
+### Paso 3 — `3-Aplicar-Datos-Prueba.bat` (Exportar SQLite aislada)
+- **Español:** Haga doble clic en **`3-Aplicar-Datos-Prueba.bat`**. Ejecuta `fdb-migrator.exe apply --plan C:\POS-LocalTest\plan --sqlite-only --export-sqlite-dir C:\POS-LocalTest\data` y crea `pos-master.db` + el punto limpio `pos-master.clean.db`.
+- **English:** Double-click **`3-Aplicar-Datos-Prueba.bat`** to apply the reviewed CSVs into `C:\POS-LocalTest\data\pos-master.db` and `pos-master.clean.db`.
+
+### Paso 4 — `4-Abrir-POS-Prueba.bat` e Importar Perfil en `F8 Config`
+- **Español:**
+  1. Haga doble clic en **`4-Abrir-POS-Prueba.bat`**.
+  2. En el primer arranque, la impresora inicia en modo seguro **`MOCK`** (no imprime accidentalmente).
+  3. Presione **`F8`** (**`F8 Config`**) -> **Importar Perfil de Sucursal (1 clic)** -> **Seleccionar `store-profile.json`** y elija `C:\POS-LocalTest\store-profile.json`.
+  4. Confirme en **`F8 Config`** que **Rol** muestra **`Master`** y **Servidor Sync** muestra **`No configurado`** (modo offline).
+- **English:** Double-click **`4-Abrir-POS-Prueba.bat`**, press **`F8`** (**`F8 Config`**) -> **Importar Perfil de Sucursal (1 clic)** -> select `C:\POS-LocalTest\store-profile.json`, and verify `Master` role and offline status (`No configurado`).
+
+---
+
+## 5. Lista de Pruebas Hardware + Funcional / Hardware + Functional Checklist
+
+Atajos exactos en `POS Boutique` (`App.tsx` / `usePosHotkeys.ts`):
+- **`F1 Venta`** | **`F2 Clientes`** *(también **`F5`**)* | **`F3 Productos`** | **`F4 Inventario`** | **`F6 Corte`** | **`F7` Historial de Ventas** | **`F8 Config`** | **`F9 Cambio`** | **`F10` / `Ctrl+P` Reimprimir** | **`F11 Cajón`** | **`F12 Cobrar`** | **`INS` +1 prenda** | **`DEL` Quitar línea** | **`ESC` Cerrar modal**
+
+- [ ] **Escaneo, Venta e Impresión ESC/POS (`F1 Venta` -> `F12 Cobrar`):** Escanear prenda, validar precio/existencia, cobrar con **`F12 Cobrar`**, comprobar acentos/`ñ` en ticket, apertura automática de cajón, **`F11 Cajón`** y reimpresión con **`F10`** / **`Ctrl+P`**.
+- [ ] **Historial (`F7`):** Presionar **`F7`** y verificar el historial de tickets recientes.
+- [ ] **Cambios de Prenda (`F9 Cambio`):** Probar cambio por mayor precio, menor precio y cambio sin ticket con **PIN de supervisor** (`1234` por defecto en pruebas).
+- [ ] **Apartados (`F2 Clientes`):**
+  - Nuevo apartado (`Abrir Apartado` -> abono -> liquidación total): **descuenta stock** y **elimina el cliente** si no quedan otros apartados abiertos.
+  - Apartado migrado (`stock_already_deducted = true`): al liquidarlo **NO vuelve a descontar inventario** y **elimina el cliente** si ya no tiene otros apartados abiertos.
+  - Confirmar banner superior **`Apartados vencidos (>60 días): N`** -> **Ver en F2 Clientes**.
+- [ ] **Catálogo (`F3 Productos`), Inventario (`F4 Inventario`) y Corte (`F6 Corte`):** Confirmar edición de precio en `F3`, ajuste manual habilitado en `F4` (rol `Master`) con insignia `Apartados: N`, y totales en `F6`.
+- [ ] **Verificación en *Abarrotes PDV*:** Confirmar que el sistema original sigue exactamente igual que antes de la prueba.
+
+---
+
+## 6. Paso 5 — Reinicio de DB, Limpieza y Siguiente Paso / Reset, Cleanup & Next Step
+
+- **Reiniciar la base limpia entre pruebas / Reset DB between test runs:**
+  ```powershell
+  .\tools\local-test\run-local-test.bat -ResetDb
+  ```
+- **Limpiar caja de arena al terminar / Clean up sandbox when finished:**
+  Haga doble clic en **`5-Limpiar-Prueba-Local.bat`** (pedirá escribir `YES` en mayúsculas y confirmará que `%APPDATA%` y *Abarrotes PDV* nunca fueron modificados).
+- **Siguiente paso hacia producción (3 sucursales) / Production cutover:**
+  Cuando apruebe la prueba local, continúe con [`docs/cutover-runbook.md`](./cutover-runbook.md).

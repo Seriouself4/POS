@@ -1,0 +1,462 @@
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
+
+use crate::db::{
+    AppState, CompleteExchangeInput, ExchangeItemInput, ExchangePinVerifyDto, ExchangePreviewDto,
+    ExchangePreviewInput, ExchangeResultDto, active_store_id, enqueue_outbox,
+    ensure_default_cashier, next_folio, verify_supervisor_pin_db,
+};
+
+fn normalize_payment_method(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cash" | "efectivo" => Ok("cash"),
+        "card" | "tarjeta" => Ok("card"),
+        "transfer" | "transferencia" => Ok("transfer"),
+        "voucher" | "vale" | "valetodo" => Ok("voucher"),
+        "credit_applied" | "credito" => Ok("credit_applied"),
+        other => Err(format!("Unsupported payment method: {other}")),
+    }
+}
+
+fn compute_items_total(
+    conn: &Connection,
+    items: &[ExchangeItemInput],
+    original_ticket_id: Option<&str>,
+) -> Result<i64, String> {
+    let mut total: i64 = 0;
+    for item in items {
+        if item.qty <= 0 {
+            return Err("Exchange item quantity must be positive".to_string());
+        }
+        let unit_price: i64 = if let Some(tid) = original_ticket_id {
+            let from_ticket: Option<i64> = conn
+                .query_row(
+                    "SELECT unit_price_cents FROM sales_ticket_items WHERE ticket_id = ?1 AND product_id = ?2 LIMIT 1",
+                    params![tid, item.product_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(p) = from_ticket {
+                p
+            } else {
+                conn.query_row(
+                    "SELECT price_cents FROM products WHERE id = ?1",
+                    params![item.product_id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| format!("Product '{}' not found", item.product_id))?
+            }
+        } else {
+            conn.query_row(
+                "SELECT price_cents FROM products WHERE id = ?1",
+                params![item.product_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| format!("Product '{}' not found", item.product_id))?
+        };
+        total += unit_price * item.qty;
+    }
+    Ok(total)
+}
+
+pub fn verify_exchange_pin_headless(
+    state: &AppState,
+    pin: String,
+) -> Result<ExchangePinVerifyDto, String> {
+    let conn = state.conn()?;
+    match verify_supervisor_pin_db(&conn, &pin)? {
+        Some(name) => Ok(ExchangePinVerifyDto {
+            valid: true,
+            supervisor_name: Some(name),
+        }),
+        None => Ok(ExchangePinVerifyDto {
+            valid: false,
+            supervisor_name: None,
+        }),
+    }
+}
+
+pub fn preview_exchange_headless(
+    state: &AppState,
+    input: ExchangePreviewInput,
+) -> Result<ExchangePreviewDto, String> {
+    if input.returned_items.is_empty() {
+        return Err("Exchange requires at least one returned item".to_string());
+    }
+    let conn = state.conn()?;
+    let orig_id = input
+        .original_ticket_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(tid) = orig_id {
+        let exists: Option<String> = conn
+            .query_row(
+                "SELECT id FROM sales_tickets WHERE id = ?1",
+                params![tid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if exists.is_none() {
+            return Err(format!("Original ticket '{tid}' not found"));
+        }
+    }
+
+    let return_credit_cents = compute_items_total(&conn, &input.returned_items, orig_id)?;
+    let replacement_total_cents = compute_items_total(&conn, &input.replacement_items, None)?;
+    let net_due_cents = (replacement_total_cents - return_credit_cents).max(0);
+
+    Ok(ExchangePreviewDto {
+        requires_pin: orig_id.is_none(),
+        return_credit_cents,
+        replacement_total_cents,
+        net_due_cents,
+    })
+}
+
+pub fn complete_exchange_headless(
+    state: &AppState,
+    input: CompleteExchangeInput,
+) -> Result<ExchangeResultDto, String> {
+    if input.returned_items.is_empty() {
+        return Err("Exchange requires at least one returned item".to_string());
+    }
+
+    let mut conn = state.conn()?;
+    let store_id = active_store_id(&conn)?;
+    let orig_id = input
+        .original_ticket_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut pin_authorized_by: Option<String> = None;
+    if orig_id.is_none() {
+        let pin = input
+            .supervisor_pin
+            .as_deref()
+            .ok_or_else(|| "Supervisor PIN required for exchange without receipt".to_string())?;
+        let supervisor = verify_supervisor_pin_db(&conn, pin)?
+            .ok_or_else(|| "Invalid supervisor PIN".to_string())?;
+        pin_authorized_by = Some(supervisor);
+    }
+
+    let return_credit_cents =
+        compute_items_total(&conn, &input.returned_items, orig_id.as_deref())?;
+    let replacement_total_cents = compute_items_total(&conn, &input.replacement_items, None)?;
+    let net_due_cents = (replacement_total_cents - return_credit_cents).max(0);
+
+    let extra_paid: i64 = input.extra_payments.iter().map(|p| p.amount_cents).sum();
+    if extra_paid < net_due_cents {
+        return Err(format!(
+            "Insufficient extra payment: paid {extra_paid} < net_due {net_due_cents}"
+        ));
+    }
+
+    let settlement_type = if net_due_cents > 0 {
+        "charge_diff"
+    } else if replacement_total_cents < return_credit_cents {
+        "even_waived_credit"
+    } else {
+        "applied_to_extra_item"
+    };
+
+    let now = Utc::now().to_rfc3339();
+    let exchange_id = format!("exch-{}", Uuid::new_v4());
+    let mut replacement_ticket_id: Option<String> = None;
+    let mut folio: Option<String> = None;
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let cashier_id = ensure_default_cashier(&tx, &input.cashier_name, &store_id)?;
+
+    if !input.replacement_items.is_empty() {
+        let new_tid = format!("sale-{}", Uuid::new_v4());
+        let new_folio = next_folio(&tx, "CMB", "sales_tickets", "ticket_number")?;
+        tx.execute(
+            "INSERT INTO sales_tickets (
+                id, store_id, ticket_number, cashier_id, subtotal_cents, discount_cents,
+                total_cents, status, is_readonly_archive, sold_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?5, 'completed', 0, ?6, ?6)",
+            params![
+                new_tid,
+                store_id,
+                new_folio,
+                cashier_id,
+                replacement_total_cents,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        for item in &input.replacement_items {
+            let (unit_price, barcode, product_name): (i64, String, String) = tx
+                .query_row(
+                    "SELECT price_cents, barcode, name FROM products WHERE id = ?1",
+                    params![item.product_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(|_| format!("Product '{}' not found", item.product_id))?;
+
+            let current_stock: i64 = tx
+                .query_row(
+                    "SELECT quantity FROM store_inventory WHERE store_id = ?1 AND product_id = ?2",
+                    params![store_id, item.product_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(0);
+            if current_stock < item.qty {
+                return Err(format!(
+                    "Insufficient replacement stock for '{}': quantity={current_stock}, requested={}",
+                    item.product_id, item.qty
+                ));
+            }
+            let new_stock = current_stock - item.qty;
+            tx.execute(
+                "INSERT INTO store_inventory (store_id, product_id, quantity, min_stock, updated_at)
+                 VALUES (?1, ?2, ?3, 0, ?4)
+                 ON CONFLICT(store_id, product_id) DO UPDATE SET
+                   quantity = excluded.quantity,
+                   updated_at = excluded.updated_at",
+                params![store_id, item.product_id, new_stock, now],
+            )
+            .map_err(|e| e.to_string())?;
+
+            let line_id = format!("sitem-{}", Uuid::new_v4());
+            tx.execute(
+                "INSERT INTO sales_ticket_items (
+                    id, ticket_id, product_id, barcode_snapshot, product_name_snapshot,
+                    quantity, unit_price_cents, discount_cents, line_total_cents, used_wholesale
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, 0)",
+                params![
+                    line_id,
+                    new_tid,
+                    item.product_id,
+                    barcode,
+                    product_name,
+                    item.qty,
+                    unit_price,
+                    unit_price * item.qty
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+
+            let mov_id = format!("mov-{}", Uuid::new_v4());
+            let event_id = format!("ev-{}", Uuid::new_v4());
+            tx.execute(
+                "INSERT INTO inventory_movements (
+                    id, event_id, store_id, product_id, delta, reason,
+                    reference_id, authorized_by_store_id, cashier_id, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'exchange_out', ?6, ?3, ?7, ?8)",
+                params![
+                    mov_id,
+                    event_id,
+                    store_id,
+                    item.product_id,
+                    -item.qty,
+                    exchange_id,
+                    cashier_id,
+                    now
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        if return_credit_cents > 0 {
+            let applied = return_credit_cents.min(replacement_total_cents);
+            if applied > 0 {
+                let cp_id = format!("spay-{}", Uuid::new_v4());
+                tx.execute(
+                    "INSERT INTO sales_mixed_payments (id, ticket_id, payment_method, amount_cents)
+                     VALUES (?1, ?2, 'credit_applied', ?3)",
+                    params![cp_id, new_tid, applied],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        for p in &input.extra_payments {
+            if p.amount_cents <= 0 {
+                continue;
+            }
+            let method = normalize_payment_method(&p.method)?;
+            let ref_trimmed = p
+                .reference
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let ep_id = format!("spay-{}", Uuid::new_v4());
+            tx.execute(
+                "INSERT INTO sales_mixed_payments (id, ticket_id, payment_method, amount_cents, reference)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![ep_id, new_tid, method, p.amount_cents, ref_trimmed],
+            )
+            .map_err(|e| e.to_string())?;
+            if method == "cash" {
+                let cm_id = format!("cm-{}", Uuid::new_v4());
+                tx.execute(
+                    "INSERT INTO cash_movements (id, store_id, movement_type, amount_cents, reason, cashier_id, created_at)
+                     VALUES (?1, ?2, 'in', ?3, ?4, ?5, ?6)",
+                    params![
+                        cm_id,
+                        store_id,
+                        p.amount_cents,
+                        format!("Cambio {new_folio}"),
+                        cashier_id,
+                        now
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+
+        replacement_ticket_id = Some(new_tid);
+        folio = Some(new_folio);
+    }
+
+    tx.execute(
+        "INSERT INTO exchanges (
+            id, store_id, original_ticket_id, new_ticket_id, cashier_id,
+            no_receipt, pin_authorized_by, returned_total_cents, replacement_total_cents,
+            difference_cents, settlement_type, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            exchange_id,
+            store_id,
+            orig_id,
+            replacement_ticket_id,
+            cashier_id,
+            if orig_id.is_none() { 1 } else { 0 },
+            pin_authorized_by,
+            return_credit_cents,
+            replacement_total_cents,
+            net_due_cents,
+            settlement_type,
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    for item in &input.returned_items {
+        let (barcode, product_name): (String, String) = tx
+            .query_row(
+                "SELECT barcode, name FROM products WHERE id = ?1",
+                params![item.product_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| format!("Product '{}' not found", item.product_id))?;
+
+        let line_total_cents =
+            compute_items_total(&tx, std::slice::from_ref(item), orig_id.as_deref())?;
+        let unit_price = line_total_cents / item.qty;
+        let ret_id = format!("exret-{}", Uuid::new_v4());
+        tx.execute(
+            "INSERT INTO exchange_returned_items (
+                id, exchange_id, product_id, barcode_snapshot, product_name_snapshot,
+                quantity, unit_price_cents, line_total_cents
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                ret_id,
+                exchange_id,
+                item.product_id,
+                barcode,
+                product_name,
+                item.qty,
+                unit_price,
+                line_total_cents
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let current_stock: i64 = tx
+            .query_row(
+                "SELECT quantity FROM store_inventory WHERE store_id = ?1 AND product_id = ?2",
+                params![store_id, item.product_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(0);
+        tx.execute(
+            "INSERT INTO store_inventory (store_id, product_id, quantity, min_stock, updated_at)
+             VALUES (?1, ?2, ?3, 0, ?4)
+             ON CONFLICT(store_id, product_id) DO UPDATE SET
+               quantity = excluded.quantity,
+               updated_at = excluded.updated_at",
+            params![store_id, item.product_id, current_stock + item.qty, now],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mov_id = format!("mov-{}", Uuid::new_v4());
+        let event_id = format!("ev-{}", Uuid::new_v4());
+        tx.execute(
+            "INSERT INTO inventory_movements (
+                id, event_id, store_id, product_id, delta, reason,
+                reference_id, authorized_by_store_id, cashier_id, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'exchange_in', ?6, ?3, ?7, ?8)",
+            params![
+                mov_id,
+                event_id,
+                store_id,
+                item.product_id,
+                item.qty,
+                exchange_id,
+                cashier_id,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    let payload = serde_json::json!({
+        "exchangeId": exchange_id,
+        "storeId": store_id,
+        "originalTicketId": orig_id,
+        "folio": folio,
+        "returnCreditCents": return_credit_cents,
+        "replacementTotalCents": replacement_total_cents,
+        "netDueCents": net_due_cents,
+        "settlementType": settlement_type,
+        "createdAt": now,
+    });
+    enqueue_outbox(&tx, &store_id, "exchange", &exchange_id, "insert", &payload)?;
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(ExchangeResultDto {
+        exchange_id,
+        folio: folio.clone(),
+        created_at: Some(now),
+        return_credit_cents,
+        replacement_total_cents,
+        net_due_cents,
+    })
+}
+
+#[tauri::command]
+pub fn verify_exchange_pin(
+    state: tauri::State<'_, AppState>,
+    pin: String,
+) -> Result<ExchangePinVerifyDto, String> {
+    verify_exchange_pin_headless(&state, pin)
+}
+
+#[tauri::command]
+pub fn preview_exchange(
+    state: tauri::State<'_, AppState>,
+    input: ExchangePreviewInput,
+) -> Result<ExchangePreviewDto, String> {
+    preview_exchange_headless(&state, input)
+}
+
+#[tauri::command]
+pub fn complete_exchange(
+    state: tauri::State<'_, AppState>,
+    input: CompleteExchangeInput,
+) -> Result<ExchangeResultDto, String> {
+    complete_exchange_headless(&state, input)
+}

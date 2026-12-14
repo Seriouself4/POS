@@ -1,0 +1,938 @@
+//! Bidirectional sync push and pull handlers.
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use chrono::{DateTime, Utc};
+use pos_core::domain::inventory::{should_apply_price_lww, validate_event_authority, StoreRole};
+use pos_core::sync::protocol::{
+    CashMovementPayload, CorteClosedPayload, DepartmentUpsertPayload, ExchangeCompletedPayload,
+    InventoryAdjustedPayload, LayawayOpenedPayload, LayawayPaymentPayload, PriceUpdatePayload,
+    ProductUpsertPayload, PromotionUpsertPayload, PullEventsQuery, PullEventsResponse,
+    PushEventResult, PushEventStatus, PushEventsRequest, PushEventsResponse, SaleCompletedPayload,
+    ServerSyncEvent, SyncEnvelope, SyncEvent,
+};
+use serde::Serialize;
+use sqlx::{Postgres, Row, Transaction};
+use uuid::Uuid;
+
+use crate::auth::{parse_store_role, AuthenticatedStore};
+use crate::routes::AppState;
+
+#[derive(Debug, Serialize)]
+struct SyncErrorBody {
+    error: String,
+}
+
+#[derive(Debug)]
+pub struct SyncApiError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl SyncApiError {
+    fn forbidden(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: msg.into(),
+        }
+    }
+
+    fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: msg.into(),
+        }
+    }
+
+    fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: msg.into(),
+        }
+    }
+}
+
+impl IntoResponse for SyncApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(SyncErrorBody {
+                error: self.message,
+            }),
+        )
+            .into_response()
+    }
+}
+
+pub async fn push_events(
+    auth: AuthenticatedStore,
+    State(state): State<AppState>,
+    Json(req): Json<PushEventsRequest>,
+) -> Result<Json<PushEventsResponse>, SyncApiError> {
+    if req.store_id != auth.store_id {
+        return Err(SyncApiError::forbidden(
+            "push store_id does not match authenticated store",
+        ));
+    }
+
+    for envelope in &req.events {
+        if envelope.origin_store_id != auth.store_id {
+            return Err(SyncApiError::forbidden(
+                "event origin_store_id does not match authenticated store",
+            ));
+        }
+        if envelope.origin_role != auth.role {
+            return Err(SyncApiError::forbidden(
+                "event origin_role does not match authenticated store role",
+            ));
+        }
+        if let Err(err) = validate_event_authority(auth.role, &envelope.event) {
+            return Err(SyncApiError::forbidden(err.to_string()));
+        }
+    }
+
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|e| SyncApiError::internal(format!("begin tx failed: {e}")))?;
+
+    let mut results = Vec::with_capacity(req.events.len());
+    for envelope in req.events {
+        let role_str = match envelope.origin_role {
+            StoreRole::Master => "master",
+            StoreRole::Satellite => "satellite",
+        };
+        let event_type = envelope.event.event_type_name();
+        let payload_json = serde_json::to_value(&envelope.event)
+            .map_err(|e| SyncApiError::bad_request(format!("serialize event failed: {e}")))?;
+
+        let inserted_seq: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO sync_events (event_id, origin_store_id, origin_role, event_type, payload_json, occurred_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (event_id) DO NOTHING
+             RETURNING server_seq",
+        )
+        .bind(envelope.event_id)
+        .bind(envelope.origin_store_id)
+        .bind(role_str)
+        .bind(event_type)
+        .bind(&payload_json)
+        .bind(envelope.occurred_at)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| SyncApiError::internal(format!("insert sync_events failed: {e}")))?;
+
+        if let Some(seq) = inserted_seq {
+            apply_event_projection(&mut tx, &envelope)
+                .await
+                .map_err(|e| SyncApiError::internal(format!("projection failed: {e}")))?;
+            results.push(PushEventResult {
+                event_id: envelope.event_id,
+                status: PushEventStatus::Accepted,
+                server_seq: Some(seq),
+                error: None,
+            });
+        } else {
+            let existing_seq: Option<i64> =
+                sqlx::query_scalar("SELECT server_seq FROM sync_events WHERE event_id = $1")
+                    .bind(envelope.event_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| SyncApiError::internal(format!("lookup duplicate failed: {e}")))?;
+            results.push(PushEventResult {
+                event_id: envelope.event_id,
+                status: PushEventStatus::Duplicate,
+                server_seq: existing_seq,
+                error: None,
+            });
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|e| SyncApiError::internal(format!("commit tx failed: {e}")))?;
+
+    Ok(Json(PushEventsResponse {
+        results,
+        server_time: Utc::now(),
+    }))
+}
+
+pub async fn pull_events(
+    auth: AuthenticatedStore,
+    State(state): State<AppState>,
+    Query(query): Query<PullEventsQuery>,
+) -> Result<Json<PullEventsResponse>, SyncApiError> {
+    if let Some(qid) = query.store_id {
+        if qid != auth.store_id {
+            return Err(SyncApiError::forbidden(
+                "query store_id does not match authenticated store",
+            ));
+        }
+    }
+
+    let limit = query.limit.unwrap_or(500).clamp(1, 1000);
+    let fetch_limit = limit + 1;
+
+    let rows = sqlx::query(
+        "SELECT server_seq, event_id, origin_store_id, origin_role, payload_json, occurred_at, received_at
+         FROM sync_events
+         WHERE server_seq > $1
+           AND origin_store_id <> $2
+         ORDER BY server_seq ASC
+         LIMIT $3",
+    )
+    .bind(query.since_seq)
+    .bind(auth.store_id)
+    .bind(fetch_limit)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| SyncApiError::internal(format!("pull query failed: {e}")))?;
+
+    let has_more = rows.len() as i64 > limit;
+    let take_count = rows.len().min(limit as usize);
+
+    let mut events = Vec::with_capacity(take_count);
+    for row in rows.into_iter().take(take_count) {
+        let server_seq: i64 = row
+            .try_get("server_seq")
+            .map_err(|e| SyncApiError::internal(format!("row server_seq: {e}")))?;
+        let event_id: Uuid = row
+            .try_get("event_id")
+            .map_err(|e| SyncApiError::internal(format!("row event_id: {e}")))?;
+        let origin_store_id: Uuid = row
+            .try_get("origin_store_id")
+            .map_err(|e| SyncApiError::internal(format!("row origin_store_id: {e}")))?;
+        let origin_role_str: String = row
+            .try_get("origin_role")
+            .map_err(|e| SyncApiError::internal(format!("row origin_role: {e}")))?;
+        let payload_json: serde_json::Value = row
+            .try_get("payload_json")
+            .map_err(|e| SyncApiError::internal(format!("row payload_json: {e}")))?;
+        let occurred_at: DateTime<Utc> = row
+            .try_get("occurred_at")
+            .map_err(|e| SyncApiError::internal(format!("row occurred_at: {e}")))?;
+        let received_at: DateTime<Utc> = row
+            .try_get("received_at")
+            .map_err(|e| SyncApiError::internal(format!("row received_at: {e}")))?;
+
+        let origin_role = parse_store_role(&origin_role_str)
+            .map_err(|e| SyncApiError::internal(e.message))?;
+        let event: SyncEvent = serde_json::from_value(payload_json)
+            .map_err(|e| SyncApiError::internal(format!("decode payload_json: {e}")))?;
+
+        events.push(ServerSyncEvent {
+            server_seq,
+            envelope: SyncEnvelope {
+                event_id,
+                origin_store_id,
+                origin_role,
+                occurred_at,
+                event,
+            },
+            received_at,
+        });
+    }
+
+    let latest_seq = if has_more {
+        events
+            .last()
+            .map(|e| e.server_seq)
+            .unwrap_or(query.since_seq)
+    } else {
+        let max_seq: i64 = sqlx::query_scalar(
+            "SELECT GREATEST($1::bigint, COALESCE(MAX(server_seq), 0)) FROM sync_events",
+        )
+        .bind(query.since_seq)
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|e| SyncApiError::internal(format!("max server_seq failed: {e}")))?;
+        max_seq
+    };
+
+    Ok(Json(PullEventsResponse {
+        events,
+        latest_seq,
+        has_more,
+    }))
+}
+
+pub async fn apply_event_projection(
+    tx: &mut Transaction<'_, Postgres>,
+    envelope: &SyncEnvelope,
+) -> Result<(), sqlx::Error> {
+    match &envelope.event {
+        SyncEvent::ProductUpserted(p) => project_product_upserted(tx, p).await,
+        SyncEvent::PriceUpdated(p) => project_price_updated(tx, envelope.event_id, p).await,
+        SyncEvent::DepartmentUpserted(p) => project_department_upserted(tx, p).await,
+        SyncEvent::PromotionUpserted(p) => project_promotion_upserted(tx, p).await,
+        SyncEvent::SaleCompleted(p) => {
+            project_sale_completed(tx, envelope.event_id, envelope.origin_store_id, p).await
+        }
+        SyncEvent::ExchangeCompleted(p) => {
+            project_exchange_completed(tx, envelope.event_id, envelope.origin_store_id, p).await
+        }
+        SyncEvent::LayawayOpened(p) => project_layaway_opened(tx, p).await,
+        SyncEvent::LayawayPaymentRecorded(p) => {
+            project_layaway_payment(tx, envelope.event_id, envelope.origin_store_id, p).await
+        }
+        SyncEvent::InventoryAdjusted(p) => {
+            project_inventory_adjusted(tx, envelope.event_id, envelope.origin_store_id, p).await
+        }
+        SyncEvent::CorteClosed(p) => project_corte_closed(tx, p).await,
+        SyncEvent::CashMovementRecorded(p) => project_cash_movement(tx, p).await,
+    }
+}
+
+async fn resolve_existing_cashier(
+    tx: &mut Transaction<'_, Postgres>,
+    cashier_id: Option<Uuid>,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    let Some(id) = cashier_id else {
+        return Ok(None);
+    };
+    let exists: Option<Uuid> =
+        sqlx::query_scalar("SELECT id FROM cashiers WHERE id = $1 LIMIT 1")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?;
+    Ok(exists)
+}
+
+async fn apply_inventory_delta_row(
+    tx: &mut Transaction<'_, Postgres>,
+    movement_event_id: Uuid,
+    store_id: Uuid,
+    authorized_by_store_id: Uuid,
+    product_id: Uuid,
+    delta: i64,
+    reason: &str,
+    reference_id: Option<Uuid>,
+    cashier_id: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    let valid_cashier = resolve_existing_cashier(tx, cashier_id).await?;
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO inventory_movements (id, event_id, store_id, product_id, delta, reason, reference_id, authorized_by_store_id, cashier_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         ON CONFLICT (event_id) DO NOTHING
+         RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .bind(movement_event_id)
+    .bind(store_id)
+    .bind(product_id)
+    .bind(delta)
+    .bind(reason)
+    .bind(reference_id)
+    .bind(authorized_by_store_id)
+    .bind(valid_cashier)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    if inserted.is_some() {
+        sqlx::query(
+            "INSERT INTO store_inventory (store_id, product_id, quantity)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (store_id, product_id) DO UPDATE
+             SET quantity = store_inventory.quantity + EXCLUDED.quantity,
+                 updated_at = NOW()",
+        )
+        .bind(store_id)
+        .bind(product_id)
+        .bind(delta)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok(())
+}
+
+async fn project_product_upserted(
+    tx: &mut Transaction<'_, Postgres>,
+    p: &ProductUpsertPayload,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO products (
+            id, barcode, sku, name, department_id, group_id, size, color,
+            cost_cents, price_cents, wholesale_cents, wholesale_min_qty,
+            tracks_inventory, min_stock, price_updated_at, price_updated_by_store_id, is_active
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+         ON CONFLICT (id) DO UPDATE SET
+            barcode = EXCLUDED.barcode,
+            sku = EXCLUDED.sku,
+            name = EXCLUDED.name,
+            department_id = EXCLUDED.department_id,
+            group_id = EXCLUDED.group_id,
+            size = EXCLUDED.size,
+            color = EXCLUDED.color,
+            cost_cents = EXCLUDED.cost_cents,
+            price_cents = EXCLUDED.price_cents,
+            wholesale_cents = EXCLUDED.wholesale_cents,
+            wholesale_min_qty = EXCLUDED.wholesale_min_qty,
+            tracks_inventory = EXCLUDED.tracks_inventory,
+            min_stock = EXCLUDED.min_stock,
+            price_updated_at = EXCLUDED.price_updated_at,
+            price_updated_by_store_id = EXCLUDED.price_updated_by_store_id,
+            is_active = EXCLUDED.is_active,
+            updated_at = NOW()",
+    )
+    .bind(p.product_id)
+    .bind(&p.barcode)
+    .bind(&p.sku)
+    .bind(&p.name)
+    .bind(p.department_id)
+    .bind(p.group_id)
+    .bind(&p.size)
+    .bind(&p.color)
+    .bind(p.cost_cents.0)
+    .bind(p.price_cents.0)
+    .bind(p.wholesale_cents.0)
+    .bind(p.wholesale_min_qty)
+    .bind(p.tracks_inventory)
+    .bind(p.min_stock)
+    .bind(p.price_updated_at)
+    .bind(p.price_updated_by_store_id)
+    .bind(p.is_active)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn project_price_updated(
+    tx: &mut Transaction<'_, Postgres>,
+    event_id: Uuid,
+    p: &PriceUpdatePayload,
+) -> Result<(), sqlx::Error> {
+    let valid_cashier = resolve_existing_cashier(tx, p.changed_by_cashier_id).await?;
+
+    sqlx::query(
+        "INSERT INTO price_change_audit (
+            id, product_id, old_price_cents, new_price_cents,
+            old_wholesale_cents, new_wholesale_cents,
+            changed_by_store_id, changed_by_cashier_id, changed_at, event_id
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         ON CONFLICT (event_id) DO NOTHING",
+    )
+    .bind(Uuid::new_v4())
+    .bind(p.product_id)
+    .bind(p.old_price_cents.0)
+    .bind(p.new_price_cents.0)
+    .bind(p.old_wholesale_cents.0)
+    .bind(p.new_wholesale_cents.0)
+    .bind(p.changed_by_store_id)
+    .bind(valid_cashier)
+    .bind(p.changed_at)
+    .bind(event_id)
+    .execute(&mut **tx)
+    .await?;
+
+    let existing = sqlx::query(
+        "SELECT price_updated_at, price_updated_by_store_id FROM products WHERE id = $1",
+    )
+    .bind(p.product_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    if let Some(row) = existing {
+        let cur_at: DateTime<Utc> = row.try_get("price_updated_at")?;
+        let cur_store: Option<Uuid> = row.try_get("price_updated_by_store_id")?;
+        let cur_store_id = cur_store.unwrap_or(Uuid::nil());
+
+        if should_apply_price_lww(cur_at, cur_store_id, p.changed_at, p.changed_by_store_id) {
+            sqlx::query(
+                "UPDATE products
+                 SET price_cents = $2,
+                     wholesale_cents = $3,
+                     price_updated_at = $4,
+                     price_updated_by_store_id = $5,
+                     updated_at = NOW()
+                 WHERE id = $1",
+            )
+            .bind(p.product_id)
+            .bind(p.new_price_cents.0)
+            .bind(p.new_wholesale_cents.0)
+            .bind(p.changed_at)
+            .bind(p.changed_by_store_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn project_department_upserted(
+    tx: &mut Transaction<'_, Postgres>,
+    p: &DepartmentUpsertPayload,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO departments (id, name, updated_at, deleted_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (id) DO UPDATE SET
+            name = EXCLUDED.name,
+            updated_at = EXCLUDED.updated_at,
+            deleted_at = EXCLUDED.deleted_at",
+    )
+    .bind(p.department_id)
+    .bind(&p.name)
+    .bind(p.updated_at)
+    .bind(p.deleted_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn project_promotion_upserted(
+    tx: &mut Transaction<'_, Postgres>,
+    p: &PromotionUpsertPayload,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO promotions (
+            id, name, promo_type, discount_bps, discount_cents,
+            department_id, product_id, min_qty, starts_at, ends_at, is_active, updated_at
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+         ON CONFLICT (id) DO UPDATE SET
+            name = EXCLUDED.name,
+            promo_type = EXCLUDED.promo_type,
+            discount_bps = EXCLUDED.discount_bps,
+            discount_cents = EXCLUDED.discount_cents,
+            department_id = EXCLUDED.department_id,
+            product_id = EXCLUDED.product_id,
+            min_qty = EXCLUDED.min_qty,
+            starts_at = EXCLUDED.starts_at,
+            ends_at = EXCLUDED.ends_at,
+            is_active = EXCLUDED.is_active,
+            updated_at = EXCLUDED.updated_at",
+    )
+    .bind(p.promotion_id)
+    .bind(&p.name)
+    .bind(&p.promo_type)
+    .bind(p.discount_bps)
+    .bind(p.discount_cents.0)
+    .bind(p.department_id)
+    .bind(p.product_id)
+    .bind(p.min_qty)
+    .bind(p.starts_at)
+    .bind(p.ends_at)
+    .bind(p.is_active)
+    .bind(p.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn project_sale_completed(
+    tx: &mut Transaction<'_, Postgres>,
+    event_id: Uuid,
+    origin_store_id: Uuid,
+    p: &SaleCompletedPayload,
+) -> Result<(), sqlx::Error> {
+    let valid_cashier = resolve_existing_cashier(tx, p.cashier_id).await?;
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO sales_tickets (
+            id, store_id, ticket_number, cashier_id, subtotal_cents, discount_cents, total_cents, sold_at
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id",
+    )
+    .bind(p.ticket_id)
+    .bind(p.store_id)
+    .bind(&p.ticket_number)
+    .bind(valid_cashier)
+    .bind(p.subtotal_cents.0)
+    .bind(p.discount_cents.0)
+    .bind(p.total_cents.0)
+    .bind(p.sold_at)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    if inserted.is_some() {
+        for (idx, item) in p.items.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO sales_ticket_items (
+                    id, ticket_id, product_id, barcode_snapshot, product_name_snapshot,
+                    quantity, unit_price_cents, discount_cents, line_total_cents, used_wholesale
+                 )
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(p.ticket_id)
+            .bind(item.product_id)
+            .bind(&item.barcode_snapshot)
+            .bind(&item.product_name_snapshot)
+            .bind(item.quantity)
+            .bind(item.unit_price_cents.0)
+            .bind(item.discount_cents.0)
+            .bind(item.line_total_cents.0)
+            .bind(item.used_wholesale)
+            .execute(&mut **tx)
+            .await?;
+
+            let item_event_id =
+                Uuid::new_v5(&event_id, format!("sale:{idx}:{}", item.product_id).as_bytes());
+            apply_inventory_delta_row(
+                tx,
+                item_event_id,
+                p.store_id,
+                origin_store_id,
+                item.product_id,
+                -item.quantity,
+                "sale",
+                Some(p.ticket_id),
+                valid_cashier,
+            )
+            .await?;
+        }
+
+        for pay in &p.payments {
+            sqlx::query(
+                "INSERT INTO sales_mixed_payments (
+                    id, ticket_id, payment_method, amount_cents, tendered_cents, change_cents, reference
+                 )
+                 VALUES ($1,$2,$3,$4,$5,$6,$7)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(p.ticket_id)
+            .bind(&pay.payment_method)
+            .bind(pay.amount_cents.0)
+            .bind(pay.tendered_cents.0)
+            .bind(pay.change_cents.0)
+            .bind(&pay.reference)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn project_exchange_completed(
+    tx: &mut Transaction<'_, Postgres>,
+    event_id: Uuid,
+    origin_store_id: Uuid,
+    p: &ExchangeCompletedPayload,
+) -> Result<(), sqlx::Error> {
+    let settlement_str = serde_json::to_string(&p.settlement_type)
+        .unwrap_or_else(|_| "\"charge_diff\"".to_string())
+        .trim_matches('"')
+        .to_string();
+
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO exchanges (
+            id, store_id, original_ticket_id, new_ticket_id, no_receipt,
+            pin_authorized_by, returned_total_cents, replacement_total_cents,
+            settlement_type, difference_cents
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id",
+    )
+    .bind(p.exchange_id)
+    .bind(p.store_id)
+    .bind(p.original_ticket_id)
+    .bind(p.new_ticket_id)
+    .bind(p.no_receipt)
+    .bind(&p.pin_authorized_by)
+    .bind(p.returned_total_cents.0)
+    .bind(p.replacement_total_cents.0)
+    .bind(settlement_str)
+    .bind(p.difference_cents.0)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    if inserted.is_some() {
+        for (idx, item) in p.returned_items.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO exchange_returned_items (
+                    id, exchange_id, product_id, barcode_snapshot, product_name_snapshot,
+                    quantity, unit_price_cents, line_total_cents
+                 )
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(p.exchange_id)
+            .bind(item.product_id)
+            .bind(&item.barcode_snapshot)
+            .bind(&item.product_name_snapshot)
+            .bind(item.quantity)
+            .bind(item.unit_price_cents.0)
+            .bind(item.line_total_cents.0)
+            .execute(&mut **tx)
+            .await?;
+
+            let item_event_id = Uuid::new_v5(
+                &event_id,
+                format!("exchange_in:{idx}:{}", item.product_id).as_bytes(),
+            );
+            apply_inventory_delta_row(
+                tx,
+                item_event_id,
+                p.store_id,
+                origin_store_id,
+                item.product_id,
+                item.quantity,
+                "exchange_in",
+                Some(p.exchange_id),
+                None,
+            )
+            .await?;
+        }
+
+        for (idx, item) in p.replacement_items.iter().enumerate() {
+            let item_event_id = Uuid::new_v5(
+                &event_id,
+                format!("exchange_out:{idx}:{}", item.product_id).as_bytes(),
+            );
+            apply_inventory_delta_row(
+                tx,
+                item_event_id,
+                p.store_id,
+                origin_store_id,
+                item.product_id,
+                -item.quantity,
+                "exchange_out",
+                Some(p.exchange_id),
+                None,
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn project_layaway_opened(
+    tx: &mut Transaction<'_, Postgres>,
+    p: &LayawayOpenedPayload,
+) -> Result<(), sqlx::Error> {
+    let valid_cashier = resolve_existing_cashier(tx, p.cashier_id).await?;
+    sqlx::query(
+        "INSERT INTO clients (id, store_id, full_name, phone)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(p.client_id)
+    .bind(p.store_id)
+    .bind(&p.client_name_snapshot)
+    .bind(&p.client_phone)
+    .execute(&mut **tx)
+    .await?;
+
+    let inserted: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO layaways (
+            id, store_id, client_id, client_name_snapshot, ticket_number,
+            total_cents, paid_cents, remaining_cents, status, cashier_id, opened_at
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',$9,$10)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id",
+    )
+    .bind(p.layaway_id)
+    .bind(p.store_id)
+    .bind(p.client_id)
+    .bind(&p.client_name_snapshot)
+    .bind(&p.ticket_number)
+    .bind(p.total_cents.0)
+    .bind(p.initial_payment_cents.0)
+    .bind(p.remaining_cents.0)
+    .bind(valid_cashier)
+    .bind(p.opened_at)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    if inserted.is_some() {
+        for item in &p.items {
+            sqlx::query(
+                "INSERT INTO layaway_items (
+                    id, layaway_id, product_id, barcode_snapshot, product_name_snapshot,
+                    quantity, unit_price_cents, line_total_cents
+                 )
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(p.layaway_id)
+            .bind(item.product_id)
+            .bind(&item.barcode_snapshot)
+            .bind(&item.product_name_snapshot)
+            .bind(item.quantity)
+            .bind(item.unit_price_cents.0)
+            .bind(item.line_total_cents.0)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn project_layaway_payment(
+    tx: &mut Transaction<'_, Postgres>,
+    event_id: Uuid,
+    origin_store_id: Uuid,
+    p: &LayawayPaymentPayload,
+) -> Result<(), sqlx::Error> {
+    let valid_cashier = resolve_existing_cashier(tx, p.cashier_id).await?;
+    sqlx::query(
+        "INSERT INTO layaway_payments (
+            id, layaway_id, store_id, amount_cents, payment_method, reference, cashier_id, paid_at
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(p.payment_id)
+    .bind(p.layaway_id)
+    .bind(p.store_id)
+    .bind(p.amount_cents.0)
+    .bind(&p.payment_method)
+    .bind(&p.reference)
+    .bind(valid_cashier)
+    .bind(p.paid_at)
+    .execute(&mut **tx)
+    .await?;
+
+    let status = if p.completed { "paid" } else { "open" };
+    sqlx::query(
+        "UPDATE layaways
+         SET paid_cents = $2,
+             remaining_cents = $3,
+             status = $4,
+             paid_at = CASE WHEN $5 THEN $6 ELSE paid_at END,
+             updated_at = NOW()
+         WHERE id = $1",
+    )
+    .bind(p.layaway_id)
+    .bind(p.new_paid_cents.0)
+    .bind(p.new_remaining_cents.0)
+    .bind(status)
+    .bind(p.completed)
+    .bind(p.paid_at)
+    .execute(&mut **tx)
+    .await?;
+
+    if p.deduct_stock {
+        let items = sqlx::query(
+            "SELECT product_id, quantity FROM layaway_items WHERE layaway_id = $1",
+        )
+        .bind(p.layaway_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        for (idx, row) in items.iter().enumerate() {
+            let product_id: Uuid = row.try_get("product_id")?;
+            let quantity: i64 = row.try_get("quantity")?;
+            let item_event_id =
+                Uuid::new_v5(&event_id, format!("layaway:{idx}:{product_id}").as_bytes());
+            apply_inventory_delta_row(
+                tx,
+                item_event_id,
+                p.store_id,
+                origin_store_id,
+                product_id,
+                -quantity,
+                "layaway_complete",
+                Some(p.layaway_id),
+                valid_cashier,
+            )
+            .await?;
+        }
+    }
+
+    if p.delete_client {
+        if let Some(client_id) = p.client_id {
+            sqlx::query("DELETE FROM clients WHERE id = $1")
+                .bind(client_id)
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn project_inventory_adjusted(
+    tx: &mut Transaction<'_, Postgres>,
+    event_id: Uuid,
+    origin_store_id: Uuid,
+    p: &InventoryAdjustedPayload,
+) -> Result<(), sqlx::Error> {
+    apply_inventory_delta_row(
+        tx,
+        event_id,
+        p.store_id,
+        origin_store_id,
+        p.product_id,
+        p.delta,
+        "master_adjustment",
+        None,
+        p.cashier_id,
+    )
+    .await
+}
+
+async fn project_corte_closed(
+    tx: &mut Transaction<'_, Postgres>,
+    p: &CorteClosedPayload,
+) -> Result<(), sqlx::Error> {
+    let valid_cashier = resolve_existing_cashier(tx, p.cashier_id).await?;
+    sqlx::query(
+        "INSERT INTO cortes (
+            id, store_id, cashier_id, opened_at, closed_at,
+            opening_cash_cents, cash_sales_cents, card_sales_cents, other_sales_cents,
+            layaway_payments_cents, cash_in_cents, cash_out_cents,
+            expected_cash_cents, counted_cash_cents, difference_cents, notes
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(p.corte_id)
+    .bind(p.store_id)
+    .bind(valid_cashier)
+    .bind(p.opened_at)
+    .bind(p.closed_at)
+    .bind(p.opening_cash_cents.0)
+    .bind(p.cash_sales_cents.0)
+    .bind(p.card_sales_cents.0)
+    .bind(p.other_sales_cents.0)
+    .bind(p.layaway_payments_cents.0)
+    .bind(p.cash_in_cents.0)
+    .bind(p.cash_out_cents.0)
+    .bind(p.expected_cash_cents.0)
+    .bind(p.counted_cash_cents.0)
+    .bind(p.difference_cents.0)
+    .bind(&p.notes)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn project_cash_movement(
+    tx: &mut Transaction<'_, Postgres>,
+    p: &CashMovementPayload,
+) -> Result<(), sqlx::Error> {
+    let valid_cashier = resolve_existing_cashier(tx, p.cashier_id).await?;
+    sqlx::query(
+        "INSERT INTO cash_movements (
+            id, store_id, corte_id, movement_type, amount_cents, reason, cashier_id, created_at
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(p.movement_id)
+    .bind(p.store_id)
+    .bind(p.corte_id)
+    .bind(&p.movement_type)
+    .bind(p.amount_cents.0)
+    .bind(&p.reason)
+    .bind(valid_cashier)
+    .bind(p.created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}

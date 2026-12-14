@@ -1,0 +1,29 @@
+# Build outputs
+target/
+node_modules/
+dist/
+apps/pos-desktop/src-tauri/target/
+apps/pos-desktop/src-tauri/gen/
+
+# Firebird & SQLite databases (never commit real store data or PII)
+*.fdb
+*.fbk
+*.db
+*.db-wal
+*.db-shm
+
+# Local migration scratch & secrets
+migration-plan/
+*.key
+*.age
+.env
+.env.*
+
+# Local PostgreSQL & scratch directories
+pgdata/
+pos-pgdata/
+pos-pgsock/
+tmp/
+*.tmp
+*.bak
+.DS_Store
