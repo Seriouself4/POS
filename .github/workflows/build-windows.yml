@@ -25,18 +25,14 @@ jobs:
       - name: Install Linux native build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libudev-dev pkg-config
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Run Rust workspace tests
-        run: cargo test --workspace --locked
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libudev-dev \
+            pkg-config
 
       - name: Set up pnpm
         uses: pnpm/action-setup@fe02b34f77f8bc703788d5817da081398fad5dd2 # v4.0.0
@@ -48,19 +44,32 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run frontend typecheck and tests
+      - name: Run frontend typecheck, tests, and build
         run: |
           if [ -f "apps/pos-desktop/package.json" ]; then
             pnpm --dir apps/pos-desktop install --frozen-lockfile
             pnpm --dir apps/pos-desktop typecheck
             pnpm --dir apps/pos-desktop test
+            pnpm --dir apps/pos-desktop build
           elif [ -f "package.json" ]; then
             pnpm install --frozen-lockfile
             pnpm typecheck
             pnpm test
+            pnpm build
           else
             echo "No frontend package.json scaffolded yet; skipping frontend checks."
           fi
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
 
   build-windows:
     name: Build Windows Artifacts
@@ -178,9 +187,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$localKit/fdb-migrator-win32", "$localKit/fbembed", "$localKit/installer", "$localKit/tools/local-test" | Out-Null
           New-Item -ItemType Directory -Force -Path "$prodKit/installer", "$prodKit/fdb-migrator-win32", "$prodKit/fbembed", "$prodKit/scripts", "$prodKit/tools/production-setup" | Out-Null
 
-          if (Test-Path "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle") {
-            Copy-Item -Recurse -Force "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/*" dist-windows/pos-desktop/
-            Get-ChildItem -Path "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle" -Recurse -Include "*.exe","*.msi" | ForEach-Object {
+          $bundleDir = $null
+          if (Test-Path "target/x86_64-pc-windows-msvc/release/bundle") {
+            $bundleDir = "target/x86_64-pc-windows-msvc/release/bundle"
+          } elseif (Test-Path "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle") {
+            $bundleDir = "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle"
+          }
+
+          if ($bundleDir) {
+            Copy-Item -Recurse -Force "$bundleDir/*" dist-windows/pos-desktop/
+            Get-ChildItem -Path $bundleDir -Recurse -Include "*.exe","*.msi" | ForEach-Object {
               Copy-Item -Force $_.FullName "$localKit/installer/"
               Copy-Item -Force $_.FullName "$prodKit/installer/"
             }
@@ -255,6 +271,20 @@ jobs:
 
           Compress-Archive -Path "$localKit" -DestinationPath "dist-windows/POS-LocalTest.zip" -Force
           Compress-Archive -Path "$prodKit" -DestinationPath "dist-windows/POS-Production-Kit.zip" -Force
+
+      - name: Upload POS-LocalTest artifact
+        uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        with:
+          name: POS-LocalTest
+          path: dist-windows/POS-LocalTest/
+          if-no-files-found: error
+
+      - name: Upload POS-Production-Kit artifact
+        uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
+        with:
+          name: POS-Production-Kit
+          path: dist-windows/POS-Production-Kit/
+          if-no-files-found: error
 
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
