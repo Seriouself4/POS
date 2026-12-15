@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: postgres
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -46,10 +46,9 @@ jobs:
             libssl-dev \
             libudev-dev \
             pkg-config \
-            postgresql-client-16 \
+            postgresql-client \
             zstd \
             age
-          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
 
       - name: Set up pnpm
         uses: pnpm/action-setup@fe02b34f77f8bc703788d5817da081398fad5dd2 # v4.0.0
