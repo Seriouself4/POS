@@ -131,6 +131,10 @@ mod windows_service {
         shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     }
 
+    // SAFETY: `SERVICE_STATUS_HANDLE` is an opaque Win32 handle valid across
+    // threads for the lifetime of the service, and `shutdown_tx` is guarded by a `Mutex`.
+    unsafe impl Send for ServiceContext {}
+
     static SERVICE_CTX: Mutex<Option<Box<ServiceContext>>> = Mutex::new(None);
 
     fn wide_name() -> Vec<u16> {
