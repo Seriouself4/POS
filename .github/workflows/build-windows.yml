@@ -28,7 +28,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libudev-dev pkg-config
 
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588924cb7e132bf80153c306ac2fb33e85e7 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
 
@@ -39,12 +39,12 @@ jobs:
         run: cargo test --workspace --locked
 
       - name: Set up pnpm
-        uses: pnpm/action-setup@a7487c4e8975a5d8719cb0741215234208a4058d # v4.0.0
+        uses: pnpm/action-setup@fe02b34f77f8bc703788d5817da081398fad5dd2 # v4.0.0
         with:
           version: 10
 
       - name: Set up Node.js
-        uses: actions/setup-node@39370e3998a6bb59f236f0141680512cf10f91fef # v4.0.0
+        uses: actions/setup-node@8f152de45cc393bb48ce5d89d36b731f54556e65 # v4.0.0
         with:
           node-version: "22"
 
@@ -72,7 +72,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust toolchain with Windows x64 and Win32 targets
-        uses: dtolnay/rust-toolchain@683b588924cb7e132bf80153c306ac2fb33e85e7 # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
@@ -81,12 +81,12 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Set up pnpm
-        uses: pnpm/action-setup@a7487c4e8975a5d8719cb0741215234208a4058d # v4.0.0
+        uses: pnpm/action-setup@fe02b34f77f8bc703788d5817da081398fad5dd2 # v4.0.0
         with:
           version: 10
 
       - name: Set up Node.js
-        uses: actions/setup-node@39370e3998a6bb59f236f0141680512cf10f91fef # v4.0.0
+        uses: actions/setup-node@8f152de45cc393bb48ce5d89d36b731f54556e65 # v4.0.0
         with:
           node-version: "22"
 
@@ -257,7 +257,7 @@ jobs:
           Compress-Archive -Path "$prodKit" -DestinationPath "dist-windows/POS-Production-Kit.zip" -Force
 
       - name: Upload Windows build artifacts
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb480a # v4.4.0
+        uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
         with:
           name: windows-artifacts
           path: dist-windows/
