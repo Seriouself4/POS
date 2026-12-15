@@ -12,6 +12,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
 
 Write-Host "=== Limpieza de Prueba Local Aislada ===" -ForegroundColor Cyan
 if (-not (Test-Path -LiteralPath $WorkDir)) {

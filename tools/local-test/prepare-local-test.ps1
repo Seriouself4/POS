@@ -16,6 +16,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
 
 function Select-FileViaDialog {
     param(
@@ -171,12 +172,17 @@ function Copy-FirebirdRuntimeFiles {
         [string]$TargetDir
     )
 
-    $rootFiles = @("fbembed.dll", "gbak.exe", "isql.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg")
+    $rootFiles = @("fbembed.dll", "fbclient.dll", "gbak.exe", "isql.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg", "msvcr80.dll", "msvcp80.dll", "Microsoft.VC80.CRT.manifest")
     foreach ($f in $rootFiles) {
         $src = Join-Path $SourceDir $f
         if (Test-Path -LiteralPath $src -PathType Leaf) {
             Copy-Item -LiteralPath $src -Destination (Join-Path $TargetDir $f) -Force
         }
+    }
+    $targetFbembed = Join-Path $TargetDir "fbembed.dll"
+    $targetFbclient = Join-Path $TargetDir "fbclient.dll"
+    if ((Test-Path -LiteralPath $targetFbembed -PathType Leaf) -and (-not (Test-Path -LiteralPath $targetFbclient -PathType Leaf))) {
+        Copy-Item -LiteralPath $targetFbembed -Destination $targetFbclient -Force
     }
     $srcIntl = Join-Path $SourceDir "intl\fbintl.dll"
     if (Test-Path -LiteralPath $srcIntl -PathType Leaf) {
@@ -214,8 +220,12 @@ function Ensure-FirebirdWin32Dlls {
     )
 
     $fbembedInMigrator = Join-Path $MigratorDir "fbembed.dll"
+    $fbclientInMigrator = Join-Path $MigratorDir "fbclient.dll"
     if (Test-Path -LiteralPath $fbembedInMigrator -PathType Leaf) {
-        if (-not (Test-Path -LiteralPath (Join-Path $FbembedDir "fbembed.dll") -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $fbclientInMigrator -PathType Leaf)) {
+            Copy-Item -LiteralPath $fbembedInMigrator -Destination $fbclientInMigrator -Force
+        }
+        if ((-not (Test-Path -LiteralPath (Join-Path $FbembedDir "fbembed.dll") -PathType Leaf)) -or (-not (Test-Path -LiteralPath (Join-Path $FbembedDir "fbclient.dll") -PathType Leaf))) {
             Copy-FirebirdRuntimeFiles -SourceDir $MigratorDir -TargetDir $FbembedDir
         }
         return
@@ -299,7 +309,7 @@ function Ensure-FirebirdWin32Dlls {
 
     throw @"
 Falta fbembed.dll junto a fdb-migrator.exe en: $MigratorDir
-Descargue Firebird-2.5.9.27139-0_Win32_embed.zip y extraiga fbembed.dll, gbak.exe, icu*.dll, ib_util.dll, firebird.msg y intl\fbintl.dll en '$FbembedDir'.
+Descargue Firebird-2.5.9.27139-0_Win32_embed.zip y extraiga fbembed.dll, fbclient.dll, gbak.exe, isql.exe, icudt30.dll, icuin30.dll, icuuc30.dll, ib_util.dll, firebird.msg, msvcr80.dll, msvcp80.dll, Microsoft.VC80.CRT.manifest y intl\fbintl.dll en '$FbembedDir'.
 "@
 }
 
@@ -354,7 +364,7 @@ Copie fdb-migrator.exe en '$BaseWorkDir\fdb-migrator-win32\' o pase -MigratorPat
     $fbembedDir = Join-Path $BaseWorkDir "fbembed"
     Ensure-FirebirdWin32Dlls -MigratorDir $migratorDir -FbembedDir $fbembedDir
 
-    $recommended = @("gbak.exe", "isql.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg", "intl\fbintl.dll")
+    $recommended = @("fbclient.dll", "gbak.exe", "isql.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg", "msvcr80.dll", "msvcp80.dll", "Microsoft.VC80.CRT.manifest", "intl\fbintl.dll")
     $missingOptional = @()
     foreach ($rel in $recommended) {
         if (-not (Test-Path -LiteralPath (Join-Path $migratorDir $rel))) {
@@ -456,8 +466,8 @@ function Import-ExportedDbToRaw {
             throw "Formato de archivo no soportado '$SourcePath'. Use .fdb, .fbk o .zip."
         }
 
-        if (Test-Path -LiteralPath $RawCopyPath) {
-            & attrib -R "$RawCopyPath" | Out-Null
+        if (Test-Path -LiteralPath $RawCopyPath -PathType Leaf) {
+            Set-ItemProperty -LiteralPath $RawCopyPath -Name IsReadOnly -Value $false
         }
 
         Write-Host "Copiando base de datos a '$RawCopyPath'..."
@@ -469,10 +479,10 @@ function Import-ExportedDbToRaw {
             throw "Fallo la verificación SHA-256 tras copiar! Origen=$srcHash Copia=$dstHash"
         }
 
-        & attrib +R "$RawCopyPath"
-        if ($LASTEXITCODE -ne 0) {
-            throw "No se pudo marcar como solo lectura (+R): $RawCopyPath"
+        if (-not (Test-Path -LiteralPath $RawCopyPath -PathType Leaf)) {
+            throw "No se pudo marcar como solo lectura (+R): no existe $RawCopyPath"
         }
+        Set-ItemProperty -LiteralPath $RawCopyPath -Name IsReadOnly -Value $true
         Write-Host "SHA-256 verificado: $dstHash (copia marcada +R; originales intactos)." -ForegroundColor Green
     } finally {
         if (Test-Path -LiteralPath $tempWorkDir) {

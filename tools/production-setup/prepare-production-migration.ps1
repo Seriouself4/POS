@@ -23,6 +23,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
 
 function Select-FileViaDialog {
     param(
@@ -134,12 +135,17 @@ function Resolve-StoreFdb {
 
 function Copy-FirebirdRuntimeFiles {
     param([string]$SourceDir, [string]$TargetDir)
-    $rootFiles = @("fbembed.dll", "gbak.exe", "isql.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg")
+    $rootFiles = @("fbembed.dll", "fbclient.dll", "gbak.exe", "isql.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg", "msvcr80.dll", "msvcp80.dll", "Microsoft.VC80.CRT.manifest")
     foreach ($f in $rootFiles) {
         $src = Join-Path $SourceDir $f
         if (Test-Path -LiteralPath $src -PathType Leaf) {
             Copy-Item -LiteralPath $src -Destination (Join-Path $TargetDir $f) -Force
         }
+    }
+    $targetFbembed = Join-Path $TargetDir "fbembed.dll"
+    $targetFbclient = Join-Path $TargetDir "fbclient.dll"
+    if ((Test-Path -LiteralPath $targetFbembed -PathType Leaf) -and (-not (Test-Path -LiteralPath $targetFbclient -PathType Leaf))) {
+        Copy-Item -LiteralPath $targetFbembed -Destination $targetFbclient -Force
     }
     $srcIntl = Join-Path $SourceDir "intl\fbintl.dll"
     if (Test-Path -LiteralPath $srcIntl -PathType Leaf) {
@@ -165,7 +171,15 @@ function Expand-FirebirdZip {
 
 function Ensure-FirebirdWin32Dlls {
     param([string]$MigratorDir, [string]$FbembedDir)
-    if (Test-Path -LiteralPath (Join-Path $MigratorDir "fbembed.dll") -PathType Leaf) {
+    $fbembedInMigrator = Join-Path $MigratorDir "fbembed.dll"
+    $fbclientInMigrator = Join-Path $MigratorDir "fbclient.dll"
+    if (Test-Path -LiteralPath $fbembedInMigrator -PathType Leaf) {
+        if (-not (Test-Path -LiteralPath $fbclientInMigrator -PathType Leaf)) {
+            Copy-Item -LiteralPath $fbembedInMigrator -Destination $fbclientInMigrator -Force
+        }
+        if ((-not (Test-Path -LiteralPath (Join-Path $FbembedDir "fbembed.dll") -PathType Leaf)) -or (-not (Test-Path -LiteralPath (Join-Path $FbembedDir "fbclient.dll") -PathType Leaf))) {
+            Copy-FirebirdRuntimeFiles -SourceDir $MigratorDir -TargetDir $FbembedDir
+        }
         return
     }
     $kitRoot = Get-ProductionKitRoot
@@ -366,8 +380,8 @@ function Import-ExportedDbToRaw {
             throw "Formato de archivo no soportado '$SourcePath' para '$StoreKey'. Use .fdb, .fbk o .zip."
         }
 
-        if (Test-Path -LiteralPath $RawCopyPath) {
-            & attrib -R "$RawCopyPath" | Out-Null
+        if (Test-Path -LiteralPath $RawCopyPath -PathType Leaf) {
+            Set-ItemProperty -LiteralPath $RawCopyPath -Name IsReadOnly -Value $false
         }
 
         Write-Host "Copiando [$StoreKey] '$fdbToCopy' -> '$RawCopyPath'..."
@@ -377,10 +391,10 @@ function Import-ExportedDbToRaw {
         if ($h1 -ne $h2) {
             throw "Fallo la verificación SHA-256 para '$StoreKey': Origen=$h1 Copia=$h2"
         }
-        & attrib +R "$RawCopyPath"
-        if ($LASTEXITCODE -ne 0) {
-            throw "No se pudo marcar como solo lectura (+R): $RawCopyPath"
+        if (-not (Test-Path -LiteralPath $RawCopyPath -PathType Leaf)) {
+            throw "No se pudo marcar como solo lectura (+R): no existe $RawCopyPath"
         }
+        Set-ItemProperty -LiteralPath $RawCopyPath -Name IsReadOnly -Value $true
         Write-Host "  [$StoreKey] SHA-256 verificado ($h2)." -ForegroundColor Green
     } finally {
         if (Test-Path -LiteralPath $tempWorkDir) {

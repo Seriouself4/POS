@@ -20,20 +20,20 @@ Antes de comenzar el corte a producción, revise exactamente qué necesita cada 
 | **PostgreSQL 16/18 (x64)** | **Sí** (puerto `5432`, usuario `postgres`) | **No** | **No** |
 | **`zstd` + `age` + Google Drive** | **Sí** (`G:\Mi unidad\POS-Backups`) | **No** | **No** |
 | **Base legada exportada** | `PDVDATA.FDB` / `.fbk` / `.zip` de Tienda 1 | `PDVDATA.FDB` / `.fbk` / `.zip` de Tienda 2 | `PDVDATA.FDB` / `.fbk` / `.zip` de Tienda 3 |
-| **Firebird 2.5.9 Win32 (9 archivos)** | **Sí** (en `fbembed\` y `fdb-migrator-win32\`) | **No** (si migra las 3 en Master) | **No** (si migra las 3 en Master) |
+| **Firebird 2.5.9 Win32 (13 archivos)** | **Sí** (en `fbembed\` y `fdb-migrator-win32\`) | **No** (si migra las 3 en Master) | **No** (si migra las 3 en Master) |
 | **Hardware de mostrador** | Impresora ESC/POS, cajón, escáner | Impresora ESC/POS, cajón, escáner | Impresora ESC/POS, cajón, escáner |
 
 ### Listas Detalladas por Equipo / Detailed Per-PC Checklists
 
 #### A. PC Master (Tienda Principal / Main Store)
-- [ ] **Windows 10 o Windows 11 (64-bit)** con permisos de Administrador.
+- [ ] **Windows 10 o Windows 11 (64-bit)** con permisos de Administrador (**cero requisito de VC++ Redistributable** gracias a CRT estático `+crt-static` en los 4 EXEs: `pos-desktop.exe`, `master-server.exe`, `store-port-wizard.exe`, `fdb-migrator.exe`).
 - [ ] **`POS-Production-Kit.zip`** descargado desde el artefacto `windows-artifacts` de GitHub Actions y descomprimido en `C:\POS-Kit\`.
 - [ ] **Tailscale VPN** instalado e iniciado sesión en la tailnet del negocio (`tailscale ip -4`).
 - [ ] **PostgreSQL 16 o 18 (Windows x64)** instalado en puerto `5432`, con contraseña `postgres` anotada y `...\PostgreSQL\16\bin` en el `PATH` del sistema.
 - [ ] **`zstd`** y **`age`** instalados (`winget install facebook.zstd` y `winget install FiloSottile.age`) y verificados en `PATH`.
 - [ ] **Google Drive for Desktop** instalado, sesión iniciada y carpeta `G:\Mi unidad\POS-Backups` (o `G:\My Drive\POS-Backups`) lista.
 - [ ] **Copias exportadas de las 3 sucursales** (`PDVDATA.FDB`, `.fbk` o `.zip` de Master, Sucursal 2 y Sucursal 3) disponibles en `C:\POS-Kit\` o en USB.
-- [ ] **9 archivos Firebird 2.5.9 Win32** verificados en `C:\POS-Kit\fbembed\` y `C:\POS-Kit\fdb-migrator-win32\` (ver detalle abajo si no vienen preempacados).
+- [ ] **13 archivos Firebird 2.5.9 Win32** verificados en `C:\POS-Kit\fbembed\` y `C:\POS-Kit\fdb-migrator-win32\` (ver detalle abajo si no vienen preempacados).
 - [ ] **Hardware de caja:** Impresora térmica ESC/POS (58/80 mm), cajón de dinero y escáner de códigos de barras (HID o serial `COMx`).
 - [ ] **USB dedicada + hoja/pluma** para guardar copia offline de `C:\POS\keys\backup-age-key.txt` apenas la genere el Paso 3.
 
@@ -51,20 +51,24 @@ Antes de comenzar el corte a producción, revise exactamente qué necesita cada 
 - [ ] **Base legada exportada de Sucursal 3** (`PDVDATA.FDB`, `.fbk` o `.zip`) para llevarla a Master en el Paso 2.
 - [ ] **Hardware de caja:** Impresora térmica ESC/POS (58/80 mm), cajón de dinero y escáner de códigos de barras.
 
-### Los 9 Archivos Firebird 2.5.9 Win32 (si no vienen incluidos en el ZIP) / Exact 9 Firebird 2.5.9 Win32 Files
+### Los 13 Archivos Firebird 2.5.9 Win32 (si no vienen incluidos en el ZIP) / Exact 13 Firebird 2.5.9 Win32 Files
 Normalmente el paquete de GitHub Actions ya los incluye dentro de `fbembed\` y `fdb-migrator-win32\`. Si falta alguno:
-1. **7 archivos runtime embebidos** — Descargue **`Firebird-2.5.9.27139-0_Win32_embed.zip`** desde `firebirdsql.org` (lanzamiento `R2_5_9`, **Win32 / 32-bit x86**):
+1. **11 archivos runtime embebidos (10 del ZIP + `fbclient.dll` copiado de `fbembed.dll`)** — Descargue **`Firebird-2.5.9.27139-0_Win32_embed.zip`** desde `firebirdsql.org` (lanzamiento `R2_5_9`, **Win32 / 32-bit x86**):
    - `fbembed.dll`
+   - `fbclient.dll` *(copia exacta de `fbembed.dll`)*
    - `icudt30.dll`
    - `icuin30.dll`
    - `icuuc30.dll`
    - `ib_util.dll`
    - `firebird.msg`
+   - `msvcr80.dll`
+   - `msvcp80.dll`
+   - `Microsoft.VC80.CRT.manifest`
    - `intl\fbintl.dll` *(mantener dentro de la subcarpeta `intl\`)*
 2. **2 utilidades CLI (`gbak.exe` e `isql.exe`)** — Si `Firebird-2.5.9.27139-0_Win32_embed.zip` no trae ambos ejecutables, descargue **`Firebird-2.5.9.27139-0_Win32.zip`** desde el mismo lanzamiento `R2_5_9` y extraiga de su carpeta `bin\`:
    - `gbak.exe`
    - `isql.exe`
-3. **Ubicación exacta / Exact placement:** Copie los 9 archivos (con `intl\fbintl.dll` dentro de `intl\`) en **ambas** carpetas:
+3. **Ubicación exacta / Exact placement:** Copie los 13 archivos (con `intl\fbintl.dll` dentro de `intl\`) en **ambas** carpetas:
    - `C:\POS-Kit\fbembed\`
    - `C:\POS-Kit\fdb-migrator-win32\` (junto a `fdb-migrator.exe`)
 
@@ -142,12 +146,12 @@ Normalmente el paquete de GitHub Actions ya los incluye dentro de `fbembed\` y `
 ### 2.4 Google Drive for Desktop y `-BackupTaskUser` (solo PC Master)
 - **Español:**
   1. Instale **Google Drive for Desktop** (`winget install Google.GoogleDrive`) e inicie sesión con la cuenta Google de respaldos de la boutique.
-  2. Verifique que la unidad virtual aparece montada (habitualmente **`G:\Mi unidad\`** o `G:\My Drive\`) y cree la carpeta **`G:\Mi unidad\POS-Backups`** (o déjela lista para el script).
+  2. Verifique que la unidad virtual aparece montada (habitualmente **`G:\Mi unidad\`** o `G:\My Drive\`; el instalador detecta automáticamente ambas variantes) y cree la carpeta **`G:\Mi unidad\POS-Backups`** (o déjela lista para el script).
   3. **Muy importante sobre `-BackupTaskUser`:** En Windows, Google Drive (`G:\Mi unidad\...`) se monta **por sesión de usuario**, no para `SYSTEM`. Por ello, al instalar el servicio/tarea programada con `3-Instalar-Servidor-Master.bat` (o `install-windows-service.ps1`), indique **`-BackupTaskUser "$env:USERDOMAIN\$env:USERNAME"`** (el usuario de Windows que inició sesión en Google Drive) para que la tarea diaria `PosMasterServer-DailyBackup` a las `02:30` pueda copiar los respaldos a `G:\Mi unidad\POS-Backups`.
-- **English:** Install Google Drive for Desktop, sign in, and confirm `G:\Mi unidad\POS-Backups` (or `G:\My Drive\POS-Backups`). Because `G:\` is mounted per user rather than for `SYSTEM`, pass `-BackupTaskUser "$env:USERDOMAIN\$env:USERNAME"` so the `02:30` scheduled backup task can write to Google Drive.
+- **English:** Install Google Drive for Desktop, sign in, and confirm `G:\Mi unidad\POS-Backups` or `G:\My Drive\POS-Backups` (both `G:\Mi unidad` and `G:\My Drive` are auto-detected). Because `G:\` is mounted per user rather than for `SYSTEM`, pass `-BackupTaskUser "$env:USERDOMAIN\$env:USERNAME"` so the `02:30` scheduled backup task can write to Google Drive.
 
-### 2.5 Firebird 2.5.9 Win32 Embedded (9 archivos / 9 files)
-- **Español / English:** `POS-Production-Kit\fdb-migrator-win32\` y `POS-Production-Kit\fbembed\` ya incluyen los 9 archivos si CI pudo descargarlos. Si falta alguno, descargue `Firebird-2.5.9.27139-0_Win32_embed.zip` (para `fbembed.dll`, `icudt30.dll`, `icuin30.dll`, `icuuc30.dll`, `ib_util.dll`, `firebird.msg` e `intl\fbintl.dll`) y `Firebird-2.5.9.27139-0_Win32.zip` (para `bin\gbak.exe` y `bin\isql.exe`) desde `firebirdsql.org` (`R2_5_9`), y coloque los 9 archivos tanto en `C:\POS-Kit\fbembed\` como en `C:\POS-Kit\fdb-migrator-win32\`.
+### 2.5 Firebird 2.5.9 Win32 Embedded (13 archivos / 13 files)
+- **Español / English:** `POS-Production-Kit\fdb-migrator-win32\` y `POS-Production-Kit\fbembed\` ya incluyen los 13 archivos si CI pudo descargarlos. Si falta alguno, descargue `Firebird-2.5.9.27139-0_Win32_embed.zip` (para `fbembed.dll`, copiar a `fbclient.dll`, `icudt30.dll`, `icuin30.dll`, `icuuc30.dll`, `ib_util.dll`, `firebird.msg`, `msvcr80.dll`, `msvcp80.dll`, `Microsoft.VC80.CRT.manifest` e `intl\fbintl.dll`) y `Firebird-2.5.9.27139-0_Win32.zip` (para `bin\gbak.exe` y `bin\isql.exe`) desde `firebirdsql.org` (`R2_5_9`), y coloque los 13 archivos tanto en `C:\POS-Kit\fbembed\` como en `C:\POS-Kit\fdb-migrator-win32\`.
 
 ---
 
@@ -209,7 +213,7 @@ Close *Abarrotes PDV* on all 3 PCs, run **`2-Preparar-Migracion-3-Tiendas.bat`**
    - **RESPALDO OFFLINE OBLIGATORIO DE `backup-age-key.txt`:** Sin este archivo **nadie puede descifrar los respaldos de Google Drive**. Apenas termine de generarse:
      - Copie `C:\POS\keys\backup-age-key.txt` a una **memoria USB dedicada** guardada en lugar seguro / caja fuerte.
      - **Imprima en papel** (o anote a mano con doble verificación) la clave secreta `AGE-SECRET-KEY-1...` y guárdela fuera de la tienda.
-   - Instala `master-server.exe` como el servicio Windows **`PosMasterServer`** (arranque automático y reinicio ante fallos) llamando a `C:\POS\scripts\install-windows-service.ps1` con `-BackupGDriveDir "G:\Mi unidad\POS-Backups"` y `-BackupTaskUser` del usuario de Google Drive.
+   - Copia **`master-server.exe`** de forma persistente a **`C:\POS\bin\master-server.exe`** y lo instala como el servicio Windows **`PosMasterServer`** (arranque automático y reinicio ante fallos) llamando a `C:\POS\scripts\install-windows-service.ps1` (usando `New-Service` con soporte para rutas con espacios, registro inmediato sin reinicio de variables en `REG_MULTI_SZ` `Environment`, `-BackupGDriveDir "G:\Mi unidad\POS-Backups"` auto-detectado y `-BackupTaskUser` del usuario de Google Drive).
    - Programa la tarea diaria **`PosMasterServer-DailyBackup`** a las **`02:30`** (`pg_dump` -> `zstd` -> `age` + `.sha256` + `.manifest.json`, copia a Google Drive y rotación a 30 días).
 3. **Verificar servicio y respaldo inicial:**
    ```powershell
@@ -275,3 +279,11 @@ Si ocurre un incidente bloqueante el Día 1:
 - [ ] Migrated layaway payoff (`F2 Clientes` / `F5`): `stock_already_deducted = true` prevents double stock deduction and deletes client when no open layaways remain.
 - [ ] Run `C:\POS\scripts\verify-backup.ps1` with `-AgeIdentityFile C:\POS\keys\backup-age-key.txt` and confirm Google Drive sync (`G:\Mi unidad\POS-Backups`).
 - **Rollback:** Close `POS Boutique` on all 3 PCs, run `Stop-Service PosMasterServer` on Master, restart legacy Firebird if stopped, and launch *Abarrotes PDV* against the untouched original `PDVDATA.FDB` files.
+
+---
+
+## 8. Estado de Compatibilidad VM Windows 10 Enterprise LTSC 2021 / Windows 10 Enterprise LTSC 2021 VM Compatibility Status
+
+- **Flujos sin hardware probados / Tested non-hardware flows:** `pos-desktop.exe`, instaladores NSIS/MSI, `cleanup-local-test.ps1` y sintaxis/UTF-8 BOM en PowerShell 5.1.
+- **Pendiente de re-verificación en CI sobre `clean-base` / Pending CI re-verification on `clean-base`:** Los 8 elementos recién corregidos (CRT estático `+crt-static` en los 4 `.exe` sin VC++ Redistributable, paquete Firebird Win32 de 13 archivos, copia persistente a `C:\POS\bin\master-server.exe`, registro `REG_MULTI_SZ` `Environment` sin reinicio, `New-Service` para rutas con espacios, detección de `G:\Mi unidad`, UTF-8 BOM + CRLF en `.ps1` y `chcp 65001` en `.bat`).
+- **Hardware físico / Physical hardware:** Impresora térmica ESC/POS, cajón de dinero y escáner de códigos de barras quedan marcados como **UNKNOWN hasta probar en las PCs reales de las tiendas (UNKNOWN until real store PCs)**.

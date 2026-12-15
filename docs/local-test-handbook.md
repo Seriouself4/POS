@@ -10,21 +10,21 @@
 
 ### Español — Solo necesita 1 PC con Windows (sin servidor ni nube)
 Para esta prueba local **NO necesita** instalar PostgreSQL, **NO necesita** Tailscale VPN, **NO necesita** `zstd` ni `age`, y **NO necesita** Google Drive. Solo necesita **1 computadora** con lo siguiente:
-- [ ] **1 PC con Windows 10 o Windows 11 (64-bit)** (puede ser la misma PC actual de la tienda o una laptop de prueba).
+- [ ] **1 PC con Windows 10 o Windows 11 (64-bit)** (puede ser la misma PC actual de la tienda o una laptop de prueba; **cero requisito de VC++ Redistributable** gracias a CRT estático `+crt-static` en los 4 ejecutables: `pos-desktop.exe`, `master-server.exe`, `store-port-wizard.exe`, `fdb-migrator.exe`).
 - [ ] **`POS-LocalTest.zip`** descargado desde el artefacto `windows-artifacts` de GitHub Actions y descomprimido en `C:\POS-LocalTest\`.
 - [ ] **1 copia exportada de su base legada** (`PDVDATA.FDB`, `.fbk` o `.zip`) de *Abarrotes PDV* / *eleventa*.
 - [ ] **Hardware opcional (recomendado si prueba en tienda):** Impresora térmica ESC/POS (58/80 mm), cajón de dinero y escáner de códigos de barras (si no los conecta, puede probar en modo `MOCK`).
-- [ ] **9 archivos Firebird 2.5.9 Win32** (normalmente ya incluidos en `POS-LocalTest.zip` dentro de `fbembed\` y `fdb-migrator-win32\`):
-  - `fbembed.dll`, `icudt30.dll`, `icuin30.dll`, `icuuc30.dll`, `ib_util.dll`, `firebird.msg`, `intl\fbintl.dll` *(de `Firebird-2.5.9.27139-0_Win32_embed.zip`)*
+- [ ] **13 archivos Firebird 2.5.9 Win32** (normalmente ya incluidos en `POS-LocalTest.zip` dentro de `fbembed\` y `fdb-migrator-win32\`):
+  - `fbembed.dll`, `fbclient.dll` *(copia de `fbembed.dll`)*, `icudt30.dll`, `icuin30.dll`, `icuuc30.dll`, `ib_util.dll`, `firebird.msg`, `msvcr80.dll`, `msvcp80.dll`, `Microsoft.VC80.CRT.manifest`, `intl\fbintl.dll` *(de `Firebird-2.5.9.27139-0_Win32_embed.zip`)*
   - `gbak.exe`, `isql.exe` *(de `Firebird-2.5.9.27139-0_Win32.zip`, carpeta `bin\`)*
-  - **Ubicación si faltaran:** Coloque los 9 archivos (respetando la subcarpeta `intl\fbintl.dll`) en `C:\POS-LocalTest\fbembed\` y en `C:\POS-LocalTest\fdb-migrator-win32\`.
+  - **Ubicación si faltaran:** Coloque los 13 archivos (respetando la subcarpeta `intl\fbintl.dll`) en `C:\POS-LocalTest\fbembed\` y en `C:\POS-LocalTest\fdb-migrator-win32\`.
 
 ### English — Only 1 Windows PC Required (No Server, No Cloud)
-For this isolated local test you do **NOT** need PostgreSQL, **NO** Tailscale VPN, **NO** `zstd`/`age`, and **NO** Google Drive. You only need **1 Windows 10/11 (64-bit) PC** with:
+For this isolated local test you do **NOT** need PostgreSQL, **NO** Tailscale VPN, **NO** `zstd`/`age`, **NO** Google Drive, and **NO VC++ Redistributable** (all 4 Windows EXEs—`pos-desktop.exe`, `master-server.exe`, `store-port-wizard.exe`, `fdb-migrator.exe`—link static CRT via `+crt-static`). You only need **1 Windows 10/11 (64-bit) PC** with:
 - [ ] **`POS-LocalTest.zip`** extracted to `C:\POS-LocalTest\`.
 - [ ] **1 exported legacy database copy** (`PDVDATA.FDB`, `.fbk`, or `.zip`).
 - [ ] **Optional store hardware:** ESC/POS thermal printer, cash drawer, and barcode scanner (`MOCK` printer mode works if disconnected).
-- [ ] **Exact 9 Firebird 2.5.9 Win32 files** (pre-bundled in `fbembed\` and `fdb-migrator-win32\` when built by CI; if missing, obtain the 7 embedded runtime files from `Firebird-2.5.9.27139-0_Win32_embed.zip` plus `gbak.exe` and `isql.exe` from `Firebird-2.5.9.27139-0_Win32.zip` `bin\`, and place all 9—keeping `intl\fbintl.dll` under `intl\`—into both `C:\POS-LocalTest\fbembed\` and `C:\POS-LocalTest\fdb-migrator-win32\`).
+- [ ] **Exact 13 Firebird 2.5.9 Win32 files** (pre-bundled in `fbembed\` and `fdb-migrator-win32\` when built by CI; if missing, obtain the 10 embedded runtime files plus `fbclient.dll`—copied from `fbembed.dll`—from `Firebird-2.5.9.27139-0_Win32_embed.zip` (`fbembed.dll`, `fbclient.dll`, `icudt30.dll`, `icuin30.dll`, `icuuc30.dll`, `ib_util.dll`, `firebird.msg`, `msvcr80.dll`, `msvcp80.dll`, `Microsoft.VC80.CRT.manifest`, `intl\fbintl.dll`) and `gbak.exe` + `isql.exe` from `Firebird-2.5.9.27139-0_Win32.zip` `bin\`, placing all 13—keeping `intl\fbintl.dll` under `intl\`—into both `C:\POS-LocalTest\fbembed\` and `C:\POS-LocalTest\fdb-migrator-win32\`).
 
 ---
 
@@ -61,12 +61,13 @@ C:\POS-LocalTest\
 ├── pos-desktop.exe                  # Binario portable x64 de POS Boutique
 ├── installer\                       # Instalador NSIS .exe (solo referencia; no requerido aquí)
 ├── store-port-wizard.exe            # Asistente portable de hardware/perfil
-├── fdb-migrator-win32\              # Migrador Win32 x86 + 9 archivos Firebird 2.5.9 Win32
+├── fdb-migrator-win32\              # Migrador Win32 x86 + 13 archivos Firebird 2.5.9 Win32
 │   ├── fdb-migrator.exe
 │   ├── fbembed.dll                  # Requerido (precargado en fbembed/ si CI lo descargó)
+│   ├── fbclient.dll                 # Copia de fbembed.dll requerida por fbclient
 │   ├── gbak.exe / isql.exe
-│   └── ... (icudt30.dll, icuin30.dll, icuuc30.dll, ib_util.dll, firebird.msg, intl\fbintl.dll)
-├── fbembed\                         # Respaldo de los 9 archivos Firebird 2.5.9 Win32
+│   └── ... (icudt30.dll, icuin30.dll, icuuc30.dll, ib_util.dll, firebird.msg, msvcr80.dll, msvcp80.dll, Microsoft.VC80.CRT.manifest, intl\fbintl.dll)
+├── fbembed\                         # Respaldo de los 13 archivos Firebird 2.5.9 Win32
 ├── tools\local-test\                # Scripts PowerShell subyacentes
 └── local-test-handbook.md           # Esta guía / This handbook
 ```
@@ -159,3 +160,11 @@ Atajos exactos en `POS Boutique` (`App.tsx` / `usePosHotkeys.ts`):
   Haga doble clic en **`5-Limpiar-Prueba-Local.bat`** (pedirá escribir `YES` en mayúsculas y confirmará que `%APPDATA%` y *Abarrotes PDV* nunca fueron modificados).
 - **Siguiente paso hacia producción (3 sucursales) / Production cutover:**
   Cuando apruebe la prueba local, continúe con [`docs/cutover-runbook.md`](./cutover-runbook.md).
+
+---
+
+## 7. Estado de Compatibilidad VM Windows 10 Enterprise LTSC 2021 / Windows 10 Enterprise LTSC 2021 VM Compatibility Status
+
+- **Flujos sin hardware probados / Tested non-hardware flows:** `pos-desktop.exe`, instaladores NSIS/MSI, `cleanup-local-test.ps1` y sintaxis/UTF-8 BOM en PowerShell 5.1.
+- **Pendiente de re-verificación en CI sobre `clean-base` / Pending CI re-verification on `clean-base`:** Los 8 elementos recién corregidos (CRT estático `+crt-static` sin VC++ Redistributable, paquete Firebird Win32 de 13 archivos con `fbclient.dll` + runtime VC80, copia persistente de `C:\POS\bin\master-server.exe`, registro `REG_MULTI_SZ` `Environment` sin reinicio, `New-Service` para rutas con espacios, detección de `G:\Mi unidad`, codificación UTF-8 BOM + CRLF en `.ps1` y `chcp 65001` en `.bat`).
+- **Hardware físico / Physical hardware:** Impresora térmica ESC/POS, cajón de dinero y escáner de códigos de barras quedan marcados como **UNKNOWN hasta probar en las PCs reales de las tiendas (UNKNOWN until real store PCs)**.

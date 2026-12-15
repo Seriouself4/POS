@@ -186,11 +186,12 @@ jobs:
           $embedTmp = Join-Path $env:RUNNER_TEMP "fbembed-extract"
           $win32Tmp = Join-Path $env:RUNNER_TEMP "fbwin32-extract"
 
-          foreach ($f in @("fbembed.dll", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg")) {
+          foreach ($f in @("fbembed.dll", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg", "msvcr80.dll", "msvcp80.dll", "Microsoft.VC80.CRT.manifest")) {
             $found = Get-ChildItem -Path $embedTmp -Filter $f -Recurse -File | Select-Object -First 1
             if (-not $found) { throw "Missing $f in Firebird-2.5.9.27139-0_Win32_embed.zip" }
             Copy-Item -Force $found.FullName (Join-Path $fbDir $f)
           }
+          Copy-Item -Force (Join-Path $fbDir "fbembed.dll") (Join-Path $fbDir "fbclient.dll")
 
           $fbintl = Get-ChildItem -Path $embedTmp -Filter "fbintl.dll" -Recurse -File | Select-Object -First 1
           if (-not $fbintl) { throw "Missing intl/fbintl.dll in Firebird-2.5.9.27139-0_Win32_embed.zip" }
@@ -207,6 +208,7 @@ jobs:
 
           $requiredAll = @(
             "fbembed.dll",
+            "fbclient.dll",
             "gbak.exe",
             "isql.exe",
             "icudt30.dll",
@@ -214,6 +216,9 @@ jobs:
             "icuuc30.dll",
             "ib_util.dll",
             "firebird.msg",
+            "msvcr80.dll",
+            "msvcp80.dll",
+            "Microsoft.VC80.CRT.manifest",
             "intl/fbintl.dll"
           )
           $manifestLines = @()
@@ -319,8 +324,9 @@ jobs:
              (Firebird-2.5.9.27139-0_Win32_embed.zip and Firebird-2.5.9.27139-0_Win32.zip)
              from firebirdsql.org / GitHub Releases (R2_5_9).
           2. If not already bundled in fbembed/ and fdb-migrator-win32/, place
-             fbembed.dll, gbak.exe, isql.exe, icudt30.dll, icuin30.dll, icuuc30.dll,
-             ib_util.dll, firebird.msg, and intl/fbintl.dll in the same directory as
+             fbembed.dll, fbclient.dll, gbak.exe, isql.exe, icudt30.dll, icuin30.dll,
+             icuuc30.dll, ib_util.dll, firebird.msg, msvcr80.dll, msvcp80.dll,
+             Microsoft.VC80.CRT.manifest, and intl/fbintl.dll in the same directory as
              32-bit fdb-migrator.exe.
           3. Run fdb-migrator.exe on the store Windows PC to read legacy .FDB files
              offline without installing a Firebird service.
@@ -330,6 +336,79 @@ jobs:
 
           Compress-Archive -Path "$localKit" -DestinationPath "dist-windows/POS-LocalTest.zip" -Force
           Compress-Archive -Path "$prodKit" -DestinationPath "dist-windows/POS-Production-Kit.zip" -Force
+
+      - name: Verify static CRT and Firebird 2.5.9 Win32 bundle
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find VC\Tools\MSVC\**\Hostx64\x64\dumpbin.exe | Select-Object -First 1
+          if (-not $dumpbin -or -not (Test-Path -LiteralPath $dumpbin -PathType Leaf)) {
+            throw "dumpbin.exe not found via vswhere.exe"
+          }
+
+          $exes = @(
+            "dist-windows/POS-LocalTest/pos-desktop.exe",
+            "dist-windows/POS-LocalTest/store-port-wizard.exe",
+            "dist-windows/POS-Production-Kit/master-server.exe",
+            "dist-windows/POS-LocalTest/fdb-migrator-win32/fdb-migrator.exe"
+          )
+          foreach ($exe in $exes) {
+            if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+              throw "Expected executable missing for CRT check: $exe"
+            }
+            $deps = (& $dumpbin /dependents $exe 2>&1 | Out-String)
+            if ($LASTEXITCODE -ne 0) {
+              throw "dumpbin /dependents failed for $exe (exit $LASTEXITCODE)"
+            }
+            if ($deps -match '(?i)\b(VCRUNTIME140(_1)?|MSVCP140)\.dll\b') {
+              throw "Dynamic VC++ CRT dependency detected in ${exe}: $($Matches[0])"
+            }
+          }
+
+          $fbRequired = @(
+            "fbembed.dll",
+            "fbclient.dll",
+            "gbak.exe",
+            "isql.exe",
+            "icudt30.dll",
+            "icuin30.dll",
+            "icuuc30.dll",
+            "ib_util.dll",
+            "firebird.msg",
+            "msvcr80.dll",
+            "msvcp80.dll",
+            "Microsoft.VC80.CRT.manifest",
+            "intl/fbintl.dll"
+          )
+          $fbDirs = @(
+            "dist-windows/POS-LocalTest/fbembed",
+            "dist-windows/POS-LocalTest/fdb-migrator-win32",
+            "dist-windows/POS-Production-Kit/fbembed",
+            "dist-windows/POS-Production-Kit/fdb-migrator-win32"
+          )
+          foreach ($dir in $fbDirs) {
+            foreach ($rel in $fbRequired) {
+              $p = Join-Path $dir $rel
+              if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+                throw "Missing Firebird 2.5.9 Win32 file: $p"
+              }
+            }
+          }
+
+          Push-Location "dist-windows/POS-LocalTest/fdb-migrator-win32"
+          try {
+            $gbakOut = (& .\gbak.exe -z 2>&1 | Out-String)
+            $gbakCode = $LASTEXITCODE
+            if (-not ($gbakCode -ne -1073741515 -and $gbakCode -ne -1073741701 -and $gbakOut -match 'gbak version')) {
+              throw "gbak.exe -z smoke test failed (exit=$gbakCode): $gbakOut"
+            }
+            $migOut = (& .\fdb-migrator.exe --help 2>&1 | Out-String)
+            if ($LASTEXITCODE -ne 0) {
+              throw "fdb-migrator.exe --help failed (exit=$LASTEXITCODE): $migOut"
+            }
+          } finally {
+            Pop-Location
+          }
 
       - name: Upload POS-LocalTest artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

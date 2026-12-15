@@ -27,6 +27,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
 
 $currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -284,7 +285,8 @@ if ([string]::IsNullOrWhiteSpace($AdminToken)) {
 
 if ([string]::IsNullOrWhiteSpace($BackupGDriveDir)) {
     foreach ($gdCandidate in @("G:\My Drive\POS-Backups", "G:\Mi unidad\POS-Backups")) {
-        if (Test-Path -LiteralPath "G:\") {
+        $gdParent = Split-Path -Parent $gdCandidate
+        if (Test-Path -LiteralPath $gdParent -PathType Container) {
             $BackupGDriveDir = $gdCandidate
             break
         }
@@ -339,6 +341,18 @@ if ($BindAddr -match ':(\d+)$') {
 Write-Host ""
 Write-Host "Configurando Firewall de Windows..." -ForegroundColor Cyan
 Set-MasterFirewallRules -Ports $portsToOpen
+
+$binDir = Join-Path $WorkDir "bin"
+New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+$persistentBinary = Join-Path $binDir "master-server.exe"
+if ([System.IO.Path]::GetFullPath($resolvedBinary) -ine [System.IO.Path]::GetFullPath($persistentBinary)) {
+    $existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($existingSvc -and $existingSvc.Status -ne "Stopped") {
+        Stop-Service -Name $ServiceName -Force
+    }
+    Copy-Item -LiteralPath $resolvedBinary -Destination $persistentBinary -Force
+    $resolvedBinary = $persistentBinary
+}
 
 $installParams = @{
     ServiceName         = $ServiceName

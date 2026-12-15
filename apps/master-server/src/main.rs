@@ -10,6 +10,17 @@ use tokio::sync::oneshot;
 use tracing::{error, info};
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args().any(|arg| arg == "--help" || arg == "-h") {
+        println!(
+            "master-server - POS Master Server\n\n\
+             USAGE:\n    master-server [--service] [--help|-h]\n\n\
+             OPTIONS:\n    --service    Run as Windows Service\n    -h, --help   Print help and exit\n\n\
+             ENV:\n    DATABASE_URL, BIND_ADDR, ADMIN_TOKEN, UPDATER_DIR, PUBLIC_BASE_URL,\n    \
+             BACKUP_LOCAL_DIR, BACKUP_GDRIVE_DIR, BACKUP_AGE_RECIPIENT, BACKUP_RETENTION_DAYS"
+        );
+        return Ok(());
+    }
+
     let service_mode = std::env::args().any(|arg| arg == "--service");
     if service_mode {
         run_service_mode()

@@ -16,10 +16,12 @@ param(
     [Parameter(Mandatory = $true)][string]$BackupAgeRecipient,
     [int]$BackupRetentionDays = 30,
     [string]$BackupTime = "02:30",
-    [string]$BackupTaskUser = ""
+    [string]$BackupTaskUser = "",
+    [string]$PublicBaseUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
 
 $currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -52,6 +54,9 @@ if (-not [string]::IsNullOrWhiteSpace($AdminToken)) {
 if (-not [string]::IsNullOrWhiteSpace($BackupGDriveDir)) {
     [Environment]::SetEnvironmentVariable("BACKUP_GDRIVE_DIR", $BackupGDriveDir, "Machine")
 }
+if (-not [string]::IsNullOrWhiteSpace($PublicBaseUrl)) {
+    [Environment]::SetEnvironmentVariable("PUBLIC_BASE_URL", $PublicBaseUrl, "Machine")
+}
 
 $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existing) {
@@ -59,18 +64,56 @@ if ($existing) {
         Stop-Service -Name $ServiceName -Force
     }
     & sc.exe delete $ServiceName | Out-Null
-    Start-Sleep -Seconds 2
+    foreach ($poll in 1..10) {
+        Start-Sleep -Seconds 1
+        if ($null -eq (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
+            break
+        }
+    }
 }
 
 $binPathArg = "`"$resolvedBinary`" --service"
-& sc.exe create $ServiceName binPath= $binPathArg start= auto DisplayName= "POS Master Server" | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "sc.exe create failed with exit code $LASTEXITCODE"
+New-Service `
+    -Name $ServiceName `
+    -BinaryPathName $binPathArg `
+    -DisplayName "POS Master Server" `
+    -Description "Authoritative multi-store POS sync server, Tauri updater host, and backup runner." `
+    -StartupType Automatic | Out-Null
+
+$serviceEnv = @(
+    "DATABASE_URL=$DatabaseUrl",
+    "BIND_ADDR=$BindAddr",
+    "UPDATER_DIR=$UpdaterDir",
+    "BACKUP_LOCAL_DIR=$BackupLocalDir",
+    "BACKUP_AGE_RECIPIENT=$BackupAgeRecipient",
+    "BACKUP_RETENTION_DAYS=$BackupRetentionDays"
+)
+if (-not [string]::IsNullOrWhiteSpace($AdminToken)) {
+    $serviceEnv += "ADMIN_TOKEN=$AdminToken"
 }
-& sc.exe description $ServiceName "Authoritative multi-store POS sync server, Tauri updater host, and backup runner." | Out-Null
+if (-not [string]::IsNullOrWhiteSpace($BackupGDriveDir)) {
+    $serviceEnv += "BACKUP_GDRIVE_DIR=$BackupGDriveDir"
+}
+$effectivePublicBaseUrl = if (-not [string]::IsNullOrWhiteSpace($PublicBaseUrl)) {
+    $PublicBaseUrl
+} else {
+    [Environment]::GetEnvironmentVariable("PUBLIC_BASE_URL", "Machine")
+}
+if (-not [string]::IsNullOrWhiteSpace($effectivePublicBaseUrl)) {
+    $serviceEnv += "PUBLIC_BASE_URL=$effectivePublicBaseUrl"
+}
+New-ItemProperty `
+    -Path "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" `
+    -Name "Environment" `
+    -PropertyType MultiString `
+    -Value ([string[]]$serviceEnv) `
+    -Force | Out-Null
 
 # Configure automatic restart on failure
 & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/15000/restart/30000 | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "sc.exe failure failed with exit code $LASTEXITCODE"
+}
 Start-Service -Name $ServiceName
 
 # Register daily backup task using backup.ps1

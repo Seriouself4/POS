@@ -18,7 +18,7 @@ flowchart TB
         SQLM[("SQLite Local<br/>pos-master.db")]
         SRV["master-server.exe<br/>(Rust + Axum, puerto 8080)"]
         PG[("PostgreSQL 16/18<br/>Base Central pos_master")]
-        MIG["store-port-wizard + fdb-migrator<br/>+ Firebird Win32 Embedded (9 archivos)"]
+        MIG["store-port-wizard + fdb-migrator<br/>+ Firebird Win32 Embedded (13 archivos)"]
         FDBM[("PDVDATA.FDB Legado<br/>(Solo lectura / Read-only)")]
         BK["Respaldo Diario 02:30<br/>pg_dump → zstd → age<br/>(C:\\POS\\keys\\backup-age-key.txt)"]
     end
@@ -71,7 +71,7 @@ flowchart TB
 | 4 | **SQLite** | Base de datos local en un solo archivo por tienda / Single-file local database per store | Las 3 PCs (`pos-master.db`, `pos-store2.db`, `pos-store3.db`) |
 | 5 | **PostgreSQL 16/18** | Base de datos central de las 3 tiendas juntas / Central database uniting all 3 stores | Solo PC Master (`pos_master`, puerto `5432`) |
 | 6 | **Tailscale VPN** | Red privada cifrada entre las 3 sucursales por internet / Private encrypted mesh VPN | Las 3 PCs (misma cuenta / tailnet) |
-| 7 | **Firebird 1.5 Legado + Win32 Embedded** | Formato antiguo de *Abarrotes PDV* y lector portátil de 9 archivos / Legacy DB & 9-file reader | Solo durante migración (`fbembed\` / `fdb-migrator-win32\`) |
+| 7 | **Firebird 1.5 Legado + Win32 Embedded** | Formato antiguo de *Abarrotes PDV* y lector portátil de 13 archivos / Legacy DB & 13-file reader | Solo durante migración (`fbembed\` / `fdb-migrator-win32\`) |
 | 8 | **`store-port-wizard` & `fdb-migrator`** | Asistentes que prueban impresora/escáner y migran datos / Hardware & data migration tools | Incluido en `POS-LocalTest.zip` y `POS-Production-Kit.zip` |
 | 9 | **`zstd` + `age` + Google Drive** | Compresor, cifrado con llave privada y copia en la nube / Backup compression, encryption & cloud sync | Solo PC Master (tarea diaria `02:30`) |
 | 10 | **GitHub Actions (`build-windows.yml`)** | Fábrica automática en la nube que compila los `.zip` de Windows / Automated cloud builder | En GitHub (solo descarga el `.zip` resultante) |
@@ -104,8 +104,8 @@ flowchart TB
 
 ### 3. Rust + Axum (`apps/master-server` / `master-server.exe`)
 - **Qué es / What it is:**
-  - **ES:** El programa servidor que corre en segundo plano como servicio de Windows (`PosMasterServer`) en la **PC Master**.
-  - **EN:** The background server program running as a Windows Service (`PosMasterServer`) on the **Master PC**.
+  - **ES:** El programa servidor que corre en segundo plano como servicio de Windows (`PosMasterServer`) en la **PC Master**, instalado de forma persistente en `C:\POS\bin\master-server.exe` con variables de entorno registradas en `REG_MULTI_SZ` (`Environment`) sin requerir reinicio y soporte para rutas con espacios vía `New-Service`.
+  - **EN:** The background server program running as a Windows Service (`PosMasterServer`) on the **Master PC**, persistently installed at `C:\POS\bin\master-server.exe` with zero-reboot `REG_MULTI_SZ` `Environment` registry variables and `New-Service` support for paths with spaces.
 - **Qué hace / What it does:**
   - **ES:** Recibe por red las ventas, pagos de apartados y cambios de precio de las 3 sucursales, actualiza PostgreSQL y reparte los cambios a las demás PCs.
   - **EN:** Receives sales, layaway payments, and price updates from all 3 stores, writes them to PostgreSQL, and distributes updates back to every store.
@@ -146,16 +146,16 @@ flowchart TB
   - **ES:** Evita configuraciones complicadas de IP fija pública, DDNS o reglas de router, y mantiene el servidor Master oculto del resto de internet.
   - **EN:** Avoids static public IPs, DDNS, and risky router port-forwarding while keeping the Master server invisible to the public internet.
 
-### 7. Firebird 1.5 Legado y Win32 Embedded (9 archivos)
+### 7. Firebird 1.5 Legado y Win32 Embedded (13 archivos)
 - **Qué es / What it is:**
-  - **ES:** La base de datos antigua de *Abarrotes PDV* / *eleventa* (`PDVDATA.FDB`, Firebird 1.5 ODS 10.1 en 32 bits, texto `CP1252`), junto con el motor portátil Firebird 2.5.9 Win32 Embedded de **9 archivos** (`fbembed.dll`, `gbak.exe`, `isql.exe`, `icudt30.dll`, `icuin30.dll`, `icuuc30.dll`, `ib_util.dll`, `firebird.msg`, `intl\fbintl.dll`).
-  - **EN:** The legacy *Abarrotes PDV* / *eleventa* database format (`PDVDATA.FDB`, 32-bit Firebird 1.5 ODS 10.1, `CP1252` text) paired with the 9-file portable Firebird 2.5.9 Win32 Embedded engine.
+  - **ES:** La base de datos antigua de *Abarrotes PDV* / *eleventa* (`PDVDATA.FDB`, Firebird 1.5 ODS 10.1 en 32 bits, texto `CP1252`), junto con el motor portátil Firebird 2.5.9 Win32 Embedded de **13 archivos** (`fbembed.dll`, `fbclient.dll`, `gbak.exe`, `isql.exe`, `icudt30.dll`, `icuin30.dll`, `icuuc30.dll`, `ib_util.dll`, `firebird.msg`, `msvcr80.dll`, `msvcp80.dll`, `Microsoft.VC80.CRT.manifest`, `intl\fbintl.dll`).
+  - **EN:** The legacy *Abarrotes PDV* / *eleventa* database format (`PDVDATA.FDB`, 32-bit Firebird 1.5 ODS 10.1, `CP1252` text) paired with the 13-file portable Firebird 2.5.9 Win32 Embedded engine.
 - **Qué hace / What it does:**
   - **ES:** Permite leer una copia temporal y de solo lectura de `PDVDATA.FDB` (o restaurar `.fbk`/`.zip`) **sin instalar un servidor Firebird** y sin tocar jamás la base original del sistema anterior.
   - **EN:** Reads a private read-only copy of `PDVDATA.FDB` (or restores `.fbk`/`.zip`) **without installing a Firebird service** and without ever touching the live legacy file.
 - **Por qué se usa / Why we use it:**
-  - **ES:** El formato Firebird 1.5 de 32 bits no puede leerse con librerías modernas de 64 bits; usar el paquete Win32 Embedded de 9 archivos garantiza lectura fiel de acentos, `ñ`, precios y apartados antiguos.
-  - **EN:** 32-bit Firebird 1.5 cannot be opened by modern 64-bit drivers; bundling the 9 Win32 Embedded files guarantees exact recovery of Spanish accents, prices, and old layaways.
+  - **ES:** El formato Firebird 1.5 de 32 bits no puede leerse con librerías modernas de 64 bits; usar el paquete Win32 Embedded de 13 archivos (incluidos `fbclient.dll` y el runtime VC80 `msvcr80.dll`/`msvcp80.dll`/`Microsoft.VC80.CRT.manifest`) garantiza lectura fiel de acentos, `ñ`, precios y apartados antiguos sin dependencias externas.
+  - **EN:** 32-bit Firebird 1.5 cannot be opened by modern 64-bit drivers; bundling all 13 Win32 Embedded files (including `fbclient.dll` and VC80 CRT `msvcr80.dll`/`msvcp80.dll`/`Microsoft.VC80.CRT.manifest`) guarantees exact recovery of Spanish accents, prices, and old layaways.
 
 ### 8. `store-port-wizard` y `fdb-migrator` (`tools/`)
 - **Qué es / What it is:**
@@ -186,8 +186,16 @@ flowchart TB
   - **ES:** Un servicio gratuito en la nube de GitHub que compila automáticamente todo el código y arma los paquetes listos para usar en Windows.
   - **EN:** GitHub's automated cloud build pipeline that compiles the whole codebase and packages ready-to-run Windows kits.
 - **Qué hace / What it does:**
-  - **ES:** Ejecuta pruebas automáticas en Linux (incluyendo PostgreSQL 18), compila `pos-desktop.exe`, el instalador NSIS, `master-server.exe`, `store-port-wizard.exe` y `fdb-migrator.exe` en Windows, descarga los archivos Firebird Win32 y entrega dos archivos ZIP fáciles de usar: **`POS-LocalTest.zip`** y **`POS-Production-Kit.zip`**.
-  - **EN:** Runs automated Linux tests (with PostgreSQL 18), compiles Windows executables and the NSIS installer, bundles Firebird Win32 files, and outputs two ready-to-extract ZIPs: **`POS-LocalTest.zip`** and **`POS-Production-Kit.zip`**.
+  - **ES:** Ejecuta pruebas automáticas en Linux (incluyendo PostgreSQL 18), compila `pos-desktop.exe`, el instalador NSIS, `master-server.exe`, `store-port-wizard.exe` y `fdb-migrator.exe` en Windows con CRT estático (`+crt-static`, cero requisito de VC++ Redistributable), descarga los 13 archivos Firebird Win32 y entrega dos archivos ZIP fáciles de usar: **`POS-LocalTest.zip`** y **`POS-Production-Kit.zip`**.
+  - **EN:** Runs automated Linux tests (with PostgreSQL 18), compiles all 4 Windows executables (`pos-desktop.exe`, `master-server.exe`, `store-port-wizard.exe`, `fdb-migrator.exe`) with static CRT (`+crt-static`, zero VC++ Redistributable required) plus the NSIS installer, bundles the 13 Firebird Win32 files, and outputs two ready-to-extract ZIPs: **`POS-LocalTest.zip`** and **`POS-Production-Kit.zip`**.
 - **Por qué se usa / Why we use it:**
   - **ES:** El dueño o operador **no necesita instalar compiladores ni herramientas de programación en las PCs de la tienda**: solo descarga el `.zip`, lo descomprime y hace doble clic en los archivos `.bat` numerados.
   - **EN:** Store owners and operators **never need compilers or developer tools on store PCs**—just download the `.zip`, extract it, and double-click the numbered `.bat` scripts.
+
+---
+
+## 4. Estado de Compatibilidad VM Windows 10 Enterprise LTSC 2021 / Windows 10 Enterprise LTSC 2021 VM Compatibility Status
+
+- **Flujos sin hardware probados / Tested non-hardware flows:** `pos-desktop.exe`, instaladores NSIS/MSI, `cleanup-local-test.ps1` y sintaxis/UTF-8 BOM de PowerShell 5.1.
+- **Pendiente de re-verificación en CI sobre `clean-base` / Pending CI re-verification on `clean-base`:** Los 8 elementos recién corregidos (CRT estático `+crt-static` en los 4 `.exe`, paquete Firebird Win32 de 13 archivos, copia persistente a `C:\POS\bin\master-server.exe`, registro inmediato `REG_MULTI_SZ` `Environment` sin reinicio, `New-Service` con rutas con espacios, detección de `G:\Mi unidad`, UTF-8 BOM + CRLF en `.ps1` y `chcp 65001` en `.bat`).
+- **Hardware físico de tienda / Physical store hardware:** Impresora térmica ESC/POS, cajón de dinero y escáner de códigos de barras permanecen como **UNKNOWN hasta probar en las PCs reales de las tiendas (UNKNOWN until real store PCs)**.
