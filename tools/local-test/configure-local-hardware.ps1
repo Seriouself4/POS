@@ -52,6 +52,14 @@ function Select-FileViaDialog {
     return $null
 }
 
+function Get-LocalKitRoot {
+    $parent = Split-Path -Parent $PSScriptRoot
+    if ($parent -and ((Split-Path -Leaf $parent) -ieq "tools")) {
+        return (Split-Path -Parent $parent)
+    }
+    return $PSScriptRoot
+}
+
 foreach ($d in @("raw", "plan", "data", "logs", "fbembed")) {
     New-Item -ItemType Directory -Force -Path (Join-Path $WorkDir $d) | Out-Null
 }
@@ -60,15 +68,19 @@ if ([string]::IsNullOrWhiteSpace($OutProfile)) {
     $OutProfile = Join-Path $WorkDir "store-profile.json"
 }
 
+$kitRoot = Get-LocalKitRoot
 $candidates = @()
 if (-not [string]::IsNullOrWhiteSpace($WizardPath)) {
     $candidates += $WizardPath
 }
+$candidates += (Join-Path $kitRoot "store-port-wizard.exe")
+$candidates += (Join-Path $kitRoot "store-port-wizard\store-port-wizard.exe")
 $candidates += (Join-Path $WorkDir "store-port-wizard.exe")
 $candidates += (Join-Path $PSScriptRoot "..\store-port-wizard.exe")
 $candidates += (Join-Path $PSScriptRoot "..\store-port-wizard\store-port-wizard.exe")
 $candidates += "C:\POS\tools\store-port-wizard.exe"
 $candidates += ".\store-port-wizard.exe"
+$candidates = $candidates | Select-Object -Unique
 
 $resolvedWizard = $null
 foreach ($c in $candidates) {

@@ -53,6 +53,14 @@ function Select-FileViaDialog {
     return $null
 }
 
+function Get-LocalKitRoot {
+    $parent = Split-Path -Parent $PSScriptRoot
+    if ($parent -and ((Split-Path -Leaf $parent) -ieq "tools")) {
+        return (Split-Path -Parent $parent)
+    }
+    return $PSScriptRoot
+}
+
 foreach ($d in @("raw", "plan", "data", "logs", "fbembed")) {
     New-Item -ItemType Directory -Force -Path (Join-Path $WorkDir $d) | Out-Null
 }
@@ -78,14 +86,18 @@ if (-not (Test-Path -LiteralPath $dbPath -PathType Leaf)) {
     throw "No existe la base aislada '$dbPath'. Ejecute primero 4-Probar-Migracion-FDB.bat (prepare-local-test.ps1 -Apply)."
 }
 
+$kitRoot = Get-LocalKitRoot
 $candidates = @()
 if (-not [string]::IsNullOrWhiteSpace($AppPath)) {
     $candidates += $AppPath
 }
+$candidates += (Join-Path $kitRoot "pos-desktop.exe")
+$candidates += (Join-Path $kitRoot "pos-desktop-portable\pos-desktop.exe")
 $candidates += (Join-Path $WorkDir "pos-desktop.exe")
 $candidates += (Join-Path $PSScriptRoot "..\pos-desktop-portable\pos-desktop.exe")
 $candidates += "C:\POS\tools\pos-desktop.exe"
 $candidates += ".\pos-desktop.exe"
+$candidates = $candidates | Select-Object -Unique
 
 $resolvedApp = $null
 foreach ($candidate in $candidates) {
@@ -125,7 +137,9 @@ if (-not [string]::IsNullOrWhiteSpace($ProfilePath)) {
 }
 $profileCandidates += (Join-Path $WorkDir "store-profile.json")
 $profileCandidates += (Join-Path $dataDir "store-profile.json")
+$profileCandidates += (Join-Path $kitRoot "store-profile.json")
 $profileCandidates += (Join-Path $PSScriptRoot "store-profile.json")
+$profileCandidates = $profileCandidates | Select-Object -Unique
 
 $resolvedProfile = $null
 foreach ($pc in $profileCandidates) {

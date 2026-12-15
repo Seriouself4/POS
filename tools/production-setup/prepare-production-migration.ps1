@@ -168,14 +168,24 @@ function Ensure-FirebirdWin32Dlls {
     if (Test-Path -LiteralPath (Join-Path $MigratorDir "fbembed.dll") -PathType Leaf) {
         return
     }
-    foreach ($dir in @($FbembedDir, (Join-Path $PSScriptRoot "..\fdb-migrator-win32"), (Join-Path $PSScriptRoot "..\local-test\fbembed"), "C:\POS\local-test\fbembed")) {
+    $kitRoot = Get-ProductionKitRoot
+    $dllDirs = @(
+        $FbembedDir,
+        (Join-Path $kitRoot "fbembed"),
+        (Join-Path $kitRoot "fdb-migrator-win32"),
+        (Join-Path $PSScriptRoot "..\fbembed"),
+        (Join-Path $PSScriptRoot "..\fdb-migrator-win32"),
+        (Join-Path $PSScriptRoot "..\local-test\fbembed"),
+        "C:\POS\local-test\fbembed"
+    ) | Select-Object -Unique
+    foreach ($dir in $dllDirs) {
         if (Test-Path -LiteralPath (Join-Path $dir "fbembed.dll") -PathType Leaf) {
             Copy-FirebirdRuntimeFiles -SourceDir $dir -TargetDir $FbembedDir
             Copy-FirebirdRuntimeFiles -SourceDir $dir -TargetDir $MigratorDir
             return
         }
     }
-    $zipDirs = @($FbembedDir, $WorkDir, $PSScriptRoot)
+    $zipDirs = @($FbembedDir, $WorkDir, $kitRoot, $PSScriptRoot)
     if ($env:USERPROFILE) { $zipDirs += (Join-Path $env:USERPROFILE "Downloads") }
     foreach ($dir in ($zipDirs | Select-Object -Unique)) {
         if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
@@ -218,13 +228,17 @@ function Ensure-FirebirdWin32Dlls {
 
 function Resolve-Migrator {
     param([string]$ExplicitPath, [string]$BaseWorkDir)
+    $kitRoot = Get-ProductionKitRoot
     $candidates = @()
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) { $candidates += $ExplicitPath }
+    $candidates += (Join-Path $kitRoot "fdb-migrator-win32\fdb-migrator.exe")
+    $candidates += (Join-Path $kitRoot "fdb-migrator.exe")
     $candidates += (Join-Path $BaseWorkDir "tools\fdb-migrator.exe")
     $candidates += (Join-Path $BaseWorkDir "fdb-migrator-win32\fdb-migrator.exe")
     $candidates += (Join-Path $PSScriptRoot "..\fdb-migrator-win32\fdb-migrator.exe")
     $candidates += (Join-Path $PSScriptRoot "fdb-migrator.exe")
     $candidates += ".\fdb-migrator.exe"
+    $candidates = $candidates | Select-Object -Unique
 
     $resolved = $null
     foreach ($c in $candidates) {
@@ -259,12 +273,17 @@ function Resolve-DesktopInstaller {
         }
         Write-Warning "No se encontró el instalador indicado en -InstallerPath: '$ExplicitPath'"
     }
+    $kitRoot = Get-ProductionKitRoot
     $searchDirs = @(
+        (Join-Path $kitRoot "installer"),
+        (Join-Path $kitRoot "installers"),
+        $kitRoot,
+        (Join-Path $BaseWorkDir "installer"),
         (Join-Path $BaseWorkDir "installers"),
         (Join-Path $BaseWorkDir "tools"),
         $BaseWorkDir,
         $PSScriptRoot
-    )
+    ) | Select-Object -Unique
     foreach ($dir in $searchDirs) {
         if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
         $match = Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue |

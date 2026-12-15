@@ -285,13 +285,17 @@ jobs:
 
           if (Test-Path "tools/local-test") {
             Copy-Item -Recurse -Force "tools/local-test/*" dist-windows/local-test/
-            Copy-Item -Recurse -Force "tools/local-test/*" "$localKit/tools/local-test/"
+            Get-ChildItem -Path "tools/local-test" -Filter "*.ps1" -File | ForEach-Object {
+              Copy-Item -Force $_.FullName "$localKit/tools/local-test/"
+            }
             Get-ChildItem -Path "tools/local-test" -Filter "*.bat" -File | ForEach-Object {
               Copy-Item -Force $_.FullName "$localKit/"
             }
           }
           if (Test-Path "tools/production-setup") {
-            Copy-Item -Recurse -Force "tools/production-setup/*" "$prodKit/tools/production-setup/"
+            Get-ChildItem -Path "tools/production-setup" -Filter "*.ps1" -File | ForEach-Object {
+              Copy-Item -Force $_.FullName "$prodKit/tools/production-setup/"
+            }
             Get-ChildItem -Path "tools/production-setup" -Filter "*.bat" -File | ForEach-Object {
               Copy-Item -Force $_.FullName "$prodKit/"
             }

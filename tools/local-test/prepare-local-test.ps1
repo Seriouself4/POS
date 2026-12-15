@@ -221,13 +221,16 @@ function Ensure-FirebirdWin32Dlls {
         return
     }
 
+    $kitRoot = Get-LocalKitRoot
     $dllDirs = @(
         $FbembedDir,
+        (Join-Path $kitRoot "fbembed"),
+        (Join-Path $kitRoot "fdb-migrator-win32"),
         (Join-Path $PSScriptRoot "..\fbembed"),
         (Join-Path $PSScriptRoot "..\fdb-migrator-win32"),
         "C:\POS\fbembed",
         "C:\POS\local-test\fbembed"
-    )
+    ) | Select-Object -Unique
     foreach ($dir in $dllDirs) {
         $candidateDll = Join-Path $dir "fbembed.dll"
         if (Test-Path -LiteralPath $candidateDll -PathType Leaf) {
@@ -241,6 +244,7 @@ function Ensure-FirebirdWin32Dlls {
     $zipSearchDirs = @(
         $FbembedDir,
         (Split-Path -Parent $FbembedDir),
+        $kitRoot,
         $PSScriptRoot,
         (Split-Path -Parent $PSScriptRoot),
         "C:\POS\fbembed"
@@ -302,15 +306,19 @@ Descargue Firebird-2.5.9.27139-0_Win32_embed.zip y extraiga fbembed.dll, gbak.ex
 function Resolve-Migrator {
     param([string]$ExplicitPath, [string]$BaseWorkDir)
 
+    $kitRoot = Get-LocalKitRoot
     $candidates = @()
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
         $candidates += $ExplicitPath
     }
+    $candidates += (Join-Path $kitRoot "fdb-migrator-win32\fdb-migrator.exe")
+    $candidates += (Join-Path $kitRoot "fdb-migrator.exe")
     $candidates += (Join-Path $PSScriptRoot "..\fdb-migrator-win32\fdb-migrator.exe")
     $candidates += (Join-Path $BaseWorkDir "fdb-migrator-win32\fdb-migrator.exe")
     $candidates += (Join-Path $BaseWorkDir "fdb-migrator.exe")
     $candidates += "C:\POS\tools\fdb-migrator.exe"
     $candidates += ".\fdb-migrator.exe"
+    $candidates = $candidates | Select-Object -Unique
 
     $resolved = $null
     foreach ($candidate in $candidates) {

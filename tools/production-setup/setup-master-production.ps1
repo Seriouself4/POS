@@ -81,6 +81,14 @@ function Select-FileViaDialog {
     return $null
 }
 
+function Get-ProductionKitRoot {
+    $parent = Split-Path -Parent $PSScriptRoot
+    if ($parent -and ((Split-Path -Leaf $parent) -ieq "tools")) {
+        return (Split-Path -Parent $parent)
+    }
+    return $PSScriptRoot
+}
+
 function Add-DiscoveredToolPaths {
     $candidates = @(
         (Join-Path $WorkDir "tools"),
@@ -213,15 +221,18 @@ if ($missingTools.Count -gt 0) {
     throw "Faltan herramientas requeridas para operación y respaldos: $($missingTools -join ', '). Instálelas (ej. winget) antes de continuar."
 }
 
+$kitRoot = Get-ProductionKitRoot
+
 $resolvedBinary = Resolve-BinaryOrPrompt `
     -ExplicitPath $BinaryPath `
     -Title "Seleccione master-server.exe" `
     -Filter "master-server.exe|master-server.exe|Ejecutables (*.exe)|*.exe" `
     -Candidates @(
+        (Join-Path $kitRoot "master-server.exe"),
         (Join-Path $WorkDir "master-server\master-server.exe"),
         (Join-Path $WorkDir "bin\master-server.exe"),
         (Join-Path $WorkDir "tools\master-server.exe"),
-        (Join-Path $PSScriptRoot "..\..\apps\master-server\target\release\master-server.exe"),
+        (Join-Path $kitRoot "apps\master-server\target\release\master-server.exe"),
         ".\master-server.exe"
     )
 
@@ -230,10 +241,32 @@ $resolvedInstallScript = Resolve-BinaryOrPrompt `
     -Title "Seleccione install-windows-service.ps1" `
     -Filter "install-windows-service.ps1|install-windows-service.ps1|PowerShell (*.ps1)|*.ps1" `
     -Candidates @(
-        (Join-Path $PSScriptRoot "..\..\apps\master-server\scripts\install-windows-service.ps1"),
+        (Join-Path $kitRoot "scripts\install-windows-service.ps1"),
+        (Join-Path $kitRoot "apps\master-server\scripts\install-windows-service.ps1"),
         (Join-Path $WorkDir "scripts\install-windows-service.ps1"),
         (Join-Path $PSScriptRoot "install-windows-service.ps1")
     )
+
+$targetScriptsDir = Join-Path $WorkDir "scripts"
+New-Item -ItemType Directory -Force -Path $targetScriptsDir | Out-Null
+$sourceScriptsDir = Split-Path -Parent $resolvedInstallScript
+$normSourceScriptsDir = [System.IO.Path]::GetFullPath($sourceScriptsDir).TrimEnd('\', '/')
+$normTargetScriptsDir = [System.IO.Path]::GetFullPath($targetScriptsDir).TrimEnd('\', '/')
+if ($normSourceScriptsDir -ine $normTargetScriptsDir) {
+    if ((Split-Path -Leaf $normSourceScriptsDir) -ieq "scripts") {
+        Copy-Item -Path (Join-Path $sourceScriptsDir "*") -Destination $targetScriptsDir -Recurse -Force
+    } else {
+        Copy-Item -LiteralPath $resolvedInstallScript -Destination $targetScriptsDir -Force
+        foreach ($helperScript in @("backup.ps1", "restore.ps1", "verify-backup.ps1")) {
+            $helperPath = Join-Path $sourceScriptsDir $helperScript
+            if (Test-Path -LiteralPath $helperPath -PathType Leaf) {
+                Copy-Item -LiteralPath $helperPath -Destination $targetScriptsDir -Force
+            }
+        }
+    }
+    $resolvedInstallScript = Join-Path $targetScriptsDir (Split-Path -Leaf $resolvedInstallScript)
+    Write-Host "Scripts de servicio y respaldo copiados a '$targetScriptsDir'." -ForegroundColor Cyan
+}
 
 if ([string]::IsNullOrWhiteSpace($DatabaseUrl)) {
     $DatabaseUrl = Read-Host "Ingrese DATABASE_URL (ej. postgres://pos:PASSWORD@127.0.0.1:5432/pos_master)"

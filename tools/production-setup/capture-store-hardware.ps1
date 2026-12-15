@@ -59,6 +59,14 @@ function Select-FileViaDialog {
     return $null
 }
 
+function Get-ProductionKitRoot {
+    $parent = Split-Path -Parent $PSScriptRoot
+    if ($parent -and ((Split-Path -Leaf $parent) -ieq "tools")) {
+        return (Split-Path -Parent $parent)
+    }
+    return $PSScriptRoot
+}
+
 Write-Host "=== Captura de Hardware de Tienda (Producción) ===" -ForegroundColor Cyan
 
 if ([string]::IsNullOrWhiteSpace($StoreCode)) {
@@ -75,15 +83,19 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 $usbDir = Join-Path $WorkDir ("usb-bundles\" + $StoreCode)
 New-Item -ItemType Directory -Force -Path $WorkDir, $OutDir, $usbDir | Out-Null
 
+$kitRoot = Get-ProductionKitRoot
 $candidates = @()
 if (-not [string]::IsNullOrWhiteSpace($WizardPath)) {
     $candidates += $WizardPath
 }
+$candidates += (Join-Path $kitRoot "store-port-wizard.exe")
+$candidates += (Join-Path $kitRoot "store-port-wizard\store-port-wizard.exe")
 $candidates += (Join-Path $WorkDir "tools\store-port-wizard.exe")
 $candidates += (Join-Path $WorkDir "store-port-wizard.exe")
 $candidates += (Join-Path $PSScriptRoot "store-port-wizard.exe")
 $candidates += (Join-Path $PSScriptRoot "..\store-port-wizard\store-port-wizard.exe")
 $candidates += ".\store-port-wizard.exe"
+$candidates = $candidates | Select-Object -Unique
 
 $resolvedWizard = $null
 foreach ($c in $candidates) {
