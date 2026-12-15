@@ -5,6 +5,7 @@ import type {
   CorteClosedDto,
   CorteSummaryDto,
   CreateSaleInput,
+  CsvExportResultDto,
   ExchangePinVerifyDto,
   ExchangePreviewDto,
   ExchangePreviewInput,
@@ -15,8 +16,13 @@ import type {
   ProductStockDto,
   ProductStoreStockDto,
   ProductUpsertInput,
+  ResetRestockQueueResponseDto,
+  RestockPreferencesDto,
+  RestockQueueResponseDto,
   SaleDetailDto,
   SaleReceiptDto,
+  SalesGroupBy,
+  SalesReportResponseDto,
   SaleSummaryDto,
   StoreDto,
   StoreStatusDto,
@@ -234,4 +240,46 @@ export function closeCorte(args: {
   cashierName: string;
 }): Promise<CorteClosedDto> {
   return invoke<CorteClosedDto>('close_corte', args);
+}
+
+// 7. Reports & Restock Queue
+export function getSalesReport(args: {
+  startUtc: string;
+  endUtc: string;
+  storeId?: string | null;
+  groupBy: SalesGroupBy;
+}): Promise<SalesReportResponseDto> {
+  return invoke<SalesReportResponseDto>('get_sales_report', args);
+}
+
+export function getRestockQueue(args: {
+  storeId: string;
+  todayStartUtc: string;
+}): Promise<RestockQueueResponseDto> {
+  return invoke<RestockQueueResponseDto>('get_restock_queue', args);
+}
+
+export function resetRestockQueue(args: {
+  storeId: string;
+  cutoffUtc?: string | null;
+}): Promise<ResetRestockQueueResponseDto> {
+  return invoke<ResetRestockQueueResponseDto>('reset_restock_queue', args);
+}
+
+export function getRestockPreferences(): Promise<RestockPreferencesDto> {
+  return invoke<RestockPreferencesDto>('get_restock_preferences');
+}
+
+export function setRestockPinnedStore(args: {
+  storeId: string | null;
+}): Promise<RestockPreferencesDto> {
+  return invoke<RestockPreferencesDto>('set_restock_pinned_store', args);
+}
+
+export function exportSalesReportCsv(args: {
+  report: SalesReportResponseDto;
+  filenameHint: string;
+  outputDir?: string | null;
+}): Promise<CsvExportResultDto> {
+  return invoke<CsvExportResultDto>('export_sales_report_csv', args);
 }

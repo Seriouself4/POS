@@ -1,13 +1,24 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   adjustInventory,
+  getRestockPreferences,
+  getRestockQueue,
   listInventory,
   listStores,
   searchProducts,
+  triggerSync,
 } from '../lib/ipc';
 import { formatCents } from '../lib/format';
 import type { ProductStockDto, StoreDto, StoreStatusDto } from '../types/pos';
+import {
+  getTodayLocalStartUtc,
+  resolveDefaultRestockStoreId,
+  RestockQueuePanel,
+} from './RestockQueuePanel';
+import { SalesReportPanel } from './SalesReportPanel';
 import { StockReadout } from './StockReadout';
+
+type MasterInventoryTab = 'stock' | 'restock' | 'reports';
 
 interface InventoryViewProps {
   storeStatus: StoreStatusDto;
@@ -19,6 +30,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   onNotify,
 }) => {
   const isMaster = storeStatus.role === 'master';
+
+  const [activeTab, setActiveTab] = useState<MasterInventoryTab>('stock');
+  const [pendingRestockCount, setPendingRestockCount] = useState<number | null>(
+    null,
+  );
+  const [restockRefreshSignal, setRestockRefreshSignal] = useState(0);
 
   const [query, setQuery] = useState('');
   const [items, setItems] = useState<ProductStockDto[]>([]);
@@ -66,14 +83,44 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setSelectedStoreId(storeStatus.storeId);
     void loadInventory('', storeStatus.storeId);
     if (isMaster) {
-      void listStores()
-        .then(setStores)
-        .catch((err) =>
-          onNotify(
-            err instanceof Error ? err.message : 'Error cargando sucursales',
-            true,
-          ),
-        );
+      let cancelled = false;
+      void Promise.all([
+        listStores(),
+        getRestockPreferences().catch(() => ({ pinnedStoreId: null })),
+      ])
+        .then(([storeList, prefs]) => {
+          if (cancelled) return;
+          setStores(storeList);
+          const defaultRestockStore = resolveDefaultRestockStoreId(
+            storeList,
+            prefs.pinnedStoreId,
+            storeStatus.storeId,
+          );
+          if (defaultRestockStore) {
+            void getRestockQueue({
+              storeId: defaultRestockStore,
+              todayStartUtc: getTodayLocalStartUtc(),
+            })
+              .then((q) => {
+                if (!cancelled) setPendingRestockCount(q.totalPendingQty);
+              })
+              .catch(() => undefined);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            onNotify(
+              err instanceof Error ? err.message : 'Error cargando sucursales',
+              true,
+            );
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    } else {
+      setActiveTab('stock');
+      setPendingRestockCount(null);
     }
   }, [isMaster, storeStatus.storeId]);
 
@@ -145,6 +192,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         deltaQty: qty,
         reason: 'Ingreso por escaneo Master',
       });
+      if (qty > 0) {
+        void triggerSync().catch(() => undefined);
+        setRestockRefreshSignal((n) => n + 1);
+      }
       onNotify(
         `Ingreso registrado para "${updated.name}": Existencia ${updated.stockQty}`,
       );
@@ -190,6 +241,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         deltaQty: parsedDelta,
         reason: reason.trim() || 'Ajuste manual Master',
       });
+      if (parsedDelta > 0) {
+        void triggerSync().catch(() => undefined);
+        setRestockRefreshSignal((n) => n + 1);
+      }
       onNotify(
         `Inventario actualizado para "${updated.name}": Existencia ${updated.stockQty}`,
       );
@@ -211,13 +266,71 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {isMaster && (
+        <div className="subtabs-bar" role="tablist" aria-label="Vistas de inventario Master">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'stock'}
+            className={`subtab-btn ${activeTab === 'stock' ? 'active' : ''}`}
+            onClick={() => setActiveTab('stock')}
+          >
+            Existencias
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'restock'}
+            className={`subtab-btn ${activeTab === 'restock' ? 'active' : ''}`}
+            onClick={() => setActiveTab('restock')}
+          >
+            Por surtir
+            {pendingRestockCount !== null && (
+              <span className="subtab-badge" data-testid="restock-pending-badge">
+                {pendingRestockCount}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'reports'}
+            className={`subtab-btn ${activeTab === 'reports' ? 'active' : ''}`}
+            onClick={() => setActiveTab('reports')}
+          >
+            Ventas / Reportes
+          </button>
+        </div>
+      )}
+
       {!isMaster && (
         <div className="notice-readonly" role="status">
           Solo lectura en sucursal Satélite — ajustes únicamente en Master
         </div>
       )}
 
-      {isMaster && (
+      {isMaster && activeTab === 'restock' && (
+        <RestockQueuePanel
+          storeStatus={storeStatus}
+          stores={stores}
+          onNotify={onNotify}
+          onInventoryChanged={() => void loadInventory(query, selectedStoreId)}
+          onPendingCountChange={setPendingRestockCount}
+          refreshSignal={restockRefreshSignal}
+        />
+      )}
+
+      {isMaster && activeTab === 'reports' && (
+        <SalesReportPanel
+          storeStatus={storeStatus}
+          stores={stores}
+          onNotify={onNotify}
+        />
+      )}
+
+      {(!isMaster || activeTab === 'stock') && (
+        <>
+          {isMaster && (
         <div className="panel">
           <div className="panel-header">
             <h2>Ingreso Rápido por Escáner (Master)</h2>
@@ -424,6 +537,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             </button>
           </form>
         </div>
+      )}
+        </>
       )}
     </div>
   );

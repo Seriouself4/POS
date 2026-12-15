@@ -18,7 +18,9 @@ use crate::layaway_reconcile::{
     LegacyAbono, LegacyCreditTicket, LegacyCreditTicketItem, LegacyLayawayAccount,
 };
 
+#[cfg(not(windows))]
 const DEFAULT_FB_LINUX_DIR: &str = "/data/Apps/gemini_cli/brain/3a382756-3053-44f6-9098-334057597aac/scratch/fb25/linux/FirebirdCS-2.5.9.27139-0.amd64/root/opt/firebird";
+#[cfg(not(windows))]
 const DEFAULT_FB_WIN32_DIR: &str =
     "/data/Apps/gemini_cli/brain/3a382756-3053-44f6-9098-334057597aac/scratch/fb25/win32";
 
@@ -120,19 +122,37 @@ pub struct StoreExtract {
 
 #[derive(Debug, Clone)]
 struct FirebirdPaths {
+    #[cfg(not(windows))]
     linux_dir: PathBuf,
     win32_dir: PathBuf,
 }
 
+fn default_win32_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(Path::to_path_buf))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(DEFAULT_FB_WIN32_DIR)
+    }
+}
+
 impl FirebirdPaths {
     fn from_env() -> Self {
+        #[cfg(not(windows))]
         let linux_dir = std::env::var_os("POS_FB_LINUX_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_FB_LINUX_DIR));
         let win32_dir = std::env::var_os("POS_FB_WIN32_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_FB_WIN32_DIR));
+            .unwrap_or_else(default_win32_dir);
         Self {
+            #[cfg(not(windows))]
             linux_dir,
             win32_dir,
         }
@@ -1000,4 +1020,59 @@ fn extract_firebird_fdb(
         cortes,
         cash_movements,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn firebird_paths_from_env_resolves_override_and_default() {
+        let _guard = ENV_LOCK.lock().expect("env mutex poisoned");
+        let prev_win32 = std::env::var_os("POS_FB_WIN32_DIR");
+        #[cfg(not(windows))]
+        let prev_linux = std::env::var_os("POS_FB_LINUX_DIR");
+
+        std::env::remove_var("POS_FB_WIN32_DIR");
+        #[cfg(not(windows))]
+        std::env::remove_var("POS_FB_LINUX_DIR");
+
+        let defaulted = FirebirdPaths::from_env();
+        assert_eq!(defaulted.win32_dir, default_win32_dir());
+        #[cfg(not(windows))]
+        assert_eq!(defaulted.linux_dir, PathBuf::from(DEFAULT_FB_LINUX_DIR));
+        #[cfg(windows)]
+        assert_eq!(
+            defaulted.win32_dir,
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(Path::to_path_buf))
+                .unwrap()
+        );
+
+        let custom_win32 = PathBuf::from("/tmp/custom-fb-win32");
+        std::env::set_var("POS_FB_WIN32_DIR", &custom_win32);
+        #[cfg(not(windows))]
+        let custom_linux = PathBuf::from("/tmp/custom-fb-linux");
+        #[cfg(not(windows))]
+        std::env::set_var("POS_FB_LINUX_DIR", &custom_linux);
+
+        let overridden = FirebirdPaths::from_env();
+        assert_eq!(overridden.win32_dir, custom_win32);
+        #[cfg(not(windows))]
+        assert_eq!(overridden.linux_dir, custom_linux);
+
+        match prev_win32 {
+            Some(v) => std::env::set_var("POS_FB_WIN32_DIR", v),
+            None => std::env::remove_var("POS_FB_WIN32_DIR"),
+        }
+        #[cfg(not(windows))]
+        match prev_linux {
+            Some(v) => std::env::set_var("POS_FB_LINUX_DIR", v),
+            None => std::env::remove_var("POS_FB_LINUX_DIR"),
+        }
+    }
 }

@@ -27,6 +27,11 @@ use pos_desktop_lib::commands::{
         cancel_layaway_headless, create_client_headless, get_overdue_60d_layaways_headless,
         list_active_layaways_headless, open_layaway_headless, record_layaway_payment_headless,
     },
+    reports::{
+        export_sales_report_csv_headless, get_restock_preferences_headless,
+        get_restock_queue_headless, get_sales_report_headless, reset_restock_queue_headless,
+        set_restock_pinned_store_headless,
+    },
     sales::{
         create_sale_headless, get_sale_detail_headless, list_sales_history_headless,
         open_cash_drawer_headless, reprint_last_receipt_headless,
@@ -1344,4 +1349,380 @@ fn test_update_sync_config_and_supervisor_pin_and_status_flags() {
     // Adding a product clears is_default_empty_db
     seed_product(&state, "SKU-FLAG", "Prenda Flag", 10000, 1);
     assert!(!get_store_status_headless(&state).unwrap().is_default_empty_db);
+}
+
+#[tokio::test]
+async fn test_reports_satellite_rejection_all_commands() {
+    let dir = tempdir().unwrap();
+    let state = AppState::open(dir.path().join("sat_reports.sqlite3")).unwrap();
+    let sat_store_id = Uuid::new_v4().to_string();
+    {
+        let conn = state.conn().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO stores (id, code, name, role, created_at, updated_at) VALUES (?1, 'SAT-1', 'Sucursal Sur', 'satellite', ?2, ?2)",
+            params![sat_store_id, now],
+        )
+        .unwrap();
+        set_setting(&conn, "active_store_id", &sat_store_id).unwrap();
+        set_setting(&conn, "store_role", "satellite").unwrap();
+    }
+
+    let start = "2026-06-01T00:00:00Z".to_string();
+    let end = "2026-06-02T00:00:00Z".to_string();
+
+    assert!(
+        get_sales_report_headless(
+            &state,
+            start.clone(),
+            end.clone(),
+            None,
+            pos_core::reports::SalesGroupBy::Category,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        get_restock_queue_headless(&state, sat_store_id.clone(), start.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        reset_restock_queue_headless(&state, sat_store_id.clone(), Some(end.clone()))
+            .await
+            .is_err()
+    );
+    assert!(get_restock_preferences_headless(&state).is_err());
+    assert!(set_restock_pinned_store_headless(&state, Some(sat_store_id)).is_err());
+
+    let dummy_report = pos_core::reports::SalesReportResponseDto {
+        start_utc: start,
+        end_utc: end,
+        store_id: None,
+        store_name: "Todas las sucursales".to_string(),
+        group_by: pos_core::reports::SalesGroupBy::Category,
+        total_net_qty: 0,
+        total_net_revenue_cents: 0,
+        offline_fallback: true,
+        offline_notice: None,
+        rows: Vec::new(),
+    };
+    assert!(
+        export_sales_report_csv_headless(
+            &state,
+            dummy_report,
+            "sat_blocked".to_string(),
+            Some(dir.path().to_string_lossy().into_owned()),
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn test_reports_offline_sales_aggregation_and_timestamps() {
+    let dir = tempdir().unwrap();
+    let state = AppState::open(dir.path().join("master_sales_report.sqlite3")).unwrap();
+
+    // Seed two products: one with legacy trailing size in name, one with explicit size
+    let prod_legacy = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("PNT-01".to_string()),
+            barcode: "7509001".to_string(),
+            name: "Pantalón Mezclilla - 32".to_string(),
+            category: "Pantalón".to_string(),
+            size: "".to_string(),
+            color: "Azul".to_string(),
+            price_cents: 50_000,
+            cost_cents: 25_000,
+            active: true,
+        },
+    )
+    .unwrap();
+    let prod_explicit = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("PNT-02".to_string()),
+            barcode: "7509002".to_string(),
+            name: "Pantalón Mezclilla".to_string(),
+            category: "Pantalón".to_string(),
+            size: "34".to_string(),
+            color: "Azul".to_string(),
+            price_cents: 50_000,
+            cost_cents: 25_000,
+            active: true,
+        },
+    )
+    .unwrap();
+    let prod_void_only = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("VOID-01".to_string()),
+            barcode: "7509003".to_string(),
+            name: "Blusa Anulada".to_string(),
+            category: "Blusas".to_string(),
+            size: "M".to_string(),
+            color: "Rojo".to_string(),
+            price_cents: 20_000,
+            cost_cents: 10_000,
+            active: true,
+        },
+    )
+    .unwrap();
+
+    {
+        let conn = state.conn().unwrap();
+        // 1) Completed sale with +00:00 and fractional seconds inside [2026-06-10T00:00:00Z, 2026-06-11T00:00:00Z)
+        conn.execute(
+            "INSERT INTO sales_tickets (id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents, status, sold_at, created_at)
+             VALUES ('t-comp-1', ?1, 'TK-1', 100000, 0, 100000, 'completed', '2026-06-10T12:00:00.500+00:00', '2026-06-10T12:00:00.500+00:00')",
+            params![DEFAULT_STORE_ID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sales_ticket_items (id, ticket_id, product_id, barcode_snapshot, product_name_snapshot, quantity, unit_price_cents, discount_cents, line_total_cents)
+             VALUES ('sti-1', 't-comp-1', ?1, '7509001', 'Pantalón Mezclilla - 32', 2, 50000, 0, 100000)",
+            params![prod_legacy.id],
+        )
+        .unwrap();
+
+        // 2) Voided sale inside window -> must be excluded
+        conn.execute(
+            "INSERT INTO sales_tickets (id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents, status, sold_at, created_at)
+             VALUES ('t-void-1', ?1, 'TK-2', 20000, 0, 20000, 'voided', '2026-06-10T13:00:00Z', '2026-06-10T13:00:00Z')",
+            params![DEFAULT_STORE_ID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sales_ticket_items (id, ticket_id, product_id, barcode_snapshot, product_name_snapshot, quantity, unit_price_cents, discount_cents, line_total_cents)
+             VALUES ('sti-void', 't-void-1', ?1, '7509003', 'Blusa Anulada', 1, 20000, 0, 20000)",
+            params![prod_void_only.id],
+        )
+        .unwrap();
+
+        // 3) Paid layaway inside window (Z timestamp) -> included (+1 qty, +50000 cents)
+        conn.execute(
+            "INSERT INTO layaways (id, store_id, client_name_snapshot, status, total_cents, paid_cents, remaining_cents, opened_at, paid_at, updated_at)
+             VALUES ('lay-paid-1', ?1, 'Cliente 1', 'paid', 50000, 50000, 0, '2026-06-09T10:00:00Z', '2026-06-10T15:30:00Z', '2026-06-10T15:30:00Z')",
+            params![DEFAULT_STORE_ID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO layaway_items (id, layaway_id, product_id, barcode_snapshot, product_name_snapshot, quantity, unit_price_cents, line_total_cents)
+             VALUES ('li-1', 'lay-paid-1', ?1, '7509002', 'Pantalón Mezclilla', 1, 50000, 50000)",
+            params![prod_explicit.id],
+        )
+        .unwrap();
+
+        // 4) Exchange with linked new_ticket_id that HAS sales_ticket_items -> anti-double-count:
+        //    new_ticket contributes +1 via sales_ticket_items, exchange_out movement MUST NOT double count,
+        //    and exchange_returned_items contributes -1. Net effect of exchange = 0!
+        conn.execute(
+            "INSERT INTO sales_tickets (id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents, status, sold_at, created_at)
+             VALUES ('t-ex-new', ?1, 'TK-EX', 50000, 0, 50000, 'completed', '2026-06-10T16:00:00.123456Z', '2026-06-10T16:00:00.123456Z')",
+            params![DEFAULT_STORE_ID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sales_ticket_items (id, ticket_id, product_id, barcode_snapshot, product_name_snapshot, quantity, unit_price_cents, discount_cents, line_total_cents)
+             VALUES ('sti-ex-new', 't-ex-new', ?1, '7509002', 'Pantalón Mezclilla', 1, 50000, 0, 50000)",
+            params![prod_explicit.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exchanges (id, store_id, original_ticket_id, new_ticket_id, returned_total_cents, replacement_total_cents, settlement_type, difference_cents, created_at)
+             VALUES ('ex-1', ?1, 't-comp-1', 't-ex-new', 50000, 50000, 'even_waived_credit', 0, '2026-06-10T16:00:00.123456Z')",
+            params![DEFAULT_STORE_ID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO exchange_returned_items (id, exchange_id, product_id, barcode_snapshot, product_name_snapshot, quantity, unit_price_cents, line_total_cents)
+             VALUES ('eri-1', 'ex-1', ?1, '7509001', 'Pantalón Mezclilla - 32', 1, 50000, 50000)",
+            params![prod_legacy.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO inventory_movements (id, event_id, store_id, product_id, delta, reason, reference_id, authorized_by_store_id, created_at)
+             VALUES ('mv-ex-out', 'ev-ex-out', ?1, ?2, -1, 'exchange_out', 'ex-1', ?1, '2026-06-10T16:00:00.123456Z')",
+            params![DEFAULT_STORE_ID, prod_explicit.id],
+        )
+        .unwrap();
+
+        // 5) Out-of-bounds sale exactly at end_utc -> exclusive upper bound, must be excluded
+        conn.execute(
+            "INSERT INTO sales_tickets (id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents, status, sold_at, created_at)
+             VALUES ('t-after', ?1, 'TK-AFTER', 50000, 0, 50000, 'completed', '2026-06-11T00:00:00Z', '2026-06-11T00:00:00Z')",
+            params![DEFAULT_STORE_ID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sales_ticket_items (id, ticket_id, product_id, barcode_snapshot, product_name_snapshot, quantity, unit_price_cents, discount_cents, line_total_cents)
+             VALUES ('sti-after', 't-after', ?1, '7509002', 'Pantalón Mezclilla', 1, 50000, 0, 50000)",
+            params![prod_explicit.id],
+        )
+        .unwrap();
+    }
+
+    // Query with +00:00 start and Z end, grouped by ProductColor -> legacy "Pantalón Mezclilla - 32" + "Pantalón Mezclilla" merge!
+    let report_pc = get_sales_report_headless(
+        &state,
+        "2026-06-10T00:00:00+00:00".to_string(),
+        "2026-06-11T00:00:00Z".to_string(),
+        None,
+        pos_core::reports::SalesGroupBy::ProductColor,
+    )
+    .await
+    .unwrap();
+
+    assert!(report_pc.offline_fallback);
+    assert!(report_pc.offline_notice.is_some());
+    assert_eq!(report_pc.store_name, "Todas las sucursales");
+    // Net: 2 (t-comp-1) + 1 (lay-paid-1) + 1 (t-ex-new) - 1 (eri-1) = 3
+    assert_eq!(report_pc.total_net_qty, 3);
+    assert_eq!(report_pc.total_net_revenue_cents, 150_000);
+    assert_eq!(report_pc.rows.len(), 1);
+    assert_eq!(report_pc.rows[0].product_name.as_deref(), Some("Pantalón Mezclilla"));
+    assert_eq!(report_pc.rows[0].color.as_deref(), Some("Azul"));
+
+    // Also verify Category CSV export with BOM, accents, and RFC-4180 quoting
+    let mut report_cat = get_sales_report_headless(
+        &state,
+        "2026-06-10T00:00:00Z".to_string(),
+        "2026-06-11T00:00:00Z".to_string(),
+        Some(DEFAULT_STORE_ID.to_string()),
+        pos_core::reports::SalesGroupBy::Category,
+    )
+    .await
+    .unwrap();
+    report_cat.rows.push(pos_core::reports::SalesReportRowDto {
+        group_key: "quoted".to_string(),
+        label: "Ropa, \"Especial\"".to_string(),
+        category: Some("Ropa, \"Especial\"".to_string()),
+        product_name: None,
+        color: None,
+        size: None,
+        barcode: None,
+        sku: None,
+        net_qty: 1,
+        net_revenue_cents: 10_000,
+    });
+
+    let export = export_sales_report_csv_headless(
+        &state,
+        report_cat,
+        "ventas_junio".to_string(),
+        Some(dir.path().join("csv_out").to_string_lossy().into_owned()),
+    )
+    .unwrap();
+
+    assert_eq!(export.filename, "ventas_junio.csv");
+    let written = std::fs::read(&export.saved_path).unwrap();
+    assert!(written.starts_with(&[0xEF, 0xBB, 0xBF]));
+    let text = String::from_utf8(written[3..].to_vec()).unwrap();
+    assert!(text.contains("Categoría,Cantidad neta,Venta neta (MXN)\r\n"));
+    assert!(text.contains("Pantalón,3,1500.00\r\n"));
+    assert!(text.contains("\"Ropa, \"\"Especial\"\"\",1,100.00\r\n"));
+}
+
+#[tokio::test]
+async fn test_reports_pinned_store_and_offline_restock_queue() {
+    let dir = tempdir().unwrap();
+    let state = AppState::open(dir.path().join("master_restock.sqlite3")).unwrap();
+
+    assert_eq!(
+        get_restock_preferences_headless(&state)
+            .unwrap()
+            .pinned_store_id,
+        None
+    );
+
+    let prefs = set_restock_pinned_store_headless(&state, Some(DEFAULT_STORE_ID.to_string()))
+        .unwrap();
+    assert_eq!(prefs.pinned_store_id.as_deref(), Some(DEFAULT_STORE_ID));
+    assert_eq!(
+        get_restock_preferences_headless(&state)
+            .unwrap()
+            .pinned_store_id
+            .as_deref(),
+        Some(DEFAULT_STORE_ID)
+    );
+
+    let prod_id = seed_product(&state, "RST-01", "Camisa Lino - M", 35_000, 10);
+    let now = Utc::now();
+    let initial_seed_at = (now - Duration::days(2)).to_rfc3339();
+    let today_start = (now - Duration::hours(3)).to_rfc3339();
+    let sale_at = (now - Duration::hours(2)).to_rfc3339();
+    let restock_at = (now - Duration::hours(1)).to_rfc3339();
+    let reset_cutoff = (now - Duration::minutes(10)).to_rfc3339();
+    {
+        let conn = state.conn().unwrap();
+        // Backdate initial stock load so it precedes today's restock window.
+        conn.execute(
+            "UPDATE inventory_movements SET created_at = ?1 WHERE store_id = ?2 AND product_id = ?3",
+            params![initial_seed_at, DEFAULT_STORE_ID, prod_id],
+        )
+        .unwrap();
+        // Sold 4 units within today's window
+        conn.execute(
+            "INSERT INTO sales_tickets (id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents, status, sold_at, created_at)
+             VALUES ('t-rst-1', ?1, 'TK-R1', 140000, 0, 140000, 'completed', ?2, ?2)",
+            params![DEFAULT_STORE_ID, sale_at],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sales_ticket_items (id, ticket_id, product_id, barcode_snapshot, product_name_snapshot, quantity, unit_price_cents, discount_cents, line_total_cents)
+             VALUES ('sti-rst-1', 't-rst-1', ?1, '750RST-01', 'Camisa Lino - M', 4, 35000, 0, 140000)",
+            params![prod_id],
+        )
+        .unwrap();
+        // Master restocked 1 unit after the sale -> pending should be 3
+        conn.execute(
+            "INSERT INTO inventory_movements (id, event_id, store_id, product_id, delta, reason, reference_id, authorized_by_store_id, created_at)
+             VALUES ('mv-rst-1', 'ev-rst-1', ?1, ?2, 1, 'master_adjustment', NULL, ?1, ?3)",
+            params![DEFAULT_STORE_ID, prod_id, restock_at],
+        )
+        .unwrap();
+    }
+
+    let queue = get_restock_queue_headless(
+        &state,
+        DEFAULT_STORE_ID.to_string(),
+        today_start.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(queue.offline_fallback);
+    assert_eq!(queue.total_pending_qty, 3);
+    assert_eq!(queue.items.len(), 1);
+    assert_eq!(queue.items[0].net_sold_qty, 4);
+    assert_eq!(queue.items[0].master_restocked_qty, 1);
+    assert_eq!(queue.items[0].pending_qty, 3);
+
+    // Reset queue cutoff past the sale & restock timestamps -> queue becomes empty
+    let reset = reset_restock_queue_headless(
+        &state,
+        DEFAULT_STORE_ID.to_string(),
+        Some(reset_cutoff.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(reset.offline_fallback);
+    assert_eq!(reset.cutoff_utc, reset_cutoff);
+
+    let queue_after = get_restock_queue_headless(
+        &state,
+        DEFAULT_STORE_ID.to_string(),
+        today_start,
+    )
+    .await
+    .unwrap();
+    assert_eq!(queue_after.total_pending_qty, 0);
+    assert!(queue_after.items.is_empty());
+
+    // Clearing pinned store resets preference to None
+    let cleared = set_restock_pinned_store_headless(&state, None).unwrap();
+    assert_eq!(cleared.pinned_store_id, None);
 }

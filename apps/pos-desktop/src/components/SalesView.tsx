@@ -17,6 +17,29 @@ import { StockReadout } from './StockReadout';
  */
 export const TEMP_ALLOW_ZERO_STOCK_QUICK_ADD = true;
 
+const PAYMENT_METHODS: PaymentMethod[] = ['cash', 'card', 'transfer', 'voucher'];
+
+function isCaretMovingInsideInput(
+  el: Element | null,
+  key: 'ArrowLeft' | 'ArrowRight',
+): boolean {
+  if (!(el instanceof HTMLInputElement)) return false;
+  const textTypes = new Set(['text', 'search', 'tel', 'url', 'password']);
+  if (!textTypes.has(el.type)) return false;
+  const val = el.value;
+  if (val.length === 0) return false;
+  const start = el.selectionStart;
+  const end = el.selectionEnd;
+  if (start === null || end === null) return false;
+  const spansAll = start === 0 && end === val.length;
+  if (spansAll) return false;
+  if (key === 'ArrowLeft' && start === 0 && end === 0) return false;
+  if (key === 'ArrowRight' && start === val.length && end === val.length) {
+    return false;
+  }
+  return true;
+}
+
 export interface SalesViewProps {
   searchInputRef: React.RefObject<HTMLInputElement | null>;
   cart: CartLine[];
@@ -79,7 +102,11 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const [zeroStockQtyInput, setZeroStockQtyInput] = useState('1');
   const [zeroStockSubmitting, setZeroStockSubmitting] = useState(false);
   const zeroStockInputRef = useRef<HTMLInputElement | null>(null);
+  const amountInputRef = useRef<HTMLInputElement | null>(null);
+  const referenceInputRef = useRef<HTMLInputElement | null>(null);
+  const amountEditedSinceAutoFillRef = useRef(false);
 
+  const totalItemQty = cart.reduce((sum, line) => sum + line.qty, 0);
   const totalCents = cart.reduce(
     (sum, line) => sum + line.qty * line.unitPriceCents,
     0,
@@ -112,8 +139,20 @@ export const SalesView: React.FC<SalesViewProps> = ({
       setPaymentLegs([]);
       setReferenceInput('');
       setAmountInput((totalCents / 100).toFixed(2));
+      amountEditedSinceAutoFillRef.current = false;
     }
   }, [checkoutOpen, totalCents]);
+
+  useEffect(() => {
+    if (!checkoutOpen) return;
+    if (payMethod === 'card' || payMethod === 'voucher') {
+      referenceInputRef.current?.focus();
+      referenceInputRef.current?.select();
+    } else {
+      amountInputRef.current?.focus();
+      amountInputRef.current?.select();
+    }
+  }, [checkoutOpen, payMethod]);
 
   useEffect(() => {
     if (zeroStockProduct) {
@@ -225,7 +264,66 @@ export const SalesView: React.FC<SalesViewProps> = ({
     if (nextMethod === 'card' || nextMethod === 'voucher') {
       setAmountInput((remainingCents / 100).toFixed(2));
     }
+    amountEditedSinceAutoFillRef.current = false;
   }
+
+  useEffect(() => {
+    if (!checkoutOpen) return;
+
+    function handleModalKeyDown(e: KeyboardEvent) {
+      const active = document.activeElement;
+
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        if (isCaretMovingInsideInput(active, e.key)) {
+          return;
+        }
+        e.preventDefault();
+        const currentIdx = PAYMENT_METHODS.indexOf(payMethod);
+        const step = e.key === 'ArrowRight' ? 1 : -1;
+        const nextIdx =
+          (currentIdx + step + PAYMENT_METHODS.length) % PAYMENT_METHODS.length;
+        handleMethodChange(PAYMENT_METHODS[nextIdx]);
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      const isAmountTarget = payMethod === 'cash' || payMethod === 'transfer';
+      const neitherFocused =
+        active !== amountInputRef.current &&
+        active !== referenceInputRef.current;
+
+      if (!neitherFocused) return;
+      if (
+        active instanceof HTMLInputElement &&
+        ['text', 'number', 'password', 'search', 'tel', 'url'].includes(
+          active.type,
+        )
+      ) {
+        return;
+      }
+
+      if (isAmountTarget && /^[0-9.]$/.test(e.key)) {
+        e.preventDefault();
+        amountInputRef.current?.focus();
+        if (!amountEditedSinceAutoFillRef.current) {
+          amountEditedSinceAutoFillRef.current = true;
+          setAmountInput(e.key === '.' ? '0.' : e.key);
+        } else if (e.key !== '.' || !amountInput.includes('.')) {
+          setAmountInput((prev) => `${prev}${e.key}`);
+        }
+      } else if (!isAmountTarget && /^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        referenceInputRef.current?.focus();
+        setReferenceInput((prev) => `${prev}${e.key}`);
+      }
+    }
+
+    window.addEventListener('keydown', handleModalKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleModalKeyDown);
+    };
+  }, [checkoutOpen, payMethod, remainingCents, amountInput]);
 
   function handleAddPaymentLeg() {
     if (remainingCents <= 0) {
@@ -263,6 +361,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
     setPaymentLegs(nextLegs);
     setReferenceInput('');
     setAmountInput((nextRemaining / 100).toFixed(2));
+    amountEditedSinceAutoFillRef.current = false;
   }
 
   function handleRemovePaymentLeg(idx: number) {
@@ -273,6 +372,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
     );
     setPaymentLegs(nextLegs);
     setAmountInput((nextRemaining / 100).toFixed(2));
+    amountEditedSinceAutoFillRef.current = false;
   }
 
   const paidCents = parsePesosToCents(amountInput);
@@ -562,7 +662,10 @@ export const SalesView: React.FC<SalesViewProps> = ({
           <div
             style={{ fontSize: 12, color: 'var(--text-muted)', fontWeight: 600 }}
           >
-            TOTAL A PAGAR
+            TOTAL A PAGAR{' '}
+            <span data-testid="sales-total-qty">
+              ({totalItemQty} {totalItemQty === 1 ? 'artículo' : 'artículos'})
+            </span>
           </div>
           <div className="sales-total-amount" data-testid="sales-total">
             {formatCents(totalCents)}
@@ -613,6 +716,12 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   <div className="kpi-label">Total a cobrar</div>
                   <div className="kpi-value" style={{ color: 'var(--accent-blue)' }}>
                     {formatCents(totalCents)}
+                  </div>
+                  <div
+                    data-testid="checkout-total-qty"
+                    style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}
+                  >
+                    {totalItemQty} {totalItemQty === 1 ? 'artículo' : 'artículos'}
                   </div>
                 </div>
                 <div className="kpi-card">
@@ -683,10 +792,14 @@ export const SalesView: React.FC<SalesViewProps> = ({
                 <div className="row">
                   <input
                     id="checkout-amount"
+                    ref={amountInputRef}
                     type="text"
                     style={{ flex: 1 }}
                     value={amountInput}
-                    onChange={(e) => setAmountInput(e.target.value)}
+                    onChange={(e) => {
+                      amountEditedSinceAutoFillRef.current = true;
+                      setAmountInput(e.target.value);
+                    }}
                   />
                   <button
                     type="button"
@@ -706,6 +819,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   </label>
                   <input
                     id="checkout-reference"
+                    ref={referenceInputRef}
                     type="text"
                     value={referenceInput}
                     onChange={(e) => setReferenceInput(e.target.value)}

@@ -253,6 +253,7 @@ input[type='text'],
 input[type='number'],
 input[type='password'],
 input[type='date'],
+input[type='week'],
 select,
 textarea {
   border: 1px solid var(--border-strong);
@@ -600,4 +601,73 @@ table.pos-table td.cant-col {
   font-family: monospace;
   font-size: 11px;
   font-weight: 700;
+}
+
+/* Inventory Master Sub-tabs, Badges & Report KPIs */
+.subtabs-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  padding: 6px 8px;
+}
+
+.subtab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  padding: 5px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.subtab-btn:hover {
+  background: var(--bg-btn-hover);
+}
+
+.subtab-btn.active {
+  background: var(--accent-blue);
+  border-color: var(--accent-blue-hover);
+  color: var(--text-on-dark);
+}
+
+.subtab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--accent-amber);
+  color: var(--text-on-dark);
+}
+
+.subtab-btn.active .subtab-badge {
+  background: var(--bg-panel);
+  color: var(--accent-blue);
+}
+
+.notice-warning {
+  background: var(--bg-warning);
+  border: 1px solid var(--border-warning);
+  color: var(--text-warning);
+  padding: 7px 10px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
 }

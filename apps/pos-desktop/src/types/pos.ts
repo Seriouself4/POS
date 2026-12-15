@@ -241,3 +241,79 @@ export interface CartLine {
   qty: number;
   unitPriceCents: number;
 }
+
+export type SalesGroupBy =
+  | 'category'
+  | 'product_color'
+  | 'product_color_size'
+  | 'sku_detail';
+
+export type SalesPeriodType = 'day' | 'week' | 'month' | 'year';
+
+export interface SalesReportRowDto {
+  groupKey: string;
+  label: string;
+  category: string | null;
+  productName: string | null;
+  color: string | null;
+  size: string | null;
+  barcode: string | null;
+  sku: string | null;
+  netQty: number;
+  netRevenueCents: number;
+}
+
+export interface SalesReportResponseDto {
+  startUtc: string;
+  endUtc: string;
+  storeId: string | null;
+  storeName: string;
+  groupBy: SalesGroupBy;
+  totalNetQty: number;
+  totalNetRevenueCents: number;
+  offlineFallback: boolean;
+  offlineNotice: string | null;
+  rows: SalesReportRowDto[];
+}
+
+export interface RestockQueueItemDto {
+  productId: string;
+  barcode: string;
+  sku: string;
+  name: string;
+  category: string;
+  color: string;
+  size: string;
+  netSoldQty: number;
+  masterRestockedQty: number;
+  pendingQty: number;
+  currentStockQty: number;
+}
+
+export interface RestockQueueResponseDto {
+  storeId: string;
+  storeName: string;
+  cutoffUtc: string;
+  refreshedAtUtc: string;
+  totalPendingQty: number;
+  offlineFallback: boolean;
+  offlineNotice: string | null;
+  items: RestockQueueItemDto[];
+}
+
+export interface ResetRestockQueueResponseDto {
+  storeId: string;
+  cutoffUtc: string;
+  offlineFallback: boolean;
+  offlineNotice: string | null;
+}
+
+export interface RestockPreferencesDto {
+  pinnedStoreId: string | null;
+}
+
+export interface CsvExportResultDto {
+  filename: string;
+  savedPath: string;
+  csvContent: string;
+}

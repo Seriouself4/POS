@@ -134,7 +134,7 @@ function Resolve-StoreFdb {
 
 function Copy-FirebirdRuntimeFiles {
     param([string]$SourceDir, [string]$TargetDir)
-    $rootFiles = @("fbembed.dll", "gbak.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg")
+    $rootFiles = @("fbembed.dll", "gbak.exe", "isql.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg")
     foreach ($f in $rootFiles) {
         $src = Join-Path $SourceDir $f
         if (Test-Path -LiteralPath $src -PathType Leaf) {
@@ -395,11 +395,14 @@ try {
     $transcriptStarted = $false
 }
 
+$prevPosFbWin32Dir = $env:POS_FB_WIN32_DIR
+$hasPrevPosFbWin32Dir = Test-Path Env:POS_FB_WIN32_DIR
 try {
     Write-Host "=== Preparación de Migración de Producción (3 Tiendas) ===" -ForegroundColor Cyan
 
     $migratorExe = Resolve-Migrator -ExplicitPath $MigratorPath -BaseWorkDir $WorkDir
     $migratorDir = Split-Path -Parent $migratorExe
+    $env:POS_FB_WIN32_DIR = $migratorDir
     $kitRoot = Get-ProductionKitRoot
 
     $fdbSources = @{
@@ -522,6 +525,11 @@ try {
     Write-Host ""
     Write-Host "Migración de 3 tiendas y paquetes USB completados." -ForegroundColor Green
 } finally {
+    if ($hasPrevPosFbWin32Dir) {
+        $env:POS_FB_WIN32_DIR = $prevPosFbWin32Dir
+    } else {
+        Remove-Item Env:POS_FB_WIN32_DIR -ErrorAction SilentlyContinue
+    }
     if ($transcriptStarted) {
         try { Stop-Transcript | Out-Null } catch {}
     }

@@ -14,6 +14,9 @@ use pos_core::domain::inventory::{
     converge_inventory_deltas, should_apply_price_lww, StoreRole, TEMP_ZERO_STOCK_REASON,
 };
 use pos_core::money::Money;
+use pos_core::reports::{
+    ResetRestockQueueResponseDto, RestockQueueResponseDto, SalesGroupBy, SalesReportResponseDto,
+};
 use pos_core::sync::protocol::{
     MixedPaymentPayload, PriceUpdatePayload, ProductUpsertPayload, PullEventsResponse,
     PushEventStatus, PushEventsRequest, PushEventsResponse, SaleCompletedPayload, SaleLinePayload,
@@ -1251,5 +1254,939 @@ async fn encrypted_backup_verify_rotate_and_restore() {
 
     restored_pool.close().await;
     drop_database_by_name(&db.admin_url, &restore_db_name).await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn test_admin_reports_rejects_satellite_token() {
+    let db = TestDb::create().await;
+    let admin_token = "master-admin-secret";
+    let state = AppState::new(db.pool.clone()).with_admin_token(admin_token);
+    let server = spawn_server(state).await;
+    let client = reqwest::Client::new();
+
+    let sat_store_id = Uuid::new_v4();
+    let sat_token = "satellite-store-token";
+    register_store(
+        &client,
+        &server.base_url,
+        admin_token,
+        sat_store_id,
+        "SUC1",
+        "Sucursal Centro",
+        StoreRole::Satellite,
+        sat_token,
+    )
+    .await;
+
+    let start = "2026-12-01T00:00:00Z";
+    let end = "2026-12-31T00:00:00Z";
+
+    let sales_resp = client
+        .get(format!(
+            "{}/api/v1/admin/reports/sales?start_utc={start}&end_utc={end}&group_by=category",
+            server.base_url
+        ))
+        .bearer_auth(sat_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sales_resp.status(), StatusCode::FORBIDDEN);
+
+    let queue_resp = client
+        .get(format!(
+            "{}/api/v1/admin/reports/restock-queue?store_id={sat_store_id}&today_start_utc={start}",
+            server.base_url
+        ))
+        .bearer_auth(sat_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(queue_resp.status(), StatusCode::FORBIDDEN);
+
+    let reset_resp = client
+        .post(format!(
+            "{}/api/v1/admin/reports/restock-queue/reset",
+            server.base_url
+        ))
+        .bearer_auth(sat_token)
+        .json(&serde_json::json!({
+            "storeId": sat_store_id,
+            "cutoffUtc": end,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.status(), StatusCode::FORBIDDEN);
+
+    db.drop_db().await;
+}
+
+async fn insert_test_department(pool: &PgPool, id: Uuid, name: &str, ts: DateTime<Utc>) {
+    sqlx::query("INSERT INTO departments (id, name, updated_at) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(name)
+        .bind(ts)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_test_product(
+    pool: &PgPool,
+    id: Uuid,
+    barcode: &str,
+    sku: &str,
+    name: &str,
+    department_id: Option<Uuid>,
+    color: Option<&str>,
+    size: Option<&str>,
+    price_cents: i64,
+    store_id: Uuid,
+    ts: DateTime<Utc>,
+) {
+    sqlx::query(
+        "INSERT INTO products (
+            id, barcode, sku, name, department_id, color, size,
+            cost_cents, price_cents, wholesale_cents, wholesale_min_qty,
+            tracks_inventory, min_stock, price_updated_at, price_updated_by_store_id, is_active
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $8, 1, TRUE, 0, $9, $10, TRUE)",
+    )
+    .bind(id)
+    .bind(barcode)
+    .bind(sku)
+    .bind(name)
+    .bind(department_id)
+    .bind(color)
+    .bind(size)
+    .bind(price_cents)
+    .bind(ts)
+    .bind(store_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_test_ticket(
+    pool: &PgPool,
+    ticket_id: Uuid,
+    store_id: Uuid,
+    ticket_number: &str,
+    status: &str,
+    is_readonly_archive: bool,
+    sold_at: DateTime<Utc>,
+    items: &[(Uuid, &str, &str, i64, i64)],
+) {
+    let total_cents: i64 = items.iter().map(|i| i.3 * i.4).sum();
+    sqlx::query(
+        "INSERT INTO sales_tickets (
+            id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents,
+            status, is_readonly_archive, sold_at
+         ) VALUES ($1, $2, $3, $4, 0, $4, $5, $6, $7)",
+    )
+    .bind(ticket_id)
+    .bind(store_id)
+    .bind(ticket_number)
+    .bind(total_cents)
+    .bind(status)
+    .bind(is_readonly_archive)
+    .bind(sold_at)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    for (product_id, barcode, name, qty, unit_price_cents) in items {
+        sqlx::query(
+            "INSERT INTO sales_ticket_items (
+                id, ticket_id, product_id, barcode_snapshot, product_name_snapshot,
+                quantity, unit_price_cents, discount_cents, line_total_cents, used_wholesale
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, FALSE)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(ticket_id)
+        .bind(product_id)
+        .bind(barcode)
+        .bind(name)
+        .bind(qty)
+        .bind(unit_price_cents)
+        .bind(qty * unit_price_cents)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_test_layaway(
+    pool: &PgPool,
+    layaway_id: Uuid,
+    store_id: Uuid,
+    status: &str,
+    opened_at: DateTime<Utc>,
+    paid_at: Option<DateTime<Utc>>,
+    items: &[(Uuid, &str, &str, i64, i64)],
+) {
+    let total_cents: i64 = items.iter().map(|i| i.3 * i.4).sum();
+    let (paid_cents, remaining_cents) = if status == "paid" {
+        (total_cents, 0)
+    } else {
+        (0, total_cents)
+    };
+    sqlx::query(
+        "INSERT INTO layaways (
+            id, store_id, client_name_snapshot, status, total_cents, paid_cents,
+            remaining_cents, opened_at, paid_at
+         ) VALUES ($1, $2, 'Cliente Prueba', $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(layaway_id)
+    .bind(store_id)
+    .bind(status)
+    .bind(total_cents)
+    .bind(paid_cents)
+    .bind(remaining_cents)
+    .bind(opened_at)
+    .bind(paid_at)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    for (product_id, barcode, name, qty, unit_price_cents) in items {
+        sqlx::query(
+            "INSERT INTO layaway_items (
+                id, layaway_id, product_id, barcode_snapshot, product_name_snapshot,
+                quantity, unit_price_cents, line_total_cents
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(layaway_id)
+        .bind(product_id)
+        .bind(barcode)
+        .bind(name)
+        .bind(qty)
+        .bind(unit_price_cents)
+        .bind(qty * unit_price_cents)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_admin_sales_report_periods_net_math_and_groupings() {
+    let db = TestDb::create().await;
+    let admin_token = "master-admin-secret";
+    let state = AppState::new(db.pool.clone()).with_admin_token(admin_token);
+    let server = spawn_server(state).await;
+    let client = reqwest::Client::new();
+
+    let master_id = Uuid::new_v4();
+    let sat_id = Uuid::new_v4();
+    register_store(
+        &client,
+        &server.base_url,
+        admin_token,
+        master_id,
+        "MTR",
+        "Matriz",
+        StoreRole::Master,
+        "mtr-token",
+    )
+    .await;
+    register_store(
+        &client,
+        &server.base_url,
+        admin_token,
+        sat_id,
+        "SUC2",
+        "Sucursal Norte",
+        StoreRole::Satellite,
+        "sat-token",
+    )
+    .await;
+
+    let t_2025_april = DateTime::parse_from_rfc3339("2025-04-15T16:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t_2026_dec_10 = DateTime::parse_from_rfc3339("2026-12-10T14:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t_2026_dec_14 = DateTime::parse_from_rfc3339("2026-12-14T15:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t_2026_dec_15 = DateTime::parse_from_rfc3339("2026-12-15T18:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let dept_cab = Uuid::new_v4();
+    let dept_dam = Uuid::new_v4();
+    insert_test_department(&db.pool, dept_cab, "Caballeros", t_2026_dec_10).await;
+    insert_test_department(&db.pool, dept_dam, "Damas", t_2026_dec_10).await;
+
+    // Structured product (size = "32") + legacy blank-size product ("Jeans Clásico - 30", size = None) + Damas product
+    let prod_jeans_32 = Uuid::new_v4();
+    let prod_jeans_30_legacy = Uuid::new_v4();
+    let prod_blusa_ch = Uuid::new_v4();
+
+    insert_test_product(
+        &db.pool,
+        prod_jeans_32,
+        "7501001",
+        "SKU-J32",
+        "Jeans Clásico",
+        Some(dept_cab),
+        Some("Azul"),
+        Some("32"),
+        50_000,
+        master_id,
+        t_2025_april,
+    )
+    .await;
+    insert_test_product(
+        &db.pool,
+        prod_jeans_30_legacy,
+        "7501002",
+        "SKU-J30",
+        "Jeans Clásico - 30",
+        Some(dept_cab),
+        Some("Azul"),
+        None,
+        50_000,
+        master_id,
+        t_2025_april,
+    )
+    .await;
+    insert_test_product(
+        &db.pool,
+        prod_blusa_ch,
+        "7502001",
+        "SKU-BL1",
+        "Blusa Floral CH",
+        Some(dept_dam),
+        Some("Rojo"),
+        None,
+        30_000,
+        master_id,
+        t_2025_april,
+    )
+    .await;
+
+    // 1. Prior-year April 2025 archive ticket at Matriz: 4x Jeans 32 ($200,000 cents)
+    insert_test_ticket(
+        &db.pool,
+        Uuid::new_v4(),
+        master_id,
+        "ARC-2025-1",
+        "completed",
+        true,
+        t_2025_april,
+        &[(prod_jeans_32, "7501001", "Jeans Clásico", 4, 50_000)],
+    )
+    .await;
+
+    // 2. Dec 10, 2026 at Matriz: 2x Jeans 30 legacy ($100,000) + voided ticket (must be excluded)
+    insert_test_ticket(
+        &db.pool,
+        Uuid::new_v4(),
+        master_id,
+        "M-100",
+        "completed",
+        false,
+        t_2026_dec_10,
+        &[(prod_jeans_30_legacy, "7501002", "Jeans Clásico - 30", 2, 50_000)],
+    )
+    .await;
+    insert_test_ticket(
+        &db.pool,
+        Uuid::new_v4(),
+        master_id,
+        "M-VOID",
+        "voided",
+        false,
+        t_2026_dec_10,
+        &[(prod_blusa_ch, "7502001", "Blusa Floral CH", 10, 30_000)],
+    )
+    .await;
+
+    // 3. Dec 14, 2026 at Sucursal Norte: Paid layaway (2x Blusa = $60,000), plus Open and Cancelled (must be excluded)
+    insert_test_layaway(
+        &db.pool,
+        Uuid::new_v4(),
+        sat_id,
+        "paid",
+        t_2026_dec_10,
+        Some(t_2026_dec_14),
+        &[(prod_blusa_ch, "7502001", "Blusa Floral CH", 2, 30_000)],
+    )
+    .await;
+    insert_test_layaway(
+        &db.pool,
+        Uuid::new_v4(),
+        sat_id,
+        "open",
+        t_2026_dec_14,
+        None,
+        &[(prod_blusa_ch, "7502001", "Blusa Floral CH", 5, 30_000)],
+    )
+    .await;
+    insert_test_layaway(
+        &db.pool,
+        Uuid::new_v4(),
+        sat_id,
+        "cancelled",
+        t_2026_dec_14,
+        None,
+        &[(prod_blusa_ch, "7502001", "Blusa Floral CH", 3, 30_000)],
+    )
+    .await;
+
+    // 4. Dec 15, 2026 at Matriz:
+    //    - Live sale: 3x Jeans 32 ($150,000)
+    //    - Exchange WITH new_ticket_id (ticket has 1x Jeans 32 ($50,000) + exchange_out -1): must NOT double-count Jeans 32; returns 1x Blusa (-$30,000)
+    //    - Exchange WITHOUT new_ticket_id: returns 1x Jeans 30 (-$50,000), gives out 1x Blusa (+$30,000) via exchange_out
+    insert_test_ticket(
+        &db.pool,
+        Uuid::new_v4(),
+        master_id,
+        "M-200",
+        "completed",
+        false,
+        t_2026_dec_15,
+        &[(prod_jeans_32, "7501001", "Jeans Clásico", 3, 50_000)],
+    )
+    .await;
+
+    let ex1_new_ticket_id = Uuid::new_v4();
+    insert_test_ticket(
+        &db.pool,
+        ex1_new_ticket_id,
+        master_id,
+        "M-201-EX",
+        "completed",
+        false,
+        t_2026_dec_15,
+        &[(prod_jeans_32, "7501001", "Jeans Clásico", 1, 50_000)],
+    )
+    .await;
+    let ex1_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO exchanges (
+            id, store_id, new_ticket_id, returned_total_cents, replacement_total_cents,
+            settlement_type, difference_cents, created_at
+         ) VALUES ($1, $2, $3, 30000, 50000, 'charge_diff', 20000, $4)",
+    )
+    .bind(ex1_id)
+    .bind(master_id)
+    .bind(ex1_new_ticket_id)
+    .bind(t_2026_dec_15)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO exchange_returned_items (
+            id, exchange_id, product_id, barcode_snapshot, product_name_snapshot,
+            quantity, unit_price_cents, line_total_cents
+         ) VALUES ($1, $2, $3, '7502001', 'Blusa Floral CH', 1, 30000, 30000)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(ex1_id)
+    .bind(prod_blusa_ch)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO inventory_movements (
+            id, event_id, store_id, product_id, delta, reason, reference_id,
+            authorized_by_store_id, created_at
+         ) VALUES ($1, $2, $3, $4, -1, 'exchange_out', $5, $3, $6)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(master_id)
+    .bind(prod_jeans_32)
+    .bind(ex1_id)
+    .bind(t_2026_dec_15)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let ex2_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO exchanges (
+            id, store_id, new_ticket_id, returned_total_cents, replacement_total_cents,
+            settlement_type, difference_cents, created_at
+         ) VALUES ($1, $2, NULL, 50000, 30000, 'even_waived_credit', 0, $3)",
+    )
+    .bind(ex2_id)
+    .bind(master_id)
+    .bind(t_2026_dec_15)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO exchange_returned_items (
+            id, exchange_id, product_id, barcode_snapshot, product_name_snapshot,
+            quantity, unit_price_cents, line_total_cents
+         ) VALUES ($1, $2, $3, '7501002', 'Jeans Clásico - 30', 1, 50000, 50000)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(ex2_id)
+    .bind(prod_jeans_30_legacy)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO inventory_movements (
+            id, event_id, store_id, product_id, delta, reason, reference_id,
+            authorized_by_store_id, created_at
+         ) VALUES ($1, $2, $3, $4, -1, 'exchange_out', $5, $3, $6)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(master_id)
+    .bind(prod_blusa_ch)
+    .bind(ex2_id)
+    .bind(t_2026_dec_15)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Validation checks: 400 on end_utc <= start_utc, 404 on unknown store_id
+    let bad_range = client
+        .get(format!(
+            "{}/api/v1/admin/reports/sales?start_utc=2026-12-15T00:00:00Z&end_utc=2026-12-15T00:00:00Z&group_by=category",
+            server.base_url
+        ))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_range.status(), StatusCode::BAD_REQUEST);
+
+    let unknown_store = client
+        .get(format!(
+            "{}/api/v1/admin/reports/sales?start_utc=2026-12-15T00:00:00Z&end_utc=2026-12-16T00:00:00Z&store_id={}&group_by=category",
+            server.base_url,
+            Uuid::new_v4()
+        ))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_store.status(), StatusCode::NOT_FOUND);
+
+    // A) Prior-year April 2025 Month query (All stores) -> archived ticket included!
+    let april_resp: SalesReportResponseDto = client
+        .get(format!(
+            "{}/api/v1/admin/reports/sales?start_utc=2025-04-01T00:00:00Z&end_utc=2025-05-01T00:00:00Z&group_by=category",
+            server.base_url
+        ))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(april_resp.store_name, "Todas las sucursales");
+    assert_eq!(april_resp.total_net_qty, 4);
+    assert_eq!(april_resp.total_net_revenue_cents, 200_000);
+    assert_eq!(april_resp.rows[0].label, "Caballeros");
+
+    // B) Day period (Dec 15, 2026, All stores, SkuDetail):
+    //    - Jeans 32: +3 (M-200) + 1 (M-201-EX, no double-count!) = +4 ($200,000)
+    //    - Jeans 30: -1 (-$50,000)
+    //    - Blusa CH: -1 (ex1 return) + 1 (ex2 out) = 0 ($0) -> filtered out!
+    let day_resp: SalesReportResponseDto = client
+        .get(format!(
+            "{}/api/v1/admin/reports/sales?start_utc=2026-12-15T00:00:00Z&end_utc=2026-12-16T00:00:00Z&group_by=sku_detail",
+            server.base_url
+        ))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(day_resp.total_net_qty, 3);
+    assert_eq!(day_resp.total_net_revenue_cents, 150_000);
+    assert_eq!(day_resp.rows.len(), 2);
+    assert_eq!(day_resp.rows[0].sku.as_deref(), Some("SKU-J32"));
+    assert_eq!(day_resp.rows[0].net_qty, 4);
+    assert_eq!(day_resp.rows[1].sku.as_deref(), Some("SKU-J30"));
+    assert_eq!(day_resp.rows[1].size.as_deref(), Some("30"));
+    assert_eq!(day_resp.rows[1].net_qty, -1);
+
+    // C) Week period (Dec 14..Dec 21, 2026, All stores, Category):
+    //    - Caballeros: +3 (Jeans 32: +4, Jeans 30: -1) = $150,000
+    //    - Damas: +2 (paid layaway at Sucursal Norte; ex1 -1 and ex2 +1 cancel) = $60,000
+    let week_resp: SalesReportResponseDto = client
+        .get(format!(
+            "{}/api/v1/admin/reports/sales?start_utc=2026-12-14T00:00:00Z&end_utc=2026-12-21T00:00:00Z&group_by=category",
+            server.base_url
+        ))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(week_resp.total_net_qty, 5);
+    assert_eq!(week_resp.total_net_revenue_cents, 210_000);
+    assert_eq!(week_resp.rows.len(), 2);
+    assert_eq!(week_resp.rows[0].label, "Caballeros");
+    assert_eq!(week_resp.rows[0].net_qty, 3);
+    assert_eq!(week_resp.rows[1].label, "Damas");
+    assert_eq!(week_resp.rows[1].net_qty, 2);
+
+    // D) Month period (Dec 2026, All stores, ProductColor):
+    //    - Jeans Clásico - Azul merges Jeans 32 (+4) + Jeans 30 (+2 - 1 = +1) => net 5 ($250,000)
+    //    - Blusa Floral - Rojo => net 2 ($60,000)
+    let month_pc: SalesReportResponseDto = client
+        .get(format!(
+            "{}/api/v1/admin/reports/sales?start_utc=2026-12-01T00:00:00Z&end_utc=2027-01-01T00:00:00Z&group_by=product_color",
+            server.base_url
+        ))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(month_pc.total_net_qty, 7);
+    assert_eq!(month_pc.total_net_revenue_cents, 310_000);
+    assert_eq!(month_pc.rows.len(), 2);
+    assert_eq!(month_pc.rows[0].product_name.as_deref(), Some("Jeans Clásico"));
+    assert_eq!(month_pc.rows[0].color.as_deref(), Some("Azul"));
+    assert_eq!(month_pc.rows[0].net_qty, 5);
+
+    // E) Year period (2026, single store = Sucursal Norte, ProductColorSize):
+    //    - Only paid layaway 2x Blusa Floral CH ($60,000)
+    let year_sat: SalesReportResponseDto = client
+        .get(format!(
+            "{}/api/v1/admin/reports/sales?start_utc=2026-01-01T00:00:00Z&end_utc=2027-01-01T00:00:00Z&store_id={sat_id}&group_by=product_color_size",
+            server.base_url
+        ))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(year_sat.store_name, "Sucursal Norte");
+    assert_eq!(year_sat.group_by, SalesGroupBy::ProductColorSize);
+    assert_eq!(year_sat.total_net_qty, 2);
+    assert_eq!(year_sat.total_net_revenue_cents, 60_000);
+    assert_eq!(year_sat.rows.len(), 1);
+    assert_eq!(year_sat.rows[0].product_name.as_deref(), Some("Blusa Floral"));
+    assert_eq!(year_sat.rows[0].size.as_deref(), Some("CH"));
+
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn test_admin_restock_queue_deduction_and_cutoff_reset() {
+    let db = TestDb::create().await;
+    let admin_token = "master-admin-secret";
+    let state = AppState::new(db.pool.clone()).with_admin_token(admin_token);
+    let server = spawn_server(state).await;
+    let client = reqwest::Client::new();
+
+    let store_id = Uuid::new_v4();
+    register_store(
+        &client,
+        &server.base_url,
+        admin_token,
+        store_id,
+        "SUC3",
+        "Sucursal Sur",
+        StoreRole::Satellite,
+        "suc3-token",
+    )
+    .await;
+
+    let today_start = DateTime::parse_from_rfc3339("2026-12-15T06:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let before_cutoff = today_start - Duration::hours(2);
+    let t_sale = today_start + Duration::hours(1);
+    let t_layaway = today_start + Duration::hours(2);
+    let t_exchange = today_start + Duration::hours(3);
+    let t_restock = today_start + Duration::hours(4);
+
+    let dept_id = Uuid::new_v4();
+    insert_test_department(&db.pool, dept_id, "Caballeros", today_start).await;
+
+    let prod_a = Uuid::new_v4();
+    let prod_b = Uuid::new_v4();
+    let prod_c = Uuid::new_v4();
+    insert_test_product(
+        &db.pool,
+        prod_a,
+        "7503001",
+        "SKU-A",
+        "Playera Básica M",
+        Some(dept_id),
+        Some("Negro"),
+        None,
+        20_000,
+        store_id,
+        before_cutoff,
+    )
+    .await;
+    insert_test_product(
+        &db.pool,
+        prod_b,
+        "7503002",
+        "SKU-B",
+        "Camisa Oxford",
+        Some(dept_id),
+        Some("Blanco"),
+        Some("G"),
+        45_000,
+        store_id,
+        before_cutoff,
+    )
+    .await;
+    insert_test_product(
+        &db.pool,
+        prod_c,
+        "7503003",
+        "SKU-C",
+        "Pantalón Chino",
+        Some(dept_id),
+        Some("Beige"),
+        Some("32"),
+        60_000,
+        store_id,
+        before_cutoff,
+    )
+    .await;
+
+    // Seed store_inventory quantities
+    for (pid, qty) in [(prod_a, 8_i64), (prod_b, 4_i64), (prod_c, 10_i64)] {
+        sqlx::query(
+            "INSERT INTO store_inventory (store_id, product_id, quantity) VALUES ($1, $2, $3)",
+        )
+        .bind(store_id)
+        .bind(pid)
+        .bind(qty)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    // Sale BEFORE cutoff must be ignored
+    insert_test_ticket(
+        &db.pool,
+        Uuid::new_v4(),
+        store_id,
+        "OLD-1",
+        "completed",
+        false,
+        before_cutoff,
+        &[(prod_c, "7503003", "Pantalón Chino", 5, 60_000)],
+    )
+    .await;
+
+    // After cutoff:
+    // - prod_a: +4 from sales ticket, +1 from exchange_out (no new_ticket_id) => net_sold = 5
+    // - prod_b: +3 from paid layaway => net_sold = 3
+    // - prod_c: +2 from sales ticket, -1 from exchange_returned_items => net_sold = 1
+    insert_test_ticket(
+        &db.pool,
+        Uuid::new_v4(),
+        store_id,
+        "NEW-1",
+        "completed",
+        false,
+        t_sale,
+        &[
+            (prod_a, "7503001", "Playera Básica M", 4, 20_000),
+            (prod_c, "7503003", "Pantalón Chino", 2, 60_000),
+        ],
+    )
+    .await;
+
+    insert_test_layaway(
+        &db.pool,
+        Uuid::new_v4(),
+        store_id,
+        "paid",
+        before_cutoff,
+        Some(t_layaway),
+        &[(prod_b, "7503002", "Camisa Oxford", 3, 45_000)],
+    )
+    .await;
+
+    let ex_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO exchanges (
+            id, store_id, new_ticket_id, returned_total_cents, replacement_total_cents,
+            settlement_type, difference_cents, created_at
+         ) VALUES ($1, $2, NULL, 60000, 20000, 'even_waived_credit', 0, $3)",
+    )
+    .bind(ex_id)
+    .bind(store_id)
+    .bind(t_exchange)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO exchange_returned_items (
+            id, exchange_id, product_id, barcode_snapshot, product_name_snapshot,
+            quantity, unit_price_cents, line_total_cents
+         ) VALUES ($1, $2, $3, '7503003', 'Pantalón Chino', 1, 60000, 60000)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(ex_id)
+    .bind(prod_c)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO inventory_movements (
+            id, event_id, store_id, product_id, delta, reason, reference_id,
+            authorized_by_store_id, created_at
+         ) VALUES ($1, $2, $3, $4, -1, 'exchange_out', $5, $3, $6)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(store_id)
+    .bind(prod_a)
+    .bind(ex_id)
+    .bind(t_exchange)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Master restock adjustments after cutoff:
+    // - prod_a: +2 (partial deduction: 5 - 2 = 3 pending)
+    // - prod_c: +2 (full deduction: (1 - 2).max(0) = 0 -> excluded from queue)
+    sqlx::query(
+        "INSERT INTO inventory_movements (
+            id, event_id, store_id, product_id, delta, reason, authorized_by_store_id, created_at
+         ) VALUES
+         ($1, $2, $3, $4, 2, 'master_adjustment', $3, $5),
+         ($6, $7, $3, $8, 2, 'master_adjustment', $3, $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(store_id)
+    .bind(prod_a)
+    .bind(t_restock)
+    .bind(Uuid::new_v4())
+    .bind(Uuid::new_v4())
+    .bind(prod_c)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let queue_resp: RestockQueueResponseDto = client
+        .get(format!(
+            "{}/api/v1/admin/reports/restock-queue?store_id={store_id}&today_start_utc={}",
+            server.base_url,
+            today_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(queue_resp.store_name, "Sucursal Sur");
+    assert_eq!(queue_resp.total_pending_qty, 6);
+    assert_eq!(queue_resp.items.len(), 2);
+    // Both have pending_qty = 3, sorted by name ASC ("Camisa Oxford" < "Playera Básica M")
+    assert_eq!(queue_resp.items[0].name, "Camisa Oxford");
+    assert_eq!(queue_resp.items[0].net_sold_qty, 3);
+    assert_eq!(queue_resp.items[0].master_restocked_qty, 0);
+    assert_eq!(queue_resp.items[0].pending_qty, 3);
+    assert_eq!(queue_resp.items[0].current_stock_qty, 4);
+
+    assert_eq!(queue_resp.items[1].name, "Playera Básica M");
+    assert_eq!(queue_resp.items[1].size.as_deref(), Some("M"));
+    assert_eq!(queue_resp.items[1].net_sold_qty, 5);
+    assert_eq!(queue_resp.items[1].master_restocked_qty, 2);
+    assert_eq!(queue_resp.items[1].pending_qty, 3);
+    assert_eq!(queue_resp.items[1].current_stock_qty, 8);
+
+    // Reset cutoff to t_restock + 1h -> queue becomes empty
+    let reset_cutoff = t_restock + Duration::hours(1);
+    let reset_resp: ResetRestockQueueResponseDto = client
+        .post(format!(
+            "{}/api/v1/admin/reports/restock-queue/reset",
+            server.base_url
+        ))
+        .bearer_auth(admin_token)
+        .json(&serde_json::json!({
+            "storeId": store_id,
+            "cutoffUtc": reset_cutoff,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.store_id, store_id.to_string());
+
+    let empty_queue: RestockQueueResponseDto = client
+        .get(format!(
+            "{}/api/v1/admin/reports/restock-queue?store_id={store_id}&today_start_utc={}",
+            server.base_url,
+            today_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_queue.total_pending_qty, 0);
+    assert!(empty_queue.items.is_empty());
+
+    // Post-reset sale -> only the new unit appears!
+    let post_reset_sale = reset_cutoff + Duration::minutes(10);
+    insert_test_ticket(
+        &db.pool,
+        Uuid::new_v4(),
+        store_id,
+        "POST-RESET-1",
+        "completed",
+        false,
+        post_reset_sale,
+        &[(prod_c, "7503003", "Pantalón Chino", 1, 60_000)],
+    )
+    .await;
+
+    let post_reset_queue: RestockQueueResponseDto = client
+        .get(format!(
+            "{}/api/v1/admin/reports/restock-queue?store_id={store_id}&today_start_utc={}",
+            server.base_url,
+            today_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        ))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(post_reset_queue.total_pending_qty, 1);
+    assert_eq!(post_reset_queue.items.len(), 1);
+    assert_eq!(post_reset_queue.items[0].sku, "SKU-C");
+    assert_eq!(post_reset_queue.items[0].net_sold_qty, 1);
+    assert_eq!(post_reset_queue.items[0].master_restocked_qty, 0);
+    assert_eq!(post_reset_queue.items[0].pending_qty, 1);
+
     db.drop_db().await;
 }

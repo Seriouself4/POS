@@ -43,6 +43,12 @@ vi.mock('../lib/ipc', () => ({
   cancelLayaway: vi.fn(),
   getCorteSummary: vi.fn(),
   closeCorte: vi.fn(),
+  getSalesReport: vi.fn(),
+  getRestockQueue: vi.fn(),
+  resetRestockQueue: vi.fn(),
+  getRestockPreferences: vi.fn(),
+  setRestockPinnedStore: vi.fn(),
+  exportSalesReportCsv: vi.fn(),
 }));
 
 const mockedIpc = vi.mocked(ipc);
@@ -220,6 +226,45 @@ function setupDefaultMocks(status: StoreStatusDto = MASTER_STATUS) {
     ticketId: 't-1',
   });
   mockedIpc.openCashDrawer.mockResolvedValue({ opened: true });
+  mockedIpc.getSalesReport.mockResolvedValue({
+    startUtc: '2026-12-14T06:00:00Z',
+    endUtc: '2026-12-15T06:00:00Z',
+    storeId: null,
+    storeName: 'Todas las sucursales',
+    groupBy: 'category',
+    totalNetQty: 0,
+    totalNetRevenueCents: 0,
+    offlineFallback: false,
+    offlineNotice: null,
+    rows: [],
+  });
+  mockedIpc.getRestockQueue.mockResolvedValue({
+    storeId: 'suc-sat-1',
+    storeName: 'Sucursal Norte',
+    cutoffUtc: '2026-12-14T06:00:00Z',
+    refreshedAtUtc: '2026-12-14T12:00:00Z',
+    totalPendingQty: 0,
+    offlineFallback: false,
+    offlineNotice: null,
+    items: [],
+  });
+  mockedIpc.resetRestockQueue.mockResolvedValue({
+    storeId: 'suc-sat-1',
+    cutoffUtc: '2026-12-14T15:00:00Z',
+    offlineFallback: false,
+    offlineNotice: null,
+  });
+  mockedIpc.getRestockPreferences.mockResolvedValue({
+    pinnedStoreId: null,
+  });
+  mockedIpc.setRestockPinnedStore.mockResolvedValue({
+    pinnedStoreId: 'suc-sat-1',
+  });
+  mockedIpc.exportSalesReportCsv.mockResolvedValue({
+    filename: 'reporte.csv',
+    savedPath: '/tmp/reporte.csv',
+    csvContent: '',
+  });
 }
 
 describe('POS Desktop App', () => {

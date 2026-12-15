@@ -1,6 +1,30 @@
 # Guía Práctica de Prueba Local Aislada / Local Isolated Test Handbook
 
 > **Idioma / Language:** Bilingüe (**Español / English**) — Paquete **1-ZIP listo para descomprimir (`POS-LocalTest.zip`)** con scripts numerados `.bat` para probar `POS Boutique` en la PC real de la tienda con datos reales migrados de *Abarrotes PDV* y hardware real (escáner, impresora térmica, cajón de dinero), **sin instalar servicios, sin crear carpetas manualmente y sin alterar el sistema actual**.
+>
+> **¿Nuevo en la arquitectura del sistema? / New to how the pieces fit together?** Consulte [`docs/architecture-and-components.md`](./architecture-and-components.md) para una explicación visual en lenguaje sencillo.
+
+---
+
+## Requisitos de la PC de Prueba / Test PC Requirements
+
+### Español — Solo necesita 1 PC con Windows (sin servidor ni nube)
+Para esta prueba local **NO necesita** instalar PostgreSQL, **NO necesita** Tailscale VPN, **NO necesita** `zstd` ni `age`, y **NO necesita** Google Drive. Solo necesita **1 computadora** con lo siguiente:
+- [ ] **1 PC con Windows 10 o Windows 11 (64-bit)** (puede ser la misma PC actual de la tienda o una laptop de prueba).
+- [ ] **`POS-LocalTest.zip`** descargado desde el artefacto `windows-artifacts` de GitHub Actions y descomprimido en `C:\POS-LocalTest\`.
+- [ ] **1 copia exportada de su base legada** (`PDVDATA.FDB`, `.fbk` o `.zip`) de *Abarrotes PDV* / *eleventa*.
+- [ ] **Hardware opcional (recomendado si prueba en tienda):** Impresora térmica ESC/POS (58/80 mm), cajón de dinero y escáner de códigos de barras (si no los conecta, puede probar en modo `MOCK`).
+- [ ] **9 archivos Firebird 2.5.9 Win32** (normalmente ya incluidos en `POS-LocalTest.zip` dentro de `fbembed\` y `fdb-migrator-win32\`):
+  - `fbembed.dll`, `icudt30.dll`, `icuin30.dll`, `icuuc30.dll`, `ib_util.dll`, `firebird.msg`, `intl\fbintl.dll` *(de `Firebird-2.5.9.27139-0_Win32_embed.zip`)*
+  - `gbak.exe`, `isql.exe` *(de `Firebird-2.5.9.27139-0_Win32.zip`, carpeta `bin\`)*
+  - **Ubicación si faltaran:** Coloque los 9 archivos (respetando la subcarpeta `intl\fbintl.dll`) en `C:\POS-LocalTest\fbembed\` y en `C:\POS-LocalTest\fdb-migrator-win32\`.
+
+### English — Only 1 Windows PC Required (No Server, No Cloud)
+For this isolated local test you do **NOT** need PostgreSQL, **NO** Tailscale VPN, **NO** `zstd`/`age`, and **NO** Google Drive. You only need **1 Windows 10/11 (64-bit) PC** with:
+- [ ] **`POS-LocalTest.zip`** extracted to `C:\POS-LocalTest\`.
+- [ ] **1 exported legacy database copy** (`PDVDATA.FDB`, `.fbk`, or `.zip`).
+- [ ] **Optional store hardware:** ESC/POS thermal printer, cash drawer, and barcode scanner (`MOCK` printer mode works if disconnected).
+- [ ] **Exact 9 Firebird 2.5.9 Win32 files** (pre-bundled in `fbembed\` and `fdb-migrator-win32\` when built by CI; if missing, obtain the 7 embedded runtime files from `Firebird-2.5.9.27139-0_Win32_embed.zip` plus `gbak.exe` and `isql.exe` from `Firebird-2.5.9.27139-0_Win32.zip` `bin\`, and place all 9—keeping `intl\fbintl.dll` under `intl\`—into both `C:\POS-LocalTest\fbembed\` and `C:\POS-LocalTest\fdb-migrator-win32\`).
 
 ---
 
@@ -28,18 +52,21 @@ This local test runs as a **100% portable sandbox** inside `C:\POS-LocalTest\` (
 2. Contenido incluido en `C:\POS-LocalTest\`:
 ```text
 C:\POS-LocalTest\
-├── 1-Preparar-Prueba-Local.bat      # Paso 1: copia solo lectura + inspect
+├── 1-Preparar-Prueba-Local.bat      # Paso 1: copia solo lectura + inspect -> CSVs
 ├── 2-Configurar-Hardware-Local.bat  # Paso 2: store-port-wizard --local-only
-├── 3-Aplicar-Datos-Prueba.bat       # Paso 3: aplica plan tras revisar CSVs
-├── 4-Abrir-POS-Prueba.bat           # Paso 4: abre pos-desktop aislado (-ResetDb opcional)
-├── 5-Limpiar-Prueba-Local.bat       # Paso 5: limpia la caja de arena (pide YES)
+├── 3-Iniciar-Prueba-Local.bat       # Paso 3 (arranque): abre pos-desktop aislado (-ResetDb opcional)
+├── 4-Probar-Migracion-FDB.bat       # Paso 1b (apply): aplica plan tras revisar CSVs -> SQLite
+├── 5-Limpiar-Prueba-Local.bat       # Paso final: limpia la caja de arena (pide YES)
+├── run-local-test.bat               # Alias de 3-Iniciar-Prueba-Local.bat (-ResetDb opcional)
 ├── pos-desktop.exe                  # Binario portable x64 de POS Boutique
 ├── installer\                       # Instalador NSIS .exe (solo referencia; no requerido aquí)
 ├── store-port-wizard.exe            # Asistente portable de hardware/perfil
-├── fdb-migrator-win32\              # Migrador Win32 x86 + DLLs Firebird 2.5.9 Win32 Embedded
+├── fdb-migrator-win32\              # Migrador Win32 x86 + 9 archivos Firebird 2.5.9 Win32
 │   ├── fdb-migrator.exe
 │   ├── fbembed.dll                  # Requerido (precargado en fbembed/ si CI lo descargó)
+│   ├── gbak.exe / isql.exe
 │   └── ... (icudt30.dll, icuin30.dll, icuuc30.dll, ib_util.dll, firebird.msg, intl\fbintl.dll)
+├── fbembed\                         # Respaldo de los 9 archivos Firebird 2.5.9 Win32
 ├── tools\local-test\                # Scripts PowerShell subyacentes
 └── local-test-handbook.md           # Esta guía / This handbook
 ```
@@ -90,17 +117,17 @@ Because internal binaries are not EV-signed, Windows SmartScreen may show **"Win
   - **Puerto `COMx` (Serial):** Exclusivo de una app a la vez; cierre temporalmente *Abarrotes PDV* durante la prueba serial si recibe error de puerto ocupado.
 - **English:** Double-click **`2-Configurar-Hardware-Local.bat`** to generate `C:\POS-LocalTest\store-profile.json` and test ESC/POS printer, cash drawer, and barcode scanner. Close *Abarrotes PDV* temporarily only if your scanner/printer uses an exclusive `COMx` serial port.
 
-### Paso 3 — `3-Aplicar-Datos-Prueba.bat` (Exportar SQLite aislada)
-- **Español:** Haga doble clic en **`3-Aplicar-Datos-Prueba.bat`**. Ejecuta `fdb-migrator.exe apply --plan C:\POS-LocalTest\plan --sqlite-only --export-sqlite-dir C:\POS-LocalTest\data` y crea `pos-master.db` + el punto limpio `pos-master.clean.db`.
-- **English:** Double-click **`3-Aplicar-Datos-Prueba.bat`** to apply the reviewed CSVs into `C:\POS-LocalTest\data\pos-master.db` and `pos-master.clean.db`.
+### Paso 3 — `4-Probar-Migracion-FDB.bat` (Aplicar datos revisados a SQLite aislada)
+- **Español:** Haga doble clic en **`4-Probar-Migracion-FDB.bat`** (ejecuta `prepare-local-test.ps1 -Apply`). Invoca `fdb-migrator.exe apply --plan C:\POS-LocalTest\plan --sqlite-only --export-sqlite-dir C:\POS-LocalTest\data` y crea `pos-master.db` + el punto limpio `pos-master.clean.db`.
+- **English:** Double-click **`4-Probar-Migracion-FDB.bat`** (`prepare-local-test.ps1 -Apply`) to apply the reviewed CSVs into `C:\POS-LocalTest\data\pos-master.db` and `pos-master.clean.db`.
 
-### Paso 4 — `4-Abrir-POS-Prueba.bat` e Importar Perfil en `F8 Config`
+### Paso 4 — `3-Iniciar-Prueba-Local.bat` e Importar Perfil en `F8 Config`
 - **Español:**
-  1. Haga doble clic en **`4-Abrir-POS-Prueba.bat`**.
+  1. Haga doble clic en **`3-Iniciar-Prueba-Local.bat`** (ejecuta `run-local-test.ps1` contra `pos-master.db`).
   2. En el primer arranque, la impresora inicia en modo seguro **`MOCK`** (no imprime accidentalmente).
-  3. Presione **`F8`** (**`F8 Config`**) -> **Importar Perfil de Sucursal (1 clic)** -> **Seleccionar `store-profile.json`** y elija `C:\POS-LocalTest\store-profile.json`.
+  3. Presione **`F8`** (**`F8 Config`**) -> **Importar Perfil de Sucursal (1 clic)** -> **Seleccionar `store-profile.json`** y elija `C:\POS-LocalTest\store-profile.json` (si no se cargó automáticamente).
   4. Confirme en **`F8 Config`** que **Rol** muestra **`Master`** y **Servidor Sync** muestra **`No configurado`** (modo offline).
-- **English:** Double-click **`4-Abrir-POS-Prueba.bat`**, press **`F8`** (**`F8 Config`**) -> **Importar Perfil de Sucursal (1 clic)** -> select `C:\POS-LocalTest\store-profile.json`, and verify `Master` role and offline status (`No configurado`).
+- **English:** Double-click **`3-Iniciar-Prueba-Local.bat`** (`run-local-test.ps1`), press **`F8`** (**`F8 Config`**) -> **Importar Perfil de Sucursal (1 clic)** -> select `C:\POS-LocalTest\store-profile.json`, and verify `Master` role and offline status (`No configurado`).
 
 ---
 
@@ -125,8 +152,9 @@ Atajos exactos en `POS Boutique` (`App.tsx` / `usePosHotkeys.ts`):
 
 - **Reiniciar la base limpia entre pruebas / Reset DB between test runs:**
   ```powershell
-  .\tools\local-test\run-local-test.bat -ResetDb
+  .\3-Iniciar-Prueba-Local.bat -ResetDb
   ```
+  *(O usando el alias `.\tools\local-test\run-local-test.bat -ResetDb`.)*
 - **Limpiar caja de arena al terminar / Clean up sandbox when finished:**
   Haga doble clic en **`5-Limpiar-Prueba-Local.bat`** (pedirá escribir `YES` en mayúsculas y confirmará que `%APPDATA%` y *Abarrotes PDV* nunca fueron modificados).
 - **Siguiente paso hacia producción (3 sucursales) / Production cutover:**

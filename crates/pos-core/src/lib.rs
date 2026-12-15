@@ -6,6 +6,7 @@ pub mod domain;
 pub mod escpos;
 pub mod money;
 pub mod profile;
+pub mod reports;
 pub mod sync;
 
 pub use money::Money;

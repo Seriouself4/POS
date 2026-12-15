@@ -171,7 +171,7 @@ function Copy-FirebirdRuntimeFiles {
         [string]$TargetDir
     )
 
-    $rootFiles = @("fbembed.dll", "gbak.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg")
+    $rootFiles = @("fbembed.dll", "gbak.exe", "isql.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg")
     foreach ($f in $rootFiles) {
         $src = Join-Path $SourceDir $f
         if (Test-Path -LiteralPath $src -PathType Leaf) {
@@ -346,7 +346,7 @@ Copie fdb-migrator.exe en '$BaseWorkDir\fdb-migrator-win32\' o pase -MigratorPat
     $fbembedDir = Join-Path $BaseWorkDir "fbembed"
     Ensure-FirebirdWin32Dlls -MigratorDir $migratorDir -FbembedDir $fbembedDir
 
-    $recommended = @("gbak.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg", "intl\fbintl.dll")
+    $recommended = @("gbak.exe", "isql.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg", "intl\fbintl.dll")
     $missingOptional = @()
     foreach ($rel in $recommended) {
         if (-not (Test-Path -LiteralPath (Join-Path $migratorDir $rel))) {
@@ -488,11 +488,14 @@ try {
     $transcriptStarted = $false
 }
 
+$prevPosFbWin32Dir = $env:POS_FB_WIN32_DIR
+$hasPrevPosFbWin32Dir = Test-Path Env:POS_FB_WIN32_DIR
 try {
     Write-Host "=== Preparación de Prueba Local Aislada ($WorkDir) ===" -ForegroundColor Cyan
 
     $migratorExe = Resolve-Migrator -ExplicitPath $MigratorPath -BaseWorkDir $WorkDir
     $migratorDir = Split-Path -Parent $migratorExe
+    $env:POS_FB_WIN32_DIR = $migratorDir
 
     $resolvedSource = Resolve-SourceFdb -ExplicitPath $SourceFdb -BaseWorkDir $WorkDir
     Write-Host "Origen legado (solo lectura, NO se modificará): $resolvedSource"
@@ -555,6 +558,11 @@ try {
         Write-Host "Cuando termine de revisar los CSV en '$planDir', ejecute 4-Probar-Migracion-FDB.bat (o prepare-local-test.ps1 -Apply) para generar pos-master.db." -ForegroundColor Cyan
     }
 } finally {
+    if ($hasPrevPosFbWin32Dir) {
+        $env:POS_FB_WIN32_DIR = $prevPosFbWin32Dir
+    } else {
+        Remove-Item Env:POS_FB_WIN32_DIR -ErrorAction SilentlyContinue
+    }
     if ($transcriptStarted) {
         try { Stop-Transcript | Out-Null } catch {}
     }

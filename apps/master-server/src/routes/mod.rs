@@ -11,6 +11,7 @@ use sqlx::PgPool;
 use crate::backup::BackupConfig;
 
 pub mod admin;
+pub mod reports;
 pub mod sync;
 pub mod updater;
 
@@ -81,6 +82,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/admin/inventory/{store_id}", get(admin::get_store_inventory))
         .route("/api/v1/admin/backup", post(admin::trigger_backup))
         .route("/api/v1/admin/backup/run", post(admin::trigger_backup))
+        .route("/api/v1/admin/reports/sales", get(reports::get_sales_report))
+        .route(
+            "/api/v1/admin/reports/restock-queue",
+            get(reports::get_restock_queue),
+        )
+        .route(
+            "/api/v1/admin/reports/restock-queue/reset",
+            post(reports::reset_restock_queue),
+        )
         .route(
             "/api/v1/updates/{target}/{arch}/{current_version}",
             get(updater::check_update),

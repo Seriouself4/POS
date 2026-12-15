@@ -97,6 +97,12 @@ pub fn run() {
             commands::layaways::cancel_layaway,
             commands::corte::get_corte_summary,
             commands::corte::close_corte,
+            commands::reports::get_sales_report,
+            commands::reports::get_restock_queue,
+            commands::reports::reset_restock_queue,
+            commands::reports::get_restock_preferences,
+            commands::reports::set_restock_pinned_store,
+            commands::reports::export_sales_report_csv,
         ])
         .run(tauri::generate_context!())
         .expect("error while running pos-desktop tauri application");

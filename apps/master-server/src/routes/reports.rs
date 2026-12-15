@@ -1,0 +1,509 @@
+//! Master-only admin reporting & live restock ("Por surtir") endpoints.
+
+use std::collections::HashMap;
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use chrono::{DateTime, Utc};
+use pos_core::reports::{
+    aggregate_sales_lines, split_legacy_name_and_size, RawSaleLine, ResetRestockQueueResponseDto,
+    RestockQueueItemDto, RestockQueueResponseDto, SalesGroupBy, SalesReportResponseDto,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::auth::AdminPrincipal;
+use crate::routes::admin::AdminError;
+use crate::routes::AppState;
+
+const RESTOCK_CUTOFF_SETTING_KEY: &str = "restock_cutoff_utc";
+
+fn internal_error(context: &str, err: impl std::fmt::Display) -> AdminError {
+    AdminError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: format!("{context}: {err}"),
+    }
+}
+
+fn trim_non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+async fn resolve_store_name(state: &AppState, store_id: Uuid) -> Result<String, AdminError> {
+    let row = sqlx::query("SELECT name FROM stores WHERE id = $1")
+        .bind(store_id)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|e| internal_error("lookup store failed", e))?;
+
+    match row {
+        Some(r) => r
+            .try_get::<String, _>("name")
+            .map_err(|e| internal_error("read store name failed", e)),
+        None => Err(AdminError {
+            status: StatusCode::NOT_FOUND,
+            message: format!("store {store_id} not found"),
+        }),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SalesReportQuery {
+    pub start_utc: DateTime<Utc>,
+    pub end_utc: DateTime<Utc>,
+    pub store_id: Option<Uuid>,
+    pub group_by: SalesGroupBy,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RestockQueueQuery {
+    pub store_id: Uuid,
+    pub today_start_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetRestockQueueRequest {
+    #[serde(alias = "store_id")]
+    pub store_id: Uuid,
+    #[serde(alias = "cutoff_utc")]
+    pub cutoff_utc: Option<DateTime<Utc>>,
+}
+
+/// `GET /api/v1/admin/reports/sales`
+pub async fn get_sales_report(
+    _admin: AdminPrincipal,
+    State(state): State<AppState>,
+    Query(query): Query<SalesReportQuery>,
+) -> Result<Json<SalesReportResponseDto>, AdminError> {
+    if query.end_utc <= query.start_utc {
+        return Err(AdminError {
+            status: StatusCode::BAD_REQUEST,
+            message: "end_utc must be strictly greater than start_utc".to_string(),
+        });
+    }
+
+    let store_name = match query.store_id {
+        Some(sid) => resolve_store_name(&state, sid).await?,
+        None => "Todas las sucursales".to_string(),
+    };
+
+    let sql = "
+        SELECT
+            sti.product_id,
+            p.barcode,
+            COALESCE(p.sku, '') AS sku,
+            p.name,
+            d.name AS department_name,
+            p.color,
+            p.size,
+            sti.quantity::BIGINT AS qty,
+            sti.line_total_cents::BIGINT AS revenue_cents
+        FROM sales_ticket_items sti
+        JOIN sales_tickets st ON st.id = sti.ticket_id
+        JOIN products p ON p.id = sti.product_id
+        LEFT JOIN departments d ON d.id = p.department_id
+        WHERE st.status = 'completed'
+          AND st.sold_at >= $1
+          AND st.sold_at < $2
+          AND ($3::UUID IS NULL OR st.store_id = $3)
+
+        UNION ALL
+
+        SELECT
+            li.product_id,
+            p.barcode,
+            COALESCE(p.sku, '') AS sku,
+            p.name,
+            d.name AS department_name,
+            p.color,
+            p.size,
+            li.quantity::BIGINT AS qty,
+            li.line_total_cents::BIGINT AS revenue_cents
+        FROM layaway_items li
+        JOIN layaways l ON l.id = li.layaway_id
+        JOIN products p ON p.id = li.product_id
+        LEFT JOIN departments d ON d.id = p.department_id
+        WHERE l.status = 'paid'
+          AND COALESCE(l.paid_at, l.updated_at, l.opened_at) >= $1
+          AND COALESCE(l.paid_at, l.updated_at, l.opened_at) < $2
+          AND ($3::UUID IS NULL OR l.store_id = $3)
+
+        UNION ALL
+
+        SELECT
+            im.product_id,
+            p.barcode,
+            COALESCE(p.sku, '') AS sku,
+            p.name,
+            d.name AS department_name,
+            p.color,
+            p.size,
+            (-im.delta)::BIGINT AS qty,
+            ((-im.delta) * p.price_cents)::BIGINT AS revenue_cents
+        FROM inventory_movements im
+        LEFT JOIN exchanges ex ON ex.id = im.reference_id
+        JOIN products p ON p.id = im.product_id
+        LEFT JOIN departments d ON d.id = p.department_id
+        WHERE im.reason = 'exchange_out'
+          AND im.delta < 0
+          AND (
+              ex.id IS NULL
+              OR ex.new_ticket_id IS NULL
+              OR NOT EXISTS (
+                  SELECT 1 FROM sales_ticket_items sti WHERE sti.ticket_id = ex.new_ticket_id
+              )
+          )
+          AND COALESCE(ex.created_at, im.created_at) >= $1
+          AND COALESCE(ex.created_at, im.created_at) < $2
+          AND ($3::UUID IS NULL OR im.store_id = $3)
+
+        UNION ALL
+
+        SELECT
+            eri.product_id,
+            p.barcode,
+            COALESCE(p.sku, '') AS sku,
+            p.name,
+            d.name AS department_name,
+            p.color,
+            p.size,
+            (-eri.quantity)::BIGINT AS qty,
+            (-eri.line_total_cents)::BIGINT AS revenue_cents
+        FROM exchange_returned_items eri
+        JOIN exchanges ex ON ex.id = eri.exchange_id
+        JOIN products p ON p.id = eri.product_id
+        LEFT JOIN departments d ON d.id = p.department_id
+        WHERE ex.created_at >= $1
+          AND ex.created_at < $2
+          AND ($3::UUID IS NULL OR ex.store_id = $3)
+    ";
+
+    let raw_rows = sqlx::query(sql)
+        .bind(query.start_utc)
+        .bind(query.end_utc)
+        .bind(query.store_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| internal_error("query sales report failed", e))?;
+
+    let mut raw_lines = Vec::with_capacity(raw_rows.len());
+    for row in raw_rows {
+        raw_lines.push(RawSaleLine {
+            product_id: row
+                .try_get("product_id")
+                .map_err(|e| internal_error("read product_id", e))?,
+            barcode: row
+                .try_get("barcode")
+                .map_err(|e| internal_error("read barcode", e))?,
+            sku: row
+                .try_get("sku")
+                .map_err(|e| internal_error("read sku", e))?,
+            name: row
+                .try_get("name")
+                .map_err(|e| internal_error("read name", e))?,
+            department_name: row
+                .try_get("department_name")
+                .map_err(|e| internal_error("read department_name", e))?,
+            color: row
+                .try_get("color")
+                .map_err(|e| internal_error("read color", e))?,
+            size: row
+                .try_get("size")
+                .map_err(|e| internal_error("read size", e))?,
+            qty: row
+                .try_get("qty")
+                .map_err(|e| internal_error("read qty", e))?,
+            revenue_cents: row
+                .try_get("revenue_cents")
+                .map_err(|e| internal_error("read revenue_cents", e))?,
+        });
+    }
+
+    let rows = aggregate_sales_lines(raw_lines, query.group_by);
+    let total_net_qty = rows.iter().map(|r| r.net_qty).sum();
+    let total_net_revenue_cents = rows.iter().map(|r| r.net_revenue_cents).sum();
+
+    Ok(Json(SalesReportResponseDto {
+        start_utc: query.start_utc.to_rfc3339(),
+        end_utc: query.end_utc.to_rfc3339(),
+        store_id: query.store_id.map(|id| id.to_string()),
+        store_name,
+        group_by: query.group_by,
+        total_net_qty,
+        total_net_revenue_cents,
+        offline_fallback: false,
+        offline_notice: None,
+        rows,
+    }))
+}
+
+/// `GET /api/v1/admin/reports/restock-queue`
+pub async fn get_restock_queue(
+    _admin: AdminPrincipal,
+    State(state): State<AppState>,
+    Query(query): Query<RestockQueueQuery>,
+) -> Result<Json<RestockQueueResponseDto>, AdminError> {
+    let store_name = resolve_store_name(&state, query.store_id).await?;
+
+    let setting_row = sqlx::query(
+        "SELECT value_json FROM app_settings WHERE store_id = $1 AND key = $2",
+    )
+    .bind(query.store_id)
+    .bind(RESTOCK_CUTOFF_SETTING_KEY)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| internal_error("read restock cutoff setting failed", e))?;
+
+    let persisted_cutoff: Option<DateTime<Utc>> = setting_row
+        .and_then(|row| row.try_get::<Value, _>("value_json").ok())
+        .and_then(|val| val.as_str().map(str::to_string))
+        .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+
+    let effective_cutoff = match persisted_cutoff {
+        Some(c) => query.today_start_utc.max(c),
+        None => query.today_start_utc,
+    };
+
+    let net_sold_sql = "
+        SELECT product_id, SUM(qty)::BIGINT AS net_sold_qty
+        FROM (
+            SELECT sti.product_id, sti.quantity::BIGINT AS qty
+            FROM sales_ticket_items sti
+            JOIN sales_tickets st ON st.id = sti.ticket_id
+            WHERE st.store_id = $1
+              AND st.status = 'completed'
+              AND st.sold_at >= $2
+
+            UNION ALL
+
+            SELECT li.product_id, li.quantity::BIGINT AS qty
+            FROM layaway_items li
+            JOIN layaways l ON l.id = li.layaway_id
+            WHERE l.store_id = $1
+              AND l.status = 'paid'
+              AND COALESCE(l.paid_at, l.updated_at, l.opened_at) >= $2
+
+            UNION ALL
+
+            SELECT im.product_id, (-im.delta)::BIGINT AS qty
+            FROM inventory_movements im
+            LEFT JOIN exchanges ex ON ex.id = im.reference_id
+            WHERE im.store_id = $1
+              AND im.reason = 'exchange_out'
+              AND im.delta < 0
+              AND (
+                  ex.id IS NULL
+                  OR ex.new_ticket_id IS NULL
+                  OR NOT EXISTS (
+                      SELECT 1 FROM sales_ticket_items sti WHERE sti.ticket_id = ex.new_ticket_id
+                  )
+              )
+              AND COALESCE(ex.created_at, im.created_at) >= $2
+
+            UNION ALL
+
+            SELECT eri.product_id, (-eri.quantity)::BIGINT AS qty
+            FROM exchange_returned_items eri
+            JOIN exchanges ex ON ex.id = eri.exchange_id
+            WHERE ex.store_id = $1
+              AND ex.created_at >= $2
+        ) sold_lines
+        GROUP BY product_id
+    ";
+
+    let sold_rows = sqlx::query(net_sold_sql)
+        .bind(query.store_id)
+        .bind(effective_cutoff)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| internal_error("query restock net sold failed", e))?;
+
+    let mut net_sold_by_product: HashMap<Uuid, i64> = HashMap::with_capacity(sold_rows.len());
+    for row in sold_rows {
+        let product_id: Uuid = row
+            .try_get("product_id")
+            .map_err(|e| internal_error("read sold product_id", e))?;
+        let qty: i64 = row
+            .try_get("net_sold_qty")
+            .map_err(|e| internal_error("read net_sold_qty", e))?;
+        if qty > 0 {
+            net_sold_by_product.insert(product_id, qty);
+        }
+    }
+
+    if net_sold_by_product.is_empty() {
+        return Ok(Json(RestockQueueResponseDto {
+            store_id: query.store_id.to_string(),
+            store_name,
+            cutoff_utc: effective_cutoff.to_rfc3339(),
+            refreshed_at_utc: Utc::now().to_rfc3339(),
+            total_pending_qty: 0,
+            offline_fallback: false,
+            offline_notice: None,
+            items: Vec::new(),
+        }));
+    }
+
+    let restocked_rows = sqlx::query(
+        "SELECT product_id, COALESCE(SUM(delta), 0)::BIGINT AS master_restocked_qty
+         FROM inventory_movements
+         WHERE store_id = $1
+           AND reason = 'master_adjustment'
+           AND delta > 0
+           AND created_at >= $2
+         GROUP BY product_id",
+    )
+    .bind(query.store_id)
+    .bind(effective_cutoff)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| internal_error("query master restock movements failed", e))?;
+
+    let mut restocked_by_product: HashMap<Uuid, i64> =
+        HashMap::with_capacity(restocked_rows.len());
+    for row in restocked_rows {
+        let product_id: Uuid = row
+            .try_get("product_id")
+            .map_err(|e| internal_error("read restocked product_id", e))?;
+        let qty: i64 = row
+            .try_get("master_restocked_qty")
+            .map_err(|e| internal_error("read master_restocked_qty", e))?;
+        restocked_by_product.insert(product_id, qty);
+    }
+
+    let product_ids: Vec<Uuid> = net_sold_by_product.keys().copied().collect();
+    let meta_rows = sqlx::query(
+        "SELECT
+             p.id,
+             p.barcode,
+             COALESCE(p.sku, '') AS sku,
+             p.name,
+             d.name AS category,
+             p.color,
+             p.size,
+             COALESCE(si.quantity, 0)::BIGINT AS current_stock_qty
+         FROM products p
+         LEFT JOIN departments d ON d.id = p.department_id
+         LEFT JOIN store_inventory si ON si.store_id = $1 AND si.product_id = p.id
+         WHERE p.id = ANY($2)",
+    )
+    .bind(query.store_id)
+    .bind(&product_ids)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| internal_error("query restock product metadata failed", e))?;
+
+    let mut items = Vec::new();
+    for row in meta_rows {
+        let product_id: Uuid = row
+            .try_get("id")
+            .map_err(|e| internal_error("read product id", e))?;
+        let net_sold_qty = net_sold_by_product.get(&product_id).copied().unwrap_or(0);
+        let master_restocked_qty = restocked_by_product.get(&product_id).copied().unwrap_or(0);
+        let pending_qty = (net_sold_qty - master_restocked_qty).max(0);
+        if pending_qty <= 0 {
+            continue;
+        }
+
+        let raw_name: String = row
+            .try_get("name")
+            .map_err(|e| internal_error("read product name", e))?;
+        let raw_size: Option<String> = row
+            .try_get("size")
+            .map_err(|e| internal_error("read product size", e))?;
+        let (_clean_name, resolved_size) =
+            split_legacy_name_and_size(&raw_name, raw_size.as_deref());
+
+        let category = trim_non_empty(
+            row.try_get("category")
+                .map_err(|e| internal_error("read category", e))?,
+        );
+        let color = trim_non_empty(
+            row.try_get("color")
+                .map_err(|e| internal_error("read color", e))?,
+        );
+        let barcode: String = row
+            .try_get("barcode")
+            .map_err(|e| internal_error("read barcode", e))?;
+        let sku: String = row
+            .try_get("sku")
+            .map_err(|e| internal_error("read sku", e))?;
+        let current_stock_qty: i64 = row
+            .try_get("current_stock_qty")
+            .map_err(|e| internal_error("read current_stock_qty", e))?;
+
+        items.push(RestockQueueItemDto {
+            product_id: product_id.to_string(),
+            barcode,
+            sku,
+            name: raw_name.trim().to_string(),
+            category,
+            color,
+            size: resolved_size,
+            net_sold_qty,
+            master_restocked_qty,
+            pending_qty,
+            current_stock_qty,
+        });
+    }
+
+    items.sort_by(|a, b| {
+        b.pending_qty
+            .cmp(&a.pending_qty)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.product_id.cmp(&b.product_id))
+    });
+
+    let total_pending_qty = items.iter().map(|i| i.pending_qty).sum();
+
+    Ok(Json(RestockQueueResponseDto {
+        store_id: query.store_id.to_string(),
+        store_name,
+        cutoff_utc: effective_cutoff.to_rfc3339(),
+        refreshed_at_utc: Utc::now().to_rfc3339(),
+        total_pending_qty,
+        offline_fallback: false,
+        offline_notice: None,
+        items,
+    }))
+}
+
+/// `POST /api/v1/admin/reports/restock-queue/reset`
+pub async fn reset_restock_queue(
+    _admin: AdminPrincipal,
+    State(state): State<AppState>,
+    Json(req): Json<ResetRestockQueueRequest>,
+) -> Result<Json<ResetRestockQueueResponseDto>, AdminError> {
+    let _store_name = resolve_store_name(&state, req.store_id).await?;
+    let cutoff = req.cutoff_utc.unwrap_or_else(Utc::now);
+    let now = Utc::now();
+
+    sqlx::query(
+        "INSERT INTO app_settings (store_id, key, value_json, updated_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (store_id, key) DO UPDATE
+         SET value_json = EXCLUDED.value_json,
+             updated_at = EXCLUDED.updated_at",
+    )
+    .bind(req.store_id)
+    .bind(RESTOCK_CUTOFF_SETTING_KEY)
+    .bind(Value::String(cutoff.to_rfc3339()))
+    .bind(now)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| internal_error("upsert restock cutoff failed", e))?;
+
+    Ok(Json(ResetRestockQueueResponseDto {
+        store_id: req.store_id.to_string(),
+        cutoff_utc: cutoff.to_rfc3339(),
+        offline_fallback: false,
+        offline_notice: None,
+    }))
+}

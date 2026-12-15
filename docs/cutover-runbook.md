@@ -1,6 +1,72 @@
 # Guía de Migración y Corte a Producción (3 Sucursales) / 3-Store Cutover Runbook
 
 > **Idioma / Language:** Bilingüe (**Español / English**) — Despliegue de producción en Windows 10/11 (64-bit) mediante paquete **1-ZIP (`POS-Production-Kit.zip`)**, scripts numerados `.bat`, instalador NSIS `.exe` de `POS Boutique` e importación en 1 clic dentro de **`F8 Config`** (sin copiar manualmente a `%APPDATA%` ni ejecutar `mkdir` manual).
+>
+> **¿Nuevo en la arquitectura del sistema? / New to how the pieces fit together?** Consulte [`docs/architecture-and-components.md`](./architecture-and-components.md) para una explicación visual en lenguaje sencillo.
+
+---
+
+## 0. Requisitos por PC / Per-PC Requirements
+
+Antes de comenzar el corte a producción, revise exactamente qué necesita cada una de las 3 computadoras:
+
+### Comparativa Rápida / Side-by-Side Overview
+
+| Requisito / Requirement | PC Master (Principal) | PC Sucursal 2 (Satélite) | PC Sucursal 3 (Satélite) |
+|---|---|---|---|
+| **Sistema Operativo / OS** | Windows 10/11 (64-bit) | Windows 10/11 (64-bit) | Windows 10/11 (64-bit) |
+| **Paquete ZIP / ZIP Kit** | `POS-Production-Kit.zip` en `C:\POS-Kit\` | Misma carpeta en `C:\POS-Kit\` o USB | Misma carpeta en `C:\POS-Kit\` o USB |
+| **Tailscale VPN** | **Sí** (misma cuenta / tailnet) | **Sí** (misma cuenta / tailnet) | **Sí** (misma cuenta / tailnet) |
+| **PostgreSQL 16/18 (x64)** | **Sí** (puerto `5432`, usuario `postgres`) | **No** | **No** |
+| **`zstd` + `age` + Google Drive** | **Sí** (`G:\Mi unidad\POS-Backups`) | **No** | **No** |
+| **Base legada exportada** | `PDVDATA.FDB` / `.fbk` / `.zip` de Tienda 1 | `PDVDATA.FDB` / `.fbk` / `.zip` de Tienda 2 | `PDVDATA.FDB` / `.fbk` / `.zip` de Tienda 3 |
+| **Firebird 2.5.9 Win32 (9 archivos)** | **Sí** (en `fbembed\` y `fdb-migrator-win32\`) | **No** (si migra las 3 en Master) | **No** (si migra las 3 en Master) |
+| **Hardware de mostrador** | Impresora ESC/POS, cajón, escáner | Impresora ESC/POS, cajón, escáner | Impresora ESC/POS, cajón, escáner |
+
+### Listas Detalladas por Equipo / Detailed Per-PC Checklists
+
+#### A. PC Master (Tienda Principal / Main Store)
+- [ ] **Windows 10 o Windows 11 (64-bit)** con permisos de Administrador.
+- [ ] **`POS-Production-Kit.zip`** descargado desde el artefacto `windows-artifacts` de GitHub Actions y descomprimido en `C:\POS-Kit\`.
+- [ ] **Tailscale VPN** instalado e iniciado sesión en la tailnet del negocio (`tailscale ip -4`).
+- [ ] **PostgreSQL 16 o 18 (Windows x64)** instalado en puerto `5432`, con contraseña `postgres` anotada y `...\PostgreSQL\16\bin` en el `PATH` del sistema.
+- [ ] **`zstd`** y **`age`** instalados (`winget install facebook.zstd` y `winget install FiloSottile.age`) y verificados en `PATH`.
+- [ ] **Google Drive for Desktop** instalado, sesión iniciada y carpeta `G:\Mi unidad\POS-Backups` (o `G:\My Drive\POS-Backups`) lista.
+- [ ] **Copias exportadas de las 3 sucursales** (`PDVDATA.FDB`, `.fbk` o `.zip` de Master, Sucursal 2 y Sucursal 3) disponibles en `C:\POS-Kit\` o en USB.
+- [ ] **9 archivos Firebird 2.5.9 Win32** verificados en `C:\POS-Kit\fbembed\` y `C:\POS-Kit\fdb-migrator-win32\` (ver detalle abajo si no vienen preempacados).
+- [ ] **Hardware de caja:** Impresora térmica ESC/POS (58/80 mm), cajón de dinero y escáner de códigos de barras (HID o serial `COMx`).
+- [ ] **USB dedicada + hoja/pluma** para guardar copia offline de `C:\POS\keys\backup-age-key.txt` apenas la genere el Paso 3.
+
+#### B. PC Sucursal 2 (Satélite / Satellite)
+- [ ] **Windows 10 o Windows 11 (64-bit)** con permisos de Administrador para el instalador.
+- [ ] **Copia de `C:\POS-Kit\`** (por USB o descarga de `POS-Production-Kit.zip` — necesita `1-Capturar-Hardware-Tienda.bat`, `store-port-wizard.exe` e `installer\*.exe`).
+- [ ] **Tailscale VPN** instalado e iniciado sesión en la **misma** tailnet del negocio. *(No instalar PostgreSQL, `zstd`, `age` ni Google Drive).*
+- [ ] **Base legada exportada de Sucursal 2** (`PDVDATA.FDB`, `.fbk` o `.zip`) para llevarla a Master en el Paso 2 (o tenerla accesible durante el Paso 1).
+- [ ] **Hardware de caja:** Impresora térmica ESC/POS (58/80 mm), cajón de dinero y escáner de códigos de barras.
+
+#### C. PC Sucursal 3 (Satélite / Satellite)
+- [ ] **Windows 10 o Windows 11 (64-bit)** con permisos de Administrador para el instalador.
+- [ ] **Copia de `C:\POS-Kit\`** (por USB o descarga de `POS-Production-Kit.zip`).
+- [ ] **Tailscale VPN** instalado e iniciado sesión en la **misma** tailnet del negocio. *(No instalar PostgreSQL, `zstd`, `age` ni Google Drive).*
+- [ ] **Base legada exportada de Sucursal 3** (`PDVDATA.FDB`, `.fbk` o `.zip`) para llevarla a Master en el Paso 2.
+- [ ] **Hardware de caja:** Impresora térmica ESC/POS (58/80 mm), cajón de dinero y escáner de códigos de barras.
+
+### Los 9 Archivos Firebird 2.5.9 Win32 (si no vienen incluidos en el ZIP) / Exact 9 Firebird 2.5.9 Win32 Files
+Normalmente el paquete de GitHub Actions ya los incluye dentro de `fbembed\` y `fdb-migrator-win32\`. Si falta alguno:
+1. **7 archivos runtime embebidos** — Descargue **`Firebird-2.5.9.27139-0_Win32_embed.zip`** desde `firebirdsql.org` (lanzamiento `R2_5_9`, **Win32 / 32-bit x86**):
+   - `fbembed.dll`
+   - `icudt30.dll`
+   - `icuin30.dll`
+   - `icuuc30.dll`
+   - `ib_util.dll`
+   - `firebird.msg`
+   - `intl\fbintl.dll` *(mantener dentro de la subcarpeta `intl\`)*
+2. **2 utilidades CLI (`gbak.exe` e `isql.exe`)** — Si `Firebird-2.5.9.27139-0_Win32_embed.zip` no trae ambos ejecutables, descargue **`Firebird-2.5.9.27139-0_Win32.zip`** desde el mismo lanzamiento `R2_5_9` y extraiga de su carpeta `bin\`:
+   - `gbak.exe`
+   - `isql.exe`
+3. **Ubicación exacta / Exact placement:** Copie los 9 archivos (con `intl\fbintl.dll` dentro de `intl\`) en **ambas** carpetas:
+   - `C:\POS-Kit\fbembed\`
+   - `C:\POS-Kit\fdb-migrator-win32\` (junto a `fdb-migrator.exe`)
 
 ---
 
@@ -15,7 +81,7 @@
 4. **Contenido de `POS-Production-Kit\`:**
    - `1-Capturar-Hardware-Tienda.bat` — Captura perfil de hardware y sucursal en cada una de las 3 PCs.
    - `2-Preparar-Migracion-3-Tiendas.bat` — Toma segura de los 3 `PDVDATA.FDB`, inspección (`inspect`), revisión CSV y aplicación (`apply`) a PostgreSQL + SQLite semilla.
-   - `3-Instalar-Servidor-Master.bat` — Genera clave `age`, registra el Servicio Windows `PosMasterServer` y programa respaldo diario cifrado a Google Drive.
+   - `3-Instalar-Servidor-Master.bat` — Genera clave `age` (`C:\POS\keys\backup-age-key.txt`), registra el Servicio Windows `PosMasterServer` y programa respaldo diario cifrado a Google Drive.
    - `installer\` — Instalador NSIS `.exe` de **`POS Boutique`** (`pos-desktop`).
    - `master-server.exe`, `store-port-wizard.exe`, `fdb-migrator-win32\` (con `fbembed/` si CI lo incluyó), `scripts\` (`apps/master-server/scripts/`) y `cutover-runbook.md`.
 
@@ -80,8 +146,8 @@
   3. **Muy importante sobre `-BackupTaskUser`:** En Windows, Google Drive (`G:\Mi unidad\...`) se monta **por sesión de usuario**, no para `SYSTEM`. Por ello, al instalar el servicio/tarea programada con `3-Instalar-Servidor-Master.bat` (o `install-windows-service.ps1`), indique **`-BackupTaskUser "$env:USERDOMAIN\$env:USERNAME"`** (el usuario de Windows que inició sesión en Google Drive) para que la tarea diaria `PosMasterServer-DailyBackup` a las `02:30` pueda copiar los respaldos a `G:\Mi unidad\POS-Backups`.
 - **English:** Install Google Drive for Desktop, sign in, and confirm `G:\Mi unidad\POS-Backups` (or `G:\My Drive\POS-Backups`). Because `G:\` is mounted per user rather than for `SYSTEM`, pass `-BackupTaskUser "$env:USERDOMAIN\$env:USERNAME"` so the `02:30` scheduled backup task can write to Google Drive.
 
-### 2.5 Firebird 2.5.9 Win32 Embedded (`fbembed.dll`)
-- **Español / English:** `POS-Production-Kit\fdb-migrator-win32\` ya incluye `fbembed/` si CI pudo descargarlo. Si falta `fbembed.dll`, descargue `Firebird-2.5.9.27139-0_Win32_embed.zip` desde `firebirdsql.org` y copie `fbembed.dll`, `gbak.exe`, `icudt30.dll`, `icuin30.dll`, `icuuc30.dll`, `ib_util.dll`, `firebird.msg` e `intl\fbintl.dll` dentro de `C:\POS-Kit\fdb-migrator-win32\`.
+### 2.5 Firebird 2.5.9 Win32 Embedded (9 archivos / 9 files)
+- **Español / English:** `POS-Production-Kit\fdb-migrator-win32\` y `POS-Production-Kit\fbembed\` ya incluyen los 9 archivos si CI pudo descargarlos. Si falta alguno, descargue `Firebird-2.5.9.27139-0_Win32_embed.zip` (para `fbembed.dll`, `icudt30.dll`, `icuin30.dll`, `icuuc30.dll`, `ib_util.dll`, `firebird.msg` e `intl\fbintl.dll`) y `Firebird-2.5.9.27139-0_Win32.zip` (para `bin\gbak.exe` y `bin\isql.exe`) desde `firebirdsql.org` (`R2_5_9`), y coloque los 9 archivos tanto en `C:\POS-Kit\fbembed\` como en `C:\POS-Kit\fdb-migrator-win32\`.
 
 ---
 
@@ -134,14 +200,14 @@ Close *Abarrotes PDV* on all 3 PCs, run **`2-Preparar-Migracion-3-Tiendas.bat`**
 
 ---
 
-## 5. Paso 3 — Servidor Master, Respaldos y Copia Offline de `age-key.txt` (`3-Instalar-Servidor-Master.bat`)
+## 5. Paso 3 — Servidor Master, Respaldos y Copia Offline de `backup-age-key.txt` (`3-Instalar-Servidor-Master.bat`)
 
 ### Español
 1. En la **PC Master**, haga clic derecho en **`3-Instalar-Servidor-Master.bat`** -> **Ejecutar como administrador**.
-2. El script:
-   - Genera la llave de cifrado **`C:\POS\keys\age-key.txt`** (si no existe todavía) y extrae la llave pública `age1...`.
-   - **RESPALDO OFFLINE OBLIGATORIO DE `age-key.txt`:** Sin este archivo **nadie puede descifrar los respaldos de Google Drive**. Apenas termine de generarse:
-     - Copie `C:\POS\keys\age-key.txt` a una **memoria USB dedicada** guardada en lugar seguro / caja fuerte.
+2. El script (`setup-master-production.ps1`):
+   - Genera la llave de cifrado **`C:\POS\keys\backup-age-key.txt`** (si no existe todavía; esta es la ruta exacta generada por `setup-master-production.ps1`) y extrae la llave pública `age1...`.
+   - **RESPALDO OFFLINE OBLIGATORIO DE `backup-age-key.txt`:** Sin este archivo **nadie puede descifrar los respaldos de Google Drive**. Apenas termine de generarse:
+     - Copie `C:\POS\keys\backup-age-key.txt` a una **memoria USB dedicada** guardada en lugar seguro / caja fuerte.
      - **Imprima en papel** (o anote a mano con doble verificación) la clave secreta `AGE-SECRET-KEY-1...` y guárdela fuera de la tienda.
    - Instala `master-server.exe` como el servicio Windows **`PosMasterServer`** (arranque automático y reinicio ante fallos) llamando a `C:\POS\scripts\install-windows-service.ps1` con `-BackupGDriveDir "G:\Mi unidad\POS-Backups"` y `-BackupTaskUser` del usuario de Google Drive.
    - Programa la tarea diaria **`PosMasterServer-DailyBackup`** a las **`02:30`** (`pg_dump` -> `zstd` -> `age` + `.sha256` + `.manifest.json`, copia a Google Drive y rotación a 30 días).
@@ -153,7 +219,7 @@ Close *Abarrotes PDV* on all 3 PCs, run **`2-Preparar-Migracion-3-Tiendas.bat`**
    Confirme desde Sucursal 2 y Sucursal 3 que responde `Invoke-RestMethod http://<MASTER_TAILSCALE_IP>:8080/health`.
 
 ### English
-Run **`3-Instalar-Servidor-Master.bat`** as Administrator on Master. It generates `C:\POS\keys\age-key.txt`, installs the `PosMasterServer` Windows Service (`install-windows-service.ps1` with `-BackupGDriveDir` and `-BackupTaskUser`), and schedules daily encrypted backups at `02:30`. **Immediately copy `age-key.txt` to an offline USB AND print/write down `AGE-SECRET-KEY-1...` in a safe place**—backups cannot be decrypted without it. Verify `/health` over Tailscale from Store 2 and Store 3 and run an initial `backup.ps1`.
+Run **`3-Instalar-Servidor-Master.bat`** (`setup-master-production.ps1`) as Administrator on Master. It generates **`C:\POS\keys\backup-age-key.txt`**, installs the `PosMasterServer` Windows Service (`install-windows-service.ps1` with `-BackupGDriveDir` and `-BackupTaskUser`), and schedules daily encrypted backups at `02:30`. **Immediately copy `C:\POS\keys\backup-age-key.txt` to an offline USB AND print/write down `AGE-SECRET-KEY-1...` in a safe place**—backups cannot be decrypted without it. Verify `/health` over Tailscale from Store 2 and Store 3 and run an initial `backup.ps1`.
 
 ---
 
@@ -188,7 +254,7 @@ Atajos exactos (`App.tsx`): `F1 Venta` · `F2 Clientes` (`F5`) · `F3 Productos`
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File C:\POS\scripts\verify-backup.ps1 `
     -ArchivePath "C:\POS\backups\pos_master_<TIMESTAMP>.dump.zst.age" `
-    -AgeIdentityFile "C:\POS\keys\age-key.txt"
+    -AgeIdentityFile "C:\POS\keys\backup-age-key.txt"
   ```
   Confirmar que el `.dump.zst.age`, `.sha256` y `.manifest.json` también se sincronizaron en `G:\Mi unidad\POS-Backups` (y opcionalmente probar `restore.ps1` en una base temporal `pos_restore_test`).
 
@@ -207,5 +273,5 @@ Si ocurre un incidente bloqueante el Día 1:
 - [ ] Offline sale on Store 2 -> reconnect Tailscale -> **Sincronizar Ahora** in `F8 Config` drains to Master.
 - [ ] Bidirectional price sync (`F3 Productos`) and Master-only inventory lock (`F4 Inventario`).
 - [ ] Migrated layaway payoff (`F2 Clientes` / `F5`): `stock_already_deducted = true` prevents double stock deduction and deletes client when no open layaways remain.
-- [ ] Run `C:\POS\scripts\verify-backup.ps1` with `-AgeIdentityFile C:\POS\keys\age-key.txt` and confirm Google Drive sync (`G:\Mi unidad\POS-Backups`).
+- [ ] Run `C:\POS\scripts\verify-backup.ps1` with `-AgeIdentityFile C:\POS\keys\backup-age-key.txt` and confirm Google Drive sync (`G:\Mi unidad\POS-Backups`).
 - **Rollback:** Close `POS Boutique` on all 3 PCs, run `Stop-Service PosMasterServer` on Master, restart legacy Firebird if stopped, and launch *Abarrotes PDV* against the untouched original `PDVDATA.FDB` files.
