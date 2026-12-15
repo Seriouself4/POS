@@ -204,6 +204,12 @@ fn copy_readonly_to_temp(src: &Path) -> Result<(TempDir, PathBuf)> {
     let dst = dir.path().join("source.fdb");
     fs::copy(src, &dst)
         .with_context(|| format!("copying {} to {}", src.display(), dst.display()))?;
+    let mut perms = fs::metadata(&dst)
+        .with_context(|| format!("reading permissions of {}", dst.display()))?
+        .permissions();
+    perms.set_readonly(false);
+    fs::set_permissions(&dst, perms)
+        .with_context(|| format!("clearing read-only flag on {}", dst.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -216,6 +222,8 @@ fn copy_readonly_to_temp(src: &Path) -> Result<(TempDir, PathBuf)> {
 fn run_isql_raw(paths: &FirebirdPaths, db_path: &Path, sql: &str) -> Result<Vec<u8>> {
     #[cfg(windows)]
     {
+        let lock_dir = TempDir::new().context("creating FIREBIRD_LOCK temp dir")?;
+        let tmp_dir = TempDir::new().context("creating FIREBIRD_TMP temp dir")?;
         let isql_exe = paths.win32_dir.join("isql.exe");
         let output = Command::new(&isql_exe)
             .arg("-u")
@@ -225,6 +233,8 @@ fn run_isql_raw(paths: &FirebirdPaths, db_path: &Path, sql: &str) -> Result<Vec<
             .arg("-q")
             .arg(db_path)
             .env("FIREBIRD", &paths.win32_dir)
+            .env("FIREBIRD_LOCK", lock_dir.path())
+            .env("FIREBIRD_TMP", tmp_dir.path())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1074,5 +1084,30 @@ mod tests {
             Some(v) => std::env::set_var("POS_FB_LINUX_DIR", v),
             None => std::env::remove_var("POS_FB_LINUX_DIR"),
         }
+    }
+
+    #[test]
+    fn copy_readonly_to_temp_clears_readonly_flag() -> Result<()> {
+        let src_dir = TempDir::new()?;
+        let src = src_dir.path().join("readonly.fdb");
+        fs::write(&src, b"dummy firebird payload")?;
+
+        let mut src_perms = fs::metadata(&src)?.permissions();
+        src_perms.set_readonly(true);
+        fs::set_permissions(&src, src_perms)?;
+        assert!(fs::metadata(&src)?.permissions().readonly());
+
+        let (_dst_dir, dst) = copy_readonly_to_temp(&src)?;
+        assert!(!fs::metadata(&dst)?.permissions().readonly());
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&dst)?;
+        assert!(fs::metadata(&src)?.permissions().readonly());
+
+        let mut clear_src_perms = fs::metadata(&src)?.permissions();
+        clear_src_perms.set_readonly(false);
+        fs::set_permissions(&src, clear_src_perms)?;
+        Ok(())
     }
 }

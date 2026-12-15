@@ -200,7 +200,7 @@ $zstdCmd = Get-Command zstd.exe -ErrorAction SilentlyContinue
 $ageCmd = Get-Command age.exe -ErrorAction SilentlyContinue
 $ageKeygenCmd = Get-Command age-keygen.exe -ErrorAction SilentlyContinue
 
-Write-Host ("  PostgreSQL 16 : {0}" -f $(if ($pgBin -and $pgDump) { Split-Path -Parent $pgBin.Source } else { "NO DETECTADO" }))
+Write-Host ("  PostgreSQL 16 : {0}" -f $(if ($pgBin) { Split-Path -Parent $pgBin.Source } elseif ($pgDump) { Split-Path -Parent $pgDump.Source } else { "NO DETECTADO" }))
 if ($pgService) {
     Write-Host ("    Servicio    : {0} ({1})" -f $pgService.Name, $pgService.Status)
 }
@@ -301,7 +301,10 @@ if ([string]::IsNullOrWhiteSpace($BackupGDriveDir)) {
 
 if (-not [string]::IsNullOrWhiteSpace($BackupGDriveDir) -and ($BackupGDriveDir -match '^[A-Za-z]:\\' -and $BackupGDriveDir -notmatch '^C:\\')) {
     if ([string]::IsNullOrWhiteSpace($BackupTaskUser)) {
-        $defaultUser = "$env:USERDOMAIN\$env:USERNAME"
+        $defaultUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        if ([string]::IsNullOrWhiteSpace($defaultUser)) {
+            $defaultUser = "$env:COMPUTERNAME\$env:USERNAME"
+        }
         $userInput = Read-Host "Usuario Windows para tarea de respaldo con acceso a '$BackupGDriveDir' [$defaultUser]"
         $BackupTaskUser = if ([string]::IsNullOrWhiteSpace($userInput)) { $defaultUser } else { $userInput.Trim() }
     }
@@ -376,7 +379,7 @@ if (-not [string]::IsNullOrWhiteSpace($BackupTaskUser)) {
 Write-Host ""
 Write-Host "Instalando servicio Windows '$ServiceName' y tarea programada de respaldo..." -ForegroundColor Cyan
 & $resolvedInstallScript @installParams
-if ($LASTEXITCODE -ne 0) {
+if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
     throw "install-windows-service.ps1 falló con código de salida $LASTEXITCODE"
 }
 
