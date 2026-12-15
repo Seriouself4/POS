@@ -23,19 +23,19 @@ impl PrinterSink for WinSpoolSink {
     fn send(&mut self, bytes: &[u8]) -> Result<(), EscPosError> {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
-        use std::ptr::null_mut;
+        use std::ptr::{null, null_mut};
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Graphics::Printing::{
             ClosePrinter, DOC_INFO_1W, EndDocPrinter, EndPagePrinter, OpenPrinterW,
             StartDocPrinterW, StartPagePrinter, WritePrinter,
         };
 
-        let mut wide_name: Vec<u16> = OsStr::new(&self.printer_name)
+        let wide_name: Vec<u16> = OsStr::new(&self.printer_name)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
         let mut handle: HANDLE = null_mut();
-        let ok = unsafe { OpenPrinterW(wide_name.as_mut_ptr(), &mut handle, null_mut()) };
+        let ok = unsafe { OpenPrinterW(wide_name.as_ptr(), &mut handle, null()) };
         if ok == 0 || handle.is_null() {
             return Err(EscPosError::SinkError(format!(
                 "OpenPrinterW failed for '{}'",
@@ -51,13 +51,13 @@ impl PrinterSink for WinSpoolSink {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let mut doc_info = DOC_INFO_1W {
+        let doc_info = DOC_INFO_1W {
             pDocName: doc_name.as_mut_ptr(),
             pOutputFile: null_mut(),
             pDatatype: datatype.as_mut_ptr(),
         };
 
-        let job = unsafe { StartDocPrinterW(handle, 1, &mut doc_info) };
+        let job = unsafe { StartDocPrinterW(handle, 1, &doc_info) };
         if job == 0 {
             unsafe { ClosePrinter(handle) };
             return Err(EscPosError::SinkError("StartDocPrinterW failed".to_string()));
@@ -76,7 +76,7 @@ impl PrinterSink for WinSpoolSink {
         let write_ok = unsafe {
             WritePrinter(
                 handle,
-                bytes.as_ptr() as *mut _,
+                bytes.as_ptr().cast(),
                 bytes.len() as u32,
                 &mut written,
             )
