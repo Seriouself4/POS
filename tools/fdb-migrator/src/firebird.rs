@@ -540,30 +540,75 @@ fn extract_firebird_fdb(
     let last_sold_rows = query_rows(
         &paths,
         &db_path,
-        "SELECT PRODUCTO_CODIGO, MAX(COALESCE(PAGADO_EN, AGREGADO_EN)) AS LAST_SOLD_AT
-         FROM VENTATICKETS_ARTICULOS
-         WHERE PRODUCTO_CODIGO IS NOT NULL
-         GROUP BY PRODUCTO_CODIGO;",
+        "SELECT REPLACE(REPLACE(COALESCE(a.PRODUCTO_CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS CODIGO,
+                MAX(COALESCE(t.VENDIDO_EN, a.PAGADO_EN, a.AGREGADO_EN)) AS LAST_SOLD_AT
+         FROM VENTATICKETS_ARTICULOS a
+         INNER JOIN VENTATICKETS t ON t.ID = a.TICKET_ID
+         WHERE a.PRODUCTO_CODIGO IS NOT NULL
+           AND COALESCE(t.ESTA_CANCELADO, 'f') NOT IN ('t', 'T', '1', 's', 'S')
+           AND COALESCE(a.FUE_DEVUELTO, 'f') NOT IN ('t', 'T', '1', 's', 'S')
+         GROUP BY REPLACE(REPLACE(COALESCE(a.PRODUCTO_CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ');",
     )?;
     let mut last_sold_by_barcode: HashMap<String, DateTime<Utc>> = HashMap::new();
     for r in &last_sold_rows {
-        if let (Some(code), Some(ts)) = (row_text(r, "PRODUCTO_CODIGO"), row_ts(r, "LAST_SOLD_AT")) {
-            last_sold_by_barcode.insert(code, ts);
+        if let (Some(code), Some(ts)) = (row_text(r, "CODIGO"), row_ts(r, "LAST_SOLD_AT")) {
+            last_sold_by_barcode
+                .entry(code)
+                .and_modify(|prev| {
+                    if ts > *prev {
+                        *prev = ts;
+                    }
+                })
+                .or_insert(ts);
         }
     }
 
-    let last_hist_rows = query_rows(
+    let mut last_hist_by_barcode: HashMap<String, DateTime<Utc>> = HashMap::new();
+    let v2_hist_rows = query_rows(
         &paths,
         &db_path,
-        "SELECT PRODUCTO_ID, MAX(CUANDO_FUE) AS LAST_HIST_AT
-         FROM INVENTARIO_HISTORIAL
-         WHERE PRODUCTO_ID IS NOT NULL
-         GROUP BY PRODUCTO_ID;",
+        "SELECT REPLACE(REPLACE(COALESCE(CODIGO_PRODUCTO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS CODIGO,
+                MAX(CUANDO_FUE) AS LAST_HIST
+         FROM HISTORIAL_INVENTARIO
+         WHERE CODIGO_PRODUCTO IS NOT NULL
+         GROUP BY REPLACE(REPLACE(COALESCE(CODIGO_PRODUCTO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ');",
     )?;
-    let mut last_hist_by_pid: HashMap<i64, DateTime<Utc>> = HashMap::new();
-    for r in &last_hist_rows {
-        if let (Some(pid), Some(ts)) = (row_i64(r, "PRODUCTO_ID"), row_ts(r, "LAST_HIST_AT")) {
-            last_hist_by_pid.insert(pid, ts);
+    for r in &v2_hist_rows {
+        if let (Some(code), Some(ts)) = (row_text(r, "CODIGO"), row_ts(r, "LAST_HIST")) {
+            last_hist_by_barcode
+                .entry(code)
+                .and_modify(|prev| {
+                    if ts > *prev {
+                        *prev = ts;
+                    }
+                })
+                .or_insert(ts);
+        }
+    }
+
+    // Best-effort v4/v5 ledger merge (ignored on pure v2.x FDBs lacking INVENTARIO_HISTORIAL)
+    if let Ok(v4_hist_rows) = query_rows(
+        &paths,
+        &db_path,
+        "SELECT REPLACE(REPLACE(COALESCE(p.CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS CODIGO,
+                MAX(h.CUANDO_FUE) AS LAST_HIST
+         FROM INVENTARIO_HISTORIAL h
+         INNER JOIN PRODUCTOS p ON p.ID = h.PRODUCTO_ID
+         WHERE h.PRODUCTO_ID IS NOT NULL
+           AND p.CODIGO IS NOT NULL
+         GROUP BY REPLACE(REPLACE(COALESCE(p.CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ');",
+    ) {
+        for r in &v4_hist_rows {
+            if let (Some(code), Some(ts)) = (row_text(r, "CODIGO"), row_ts(r, "LAST_HIST")) {
+                last_hist_by_barcode
+                    .entry(code)
+                    .and_modify(|prev| {
+                        if ts > *prev {
+                            *prev = ts;
+                        }
+                    })
+                    .or_insert(ts);
+            }
         }
     }
 
@@ -583,7 +628,6 @@ fn extract_firebird_fdb(
         let Some(barcode) = row_text(r, "CODIGO") else {
             continue;
         };
-        let pid = row_i64(r, "ID").unwrap_or(0);
         let name = row_text(r, "DESCRIPCION").unwrap_or_else(|| barcode.clone());
         let department_name = row_i64(r, "DEPT").and_then(|d| dept_map.get(&d).cloned());
         let cost_cents = Money::from_f64(row_f64(r, "PCOSTO").unwrap_or(0.0));
@@ -595,7 +639,7 @@ fn extract_firebird_fdb(
         let is_active = r.get("ELIMINADO_EN").and_then(|o| o.as_ref()).is_none();
         let checked_at = row_ts(r, "CHECADO_EN");
         let last_sold_at = last_sold_by_barcode.get(&barcode).copied();
-        let last_history_at = last_hist_by_pid.get(&pid).copied();
+        let last_history_at = last_hist_by_barcode.get(&barcode).copied();
 
         products.push(StoreProductRecord {
             store_code: store_code.to_string(),
@@ -1011,10 +1055,37 @@ fn extract_firebird_fdb(
         });
     }
 
-    // Ensure deterministic product order by barcode
+    // Ensure deterministic product order by barcode, preferring active / latest activity / positive stock
+    let max_opt_ts = |a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>| -> Option<DateTime<Utc>> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        }
+    };
     let mut dedup_order: BTreeMap<String, StoreProductRecord> = BTreeMap::new();
     for p in products {
-        dedup_order.entry(p.barcode.clone()).or_insert(p);
+        match dedup_order.get(&p.barcode) {
+            Some(existing) => {
+                let new_key = (
+                    p.is_active,
+                    max_opt_ts(p.last_sold_at, p.last_history_at),
+                    p.stock_qty > 0,
+                );
+                let old_key = (
+                    existing.is_active,
+                    max_opt_ts(existing.last_sold_at, existing.last_history_at),
+                    existing.stock_qty > 0,
+                );
+                if new_key > old_key {
+                    dedup_order.insert(p.barcode.clone(), p);
+                }
+            }
+            None => {
+                dedup_order.insert(p.barcode.clone(), p);
+            }
+        }
     }
 
     Ok(StoreExtract {
