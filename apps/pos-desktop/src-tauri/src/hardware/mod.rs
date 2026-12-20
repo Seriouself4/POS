@@ -15,6 +15,7 @@ pub struct PrinterConfig {
     pub serial_port: Option<String>,
     pub cash_drawer_enabled: bool,
     pub use_mock: bool,
+    pub receipt: ReceiptConfig,
 }
 
 impl Default for PrinterConfig {
@@ -24,12 +25,17 @@ impl Default for PrinterConfig {
             serial_port: None,
             cash_drawer_enabled: true,
             use_mock: true,
+            receipt: ReceiptConfig::default(),
         }
     }
 }
 
-pub fn render_receipt(doc: &ReceiptDocument, open_drawer: bool) -> Result<Vec<u8>, String> {
-    let mut cfg = ReceiptConfig::default();
+pub fn render_receipt(
+    doc: &ReceiptDocument,
+    receipt_config: &ReceiptConfig,
+    open_drawer: bool,
+) -> Result<Vec<u8>, String> {
+    let mut cfg = receipt_config.clone();
     cfg.open_drawer = open_drawer;
     build_receipt_bytes(doc, &cfg).map_err(|e| e.to_string())
 }

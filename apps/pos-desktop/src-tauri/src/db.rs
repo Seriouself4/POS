@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
+use pos_core::escpos::{EscPosEncoding, PaperWidth, ReceiptConfig};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -252,11 +253,22 @@ pub fn load_printer_config(conn: &Connection) -> Result<PrinterConfig, String> {
         .map(|v| v == "true" || v == "1")
         .unwrap_or(true);
     let use_mock = printer_name.eq_ignore_ascii_case("MOCK") || printer_name.trim().is_empty();
+    let mut receipt = ReceiptConfig::default();
+    if get_setting(conn, "printer_paper_width")?.as_deref() == Some("mm58") {
+        receipt.paper_width = PaperWidth::Mm58;
+    }
+    receipt.columns_override = get_setting(conn, "printer_columns_override")?
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|columns| columns.clamp(16, 64));
+    if get_setting(conn, "printer_encoding")?.as_deref() == Some("cp1252") {
+        receipt.encoding = EscPosEncoding::Cp1252;
+    }
     Ok(PrinterConfig {
         printer_name,
         serial_port,
         cash_drawer_enabled,
         use_mock,
+        receipt,
     })
 }
 

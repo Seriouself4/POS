@@ -1,6 +1,6 @@
-use chrono::Utc;
+use chrono::{Local, Utc};
 use pos_core::Money;
-use pos_core::escpos::{ReceiptDocument, ReceiptLineItem};
+use pos_core::escpos::{ReceiptDocument, ReceiptLineItem, receipt_location};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
@@ -105,15 +105,24 @@ pub fn create_sale_headless(
         }
     }
 
-    let (ticket_id, folio, created_at, receipt_items, store_name, printer_cfg) = {
+    let (ticket_id, folio, created_at, date_label, receipt_items, store_name, printer_cfg) = {
         let mut conn = state.conn()?;
         let store_id = active_store_id(&conn)?;
         let store_name = get_setting(&conn, "active_store_name")?
             .unwrap_or_else(|| "Tienda".to_string());
+        let store_code: String = conn
+            .query_row("SELECT code FROM stores WHERE id = ?1", params![store_id], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let store_name = receipt_location(&store_name, &store_code).to_owned();
         let printer_cfg = load_printer_config(&conn)?;
         let folio = next_folio(&conn, "VTA", "sales_tickets", "ticket_number")?;
         let ticket_id = format!("sale-{}", Uuid::new_v4());
-        let created_at = Utc::now().to_rfc3339();
+        let sold_at = Utc::now();
+        let created_at = sold_at.to_rfc3339();
+        let date_label = sold_at
+            .with_timezone(&Local)
+            .format("%d/%m/%Y %I:%M %p")
+            .to_string();
 
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         let cashier_id = ensure_default_cashier(&tx, &input.cashier_name, &store_id)?;
@@ -267,6 +276,7 @@ pub fn create_sale_headless(
             ticket_id,
             folio,
             created_at,
+            date_label,
             receipt_items,
             store_name,
             printer_cfg,
@@ -276,7 +286,7 @@ pub fn create_sale_headless(
     let receipt_doc = ReceiptDocument {
         store_name,
         ticket_number: folio.clone(),
-        date_label: created_at.clone(),
+        date_label,
         cashier_name: input.cashier_name.clone(),
         items: receipt_items
             .iter()
@@ -304,7 +314,7 @@ pub fn create_sale_headless(
     };
 
     let open_drawer = printer_cfg.cash_drawer_enabled && has_cash_payment;
-    let bytes = render_receipt(&receipt_doc, open_drawer)?;
+    let bytes = render_receipt(&receipt_doc, &printer_cfg.receipt, open_drawer)?;
     if let Ok(mut guard) = state.last_receipt.lock() {
         *guard = Some((ticket_id.clone(), bytes.clone()));
     }

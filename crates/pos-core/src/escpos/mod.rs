@@ -257,114 +257,202 @@ pub fn drawer_kick_bytes(config: &DrawerKickConfig) -> Result<Vec<u8>, EscPosErr
     ])
 }
 
-/// Renders a formatted thermal receipt payload with init, codepage, lines, cut, and optional drawer kick.
+/// Resolve customer-facing branch details without changing the store's business identity.
+pub fn receipt_location<'a>(name: &'a str, code: &str) -> &'a str {
+    const BLANCO: &str = "Blanco 223 Sur, Centro, Torreón";
+    const JUAREZ: &str = "Juárez 210 Ote., Gómez Palacio";
+    const CARRANZA: &str = "Outlet Carranza 1363 Pte., Torreón";
+
+    let normalized: String = name
+        .nfd()
+        .filter(char::is_ascii)
+        .collect::<String>()
+        .to_lowercase();
+    if normalized.contains("carranza") || normalized.contains("outlet") {
+        return CARRANZA;
+    }
+    if normalized.contains("gomez palacio") || normalized.contains("juarez") {
+        return JUAREZ;
+    }
+    if normalized.contains("blanco") || normalized.contains("torreon centro") {
+        return BLANCO;
+    }
+    for key in [code, name] {
+        let key: String = key.chars().filter(char::is_ascii_alphanumeric).collect();
+        match key.to_ascii_lowercase().as_str() {
+            "master" | "master01" | "store1" | "tienda1" | "tiendaprincipal" => return BLANCO,
+            "store2" | "store02" | "tienda2" | "sucursal2" => return JUAREZ,
+            "store3" | "store03" | "tienda3" | "sucursal3" => return CARRANZA,
+            _ => {}
+        }
+    }
+    name
+}
+
+// Binary PBM (P4) and ESC/POS GS v 0 both pack black pixels MSB first.
+// Regenerate from fersal/ad_studio/primitives/logos/fersal_black.svg with:
+// rsvg-convert -w 168 -b white fersal_black.svg | magick - -threshold 55% pbm:fersal-168.pbm
+// Repeat at 120 dots for narrow rolls. No image decoder is needed on the register.
+fn print_logo(buf: &mut Vec<u8>, width: PaperWidth) {
+    let (image, header, stride, rows): (&[u8], &[u8], u8, u8) = match width {
+        PaperWidth::Mm58 => (include_bytes!("fersal-120.pbm"), b"P4\n120 94\n", 15, 94),
+        PaperWidth::Mm80 => (include_bytes!("fersal-168.pbm"), b"P4\n168 131\n", 21, 131),
+    };
+    let pixels = &image[header.len()..];
+    debug_assert!(image.starts_with(header));
+    debug_assert_eq!(pixels.len(), usize::from(stride) * usize::from(rows));
+    buf.extend_from_slice(&[0x1d, b'v', b'0', 0, stride, 0, rows, 0]);
+    buf.extend_from_slice(pixels);
+}
+
+/// Design B: centered brand, line totals next to descriptions, and an enlarged grand total.
 pub fn build_receipt_bytes(
     doc: &ReceiptDocument,
     config: &ReceiptConfig,
 ) -> Result<Vec<u8>, EscPosError> {
     let cols = config.columns();
     let enc = config.encoding;
-    let mut buf = Vec::with_capacity(512);
+    let mut buf = Vec::with_capacity(4096);
+    const CENTER: &[u8] = b"\x1ba\x01";
+    const LEFT: &[u8] = b"\x1ba\x00";
+    const BOLD: &[u8] = b"\x1bE\x01";
+    const NORMAL: &[u8] = b"\x1bE\x00";
 
-    // ESC @ (Initialize) + ESC t <codepage>
-    buf.extend_from_slice(&[0x1B, 0x40]);
-    buf.extend_from_slice(&[0x1B, 0x74, enc.codepage_command_arg()]);
-
-    // Center align for store header
-    buf.extend_from_slice(&[0x1B, 0x61, 0x01]);
-    push_line(&mut buf, &doc.store_name, enc);
+    buf.extend_from_slice(&[0x1b, b'@', 0x1b, b't', enc.codepage_command_arg()]);
+    buf.extend_from_slice(CENTER);
+    print_logo(&mut buf, config.paper_width);
+    buf.extend_from_slice(BOLD);
+    push_wrapped(&mut buf, "JEANS FABRICANTES", cols, enc);
+    buf.extend_from_slice(NORMAL);
+    push_wrapped(&mut buf, &doc.store_name, cols, enc);
     for line in &config.header_lines {
-        push_line(&mut buf, line, enc);
+        push_wrapped(&mut buf, line, cols, enc);
+    }
+    let hours = "Lun a sáb 10:00 a 20:00";
+    let sunday = "Dom 10:00 a 15:00";
+    let schedule = format!("{hours} | {sunday}");
+    if schedule.chars().count() <= cols {
+        push_line(&mut buf, &schedule, enc);
+    } else {
+        push_wrapped(&mut buf, hours, cols, enc);
+        push_wrapped(&mut buf, sunday, cols, enc);
     }
 
-    // Left align for body
-    buf.extend_from_slice(&[0x1B, 0x61, 0x00]);
-    push_line(&mut buf, &"-".repeat(cols), enc);
-    push_line(
+    buf.extend_from_slice(LEFT);
+    let rule = "-".repeat(cols);
+    push_line(&mut buf, &rule, enc);
+    buf.extend_from_slice(BOLD);
+    push_pair(
         &mut buf,
-        &format!("Ticket: {}  {}", doc.ticket_number, doc.date_label),
+        &format!("Folio {}", doc.ticket_number),
+        &doc.date_label,
+        cols,
         enc,
     );
-    push_line(&mut buf, &format!("Cajero: {}", doc.cashier_name), enc);
-    push_line(&mut buf, &"-".repeat(cols), enc);
+    buf.extend_from_slice(NORMAL);
+    push_pair(&mut buf, "Cajero", &doc.cashier_name, cols, enc);
+    push_line(&mut buf, &rule, enc);
 
+    let mut count = 0_i128;
     for item in &doc.items {
-        let desc = if config.full_description {
+        count += i128::from(item.quantity);
+        let price = receipt_money(item.line_total);
+        let description: String = if config.full_description {
             item.description.clone()
         } else {
             item.description.chars().take(cols).collect()
         };
-        if config.full_description {
-            for wrapped in wrap_text(&desc, cols) {
-                push_line(&mut buf, &wrapped, enc);
-            }
+        buf.extend_from_slice(BOLD);
+        push_pair(&mut buf, &description, &price, cols, enc);
+        buf.extend_from_slice(NORMAL);
+        let detail = if config.include_unit_price {
+            format!("{} x {}", item.quantity, receipt_money(item.unit_price))
         } else {
-            push_line(&mut buf, &desc, enc);
-        }
-
-        let left = if config.include_unit_price {
-            format!("  {} x {}", item.quantity, item.unit_price)
-        } else {
-            format!("  Cant: {}", item.quantity)
+            format!("Cant: {}", item.quantity)
         };
-        let right = item.line_total.to_string();
-        push_line(&mut buf, &format_lr(&left, &right, cols), enc);
+        push_wrapped(&mut buf, &detail, cols, enc);
+    }
+    let noun = if count == 1 {
+        "artículo"
+    } else {
+        "artículos"
+    };
+    push_wrapped(&mut buf, &format!("{count} {noun}"), cols, enc);
+    push_line(&mut buf, &rule, enc);
+    if doc.discount != Money::ZERO {
+        push_pair(
+            &mut buf,
+            "Subtotal",
+            &receipt_money(doc.subtotal),
+            cols,
+            enc,
+        );
+        push_pair(
+            &mut buf,
+            "Descuento",
+            &format!("-{}", receipt_money(doc.discount)),
+            cols,
+            enc,
+        );
     }
 
-    push_line(&mut buf, &"-".repeat(cols), enc);
-    if doc.discount != Money::ZERO {
-        push_line(
-            &mut buf,
-            &format_lr("Subtotal:", &doc.subtotal.to_string(), cols),
-            enc,
-        );
-        push_line(
-            &mut buf,
-            &format_lr("Descuento:", &format!("-{}", doc.discount), cols),
-            enc,
-        );
-    }
-    push_line(
+    // GS ! double height, and double width when the entire total fits.
+    let total = receipt_money(doc.total);
+    let double_width = "Total ".len() + total.len() <= cols / 2;
+    buf.extend_from_slice(BOLD);
+    buf.extend_from_slice(&[0x1d, b'!', if double_width { 0x11 } else { 0x01 }]);
+    push_pair(
         &mut buf,
-        &format_lr("TOTAL:", &doc.total.to_string(), cols),
+        "Total",
+        &total,
+        if double_width { cols / 2 } else { cols },
         enc,
     );
+    buf.extend_from_slice(b"\x1d!\x00");
+    buf.extend_from_slice(NORMAL);
     for (method, amount) in &doc.payments {
-        push_line(
-            &mut buf,
-            &format_lr(&format!("{method}:"), &amount.to_string(), cols),
-            enc,
-        );
+        let label = if doc.payments.len() == 1 && method == "Efectivo" {
+            "Pagó con"
+        } else {
+            method
+        };
+        push_pair(&mut buf, label, &receipt_money(*amount), cols, enc);
     }
-    if doc.change != Money::ZERO {
-        push_line(
-            &mut buf,
-            &format_lr("Cambio:", &doc.change.to_string(), cols),
-            enc,
-        );
-    }
-
+    push_pair(&mut buf, "Su cambio", &receipt_money(doc.change), cols, enc);
     for note in &doc.extra_notes {
-        push_line(&mut buf, note, enc);
+        push_wrapped(&mut buf, note, cols, enc);
     }
 
-    // Center align footer
-    buf.extend_from_slice(&[0x1B, 0x61, 0x01]);
-    push_line(&mut buf, "", enc);
+    push_line(&mut buf, &rule, enc);
+    buf.extend_from_slice(CENTER);
     for line in &config.footer_lines {
-        push_line(&mut buf, line, enc);
+        buf.extend_from_slice(BOLD);
+        push_wrapped(&mut buf, line, cols, enc);
+        buf.extend_from_slice(NORMAL);
     }
+    push_wrapped(&mut buf, "No hay devolución de dinero,", cols, enc);
+    push_line(&mut buf, "solo cambios.", enc);
+    buf.push(b'\n');
+    push_wrapped(&mut buf, "Facebook: FersalFabricantes", cols, enc);
     buf.extend_from_slice(b"\n\n\n");
-
     if config.cut_paper {
-        // GS V 66 0 (feed and partial cut)
         buf.extend_from_slice(&[0x1D, 0x56, 0x42, 0x00]);
     }
     if config.open_drawer {
         buf.extend_from_slice(&drawer_kick_bytes(&config.drawer_kick)?);
     }
-
     Ok(buf)
+}
+
+fn receipt_money(amount: Money) -> String {
+    let mut text = amount.to_string();
+    let mut end = text.len() - 3; // Exclude the decimal point and centavos.
+    let start = if amount.cents() < 0 { 2 } else { 1 };
+    while end > start + 3 {
+        end -= 3;
+        text.insert(end, ',');
+    }
+    text
 }
 
 fn push_line(buf: &mut Vec<u8>, text: &str, encoding: EscPosEncoding) {
@@ -372,31 +460,175 @@ fn push_line(buf: &mut Vec<u8>, text: &str, encoding: EscPosEncoding) {
     buf.push(b'\n');
 }
 
-fn format_lr(left: &str, right: &str, cols: usize) -> String {
-    let l_len = left.chars().count();
-    let r_len = right.chars().count();
-    if l_len + r_len + 1 >= cols {
-        format!("{left} {right}")
-    } else {
-        let spaces = cols - l_len - r_len;
-        format!("{left}{}{right}", " ".repeat(spaces))
+fn push_wrapped(buf: &mut Vec<u8>, text: &str, cols: usize, enc: EscPosEncoding) {
+    for line in wrap_text(text, cols) {
+        push_line(buf, &line, enc);
+    }
+}
+
+// Keep amounts and dates intact, even when a long label consumes the first line.
+fn push_pair(buf: &mut Vec<u8>, left: &str, right: &str, cols: usize, enc: EscPosEncoding) {
+    let right_len = right.chars().count();
+    let available = cols.saturating_sub(right_len + 1);
+    if right_len >= cols || (available < cols / 2 && left.chars().count() > available) {
+        push_wrapped(buf, left, cols, enc);
+        for line in wrap_text(right, cols) {
+            push_line(buf, &format!("{line:>cols$}"), enc);
+        }
+        return;
+    }
+    let mut lines = wrap_text(left, available.max(1)).into_iter();
+    let first = lines.next().unwrap_or_default();
+    let width = cols - right_len;
+    push_line(buf, &format!("{first:<width$}{right}"), enc);
+    for line in lines {
+        push_line(buf, &line, enc);
     }
 }
 
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return vec![String::new()];
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() {
+            if line.chars().count() + 1 + word.chars().count() > width {
+                lines.push(std::mem::take(&mut line));
+            } else {
+                line.push(' ');
+            }
+        }
+        for ch in word.chars() {
+            if line.chars().count() == width {
+                lines.push(std::mem::take(&mut line));
+            }
+            line.push(ch);
+        }
     }
-    chars
-        .chunks(width)
-        .map(|chunk| chunk.iter().collect())
-        .collect()
+    lines.push(line);
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_names_take_precedence_over_generic_store_codes() {
+        assert_eq!(
+            receipt_location("Tienda", "MASTER-01"),
+            "Blanco 223 Sur, Centro, Torreón"
+        );
+        assert_eq!(
+            receipt_location("Tienda", "store2"),
+            "Juárez 210 Ote., Gómez Palacio"
+        );
+        assert_eq!(
+            receipt_location("Tienda", "store3"),
+            "Outlet Carranza 1363 Pte., Torreón"
+        );
+        assert_eq!(
+            receipt_location("GÓMEZ PALACIO", "master"),
+            receipt_location("", "store2")
+        );
+        assert_eq!(
+            receipt_location("Outlet Carranza", "store2"),
+            receipt_location("", "store3")
+        );
+        assert_eq!(receipt_location("Sucursal Norte", "N"), "Sucursal Norte");
+    }
+
+    #[test]
+    fn highlighted_total_and_logo_for_both_rolls() {
+        let doc = ReceiptDocument {
+            store_name: receipt_location("", "master").into(),
+            ticket_number: "16571".into(),
+            date_label: "20/12/2026 03:35 PM".into(),
+            cashier_name: "Administrador de la tienda".into(),
+            items: vec![ReceiptLineItem {
+                description: "KHAKI 32".into(),
+                quantity: 1,
+                unit_price: Money(49_900),
+                line_total: Money(49_900),
+            }],
+            subtotal: Money(49_900),
+            discount: Money::ZERO,
+            total: Money(49_900),
+            payments: vec![("Efectivo".into(), Money(50_000))],
+            change: Money(100),
+            extra_notes: vec![],
+        };
+        for (paper_width, stride, rows) in [(PaperWidth::Mm58, 15, 94), (PaperWidth::Mm80, 21, 131)]
+        {
+            let config = ReceiptConfig {
+                paper_width,
+                ..Default::default()
+            };
+            let job = build_receipt_bytes(&doc, &config).unwrap();
+            assert_eq!(&job[8..16], &[0x1d, b'v', b'0', 0, stride, 0, rows, 0]);
+            let text = &job[16 + usize::from(stride) * usize::from(rows)..];
+            assert!(text.starts_with(b"\x1bE\x01JEANS FABRICANTES"));
+            let total = format!(
+                "\x1d!\x11Total{:>w$}\n\x1d!\x00",
+                "$499.00",
+                w = config.columns() / 2 - 5
+            );
+            for expected in [
+                "Blanco 223 Sur, Centro, Torreón",
+                "Folio 16571",
+                "20/12/2026 03:35 PM",
+                "KHAKI 32",
+                "1 x $499.00",
+                "1 artículo",
+                &total,
+                "Pagó con",
+                "$500.00",
+                "Su cambio",
+                "$1.00",
+                "¡Gracias por su compra!",
+                "No hay devolución de dinero,",
+                "solo cambios.",
+                "Facebook: FersalFabricantes",
+            ] {
+                let encoded = encode_spanish_text(expected, config.encoding);
+                assert!(
+                    text.windows(encoded.len()).any(|part| part == encoded),
+                    "{expected}"
+                );
+            }
+            assert!(!text
+                .windows(4)
+                .any(|part| part.eq_ignore_ascii_case(b"www.")));
+            assert!(text.ends_with(b"\x1dVB\x00"));
+        }
+    }
+
+    #[test]
+    fn narrow_rows_keep_prices_and_long_references_intact() {
+        let mut out = Vec::new();
+        let price = receipt_money(Money(145_600));
+        assert_eq!(price, "$1,456.00");
+        for label in [
+            "CAMISA BORDADA MANGA LARGA AZUL MARINO TALLA M",
+            "Tarjeta (Ref: ABCDEFGHIJKLMNOPQRSTUVWXYZ)",
+        ] {
+            push_pair(&mut out, label, &price, 32, EscPosEncoding::Cp850);
+        }
+        push_pair(
+            &mut out,
+            "Folio VTA-00016572",
+            "20/12/2026 03:35 PM",
+            32,
+            EscPosEncoding::Cp850,
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.lines().all(|line| line.len() <= 32));
+        assert_eq!(text.matches("$1,456.00").count(), 2);
+        assert!(text.contains("20/12/2026 03:35 PM"));
+        assert!(text
+            .split_whitespace()
+            .collect::<String>()
+            .contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+    }
 
     #[test]
     fn encodes_spanish_accents_cp850_and_cp1252() {

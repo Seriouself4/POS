@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use chrono::Utc;
+use pos_core::escpos::{EscPosEncoding, PaperWidth};
 use pos_core::profile::SignedStoreProfile;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
@@ -212,6 +213,29 @@ pub fn import_store_profile_headless(
 
         set_setting(&conn, "printer_name", printer_name)?;
         set_setting(&conn, "printer_serial_port", printer_serial_port)?;
+        set_setting(
+            &conn,
+            "printer_paper_width",
+            match profile.printer_config.paper_width {
+                PaperWidth::Mm58 => "mm58",
+                PaperWidth::Mm80 => "mm80",
+            },
+        )?;
+        set_setting(
+            &conn,
+            "printer_columns_override",
+            &profile.printer_config.columns_override
+                .map(|columns| columns.clamp(16, 64).to_string())
+                .unwrap_or_default(),
+        )?;
+        set_setting(
+            &conn,
+            "printer_encoding",
+            match profile.printer_config.encoding {
+                EscPosEncoding::Cp850 => "cp850",
+                EscPosEncoding::Cp1252 => "cp1252",
+            },
+        )?;
         set_setting(
             &conn,
             "cash_drawer_enabled",

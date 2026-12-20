@@ -1,4 +1,4 @@
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Local, Utc};
 use pos_core::accounts::{Account, Session};
 use pos_core::domain::inventory::StoreRole;
 use pos_core::escpos::{DrawerKickConfig, EscPosEncoding, PaperWidth};
@@ -530,6 +530,11 @@ fn test_ed25519_import_store_profile_valid_and_tampered() {
 fn test_mock_printer_receipt_reprint_and_drawer_bytes() {
     let state = AppState::open_in_memory().unwrap();
     update_printer_config_headless(&state, "MOCK".to_string(), None, true).unwrap();
+    {
+        let conn = state.conn().unwrap();
+        let loaded = load_printer_config(&conn).unwrap();
+        assert_eq!(loaded.receipt, pos_core::escpos::ReceiptConfig::default());
+    }
     let prod_id = seed_product(&state, "SKU-PRT", "Zapato Piel", 95_000, 6);
 
     let receipt = create_sale_headless(
@@ -553,7 +558,17 @@ fn test_mock_printer_receipt_reprint_and_drawer_bytes() {
     assert!(receipt.printed);
     assert_eq!(state.mock_printer.recorded_jobs().len(), 1);
     let first_bytes = state.mock_printer.last_job().unwrap();
-    assert!(!first_bytes.is_empty());
+    let contains = |needle: &[u8]| first_bytes.windows(needle.len()).any(|w| w == needle);
+    assert!(contains(b"Folio"));
+    assert!(contains(b"Total"));
+    assert!(contains(b"\x1d\x76\x30"));
+    assert!(contains(b"\x1b\x70"));
+    let date_label = DateTime::parse_from_rfc3339(&receipt.created_at)
+        .unwrap()
+        .with_timezone(&Local)
+        .format("%d/%m/%Y %I:%M %p")
+        .to_string();
+    assert!(contains(date_label.as_bytes()));
 
     let reprint = reprint_last_receipt_headless(&state).unwrap();
     assert!(reprint.reprinted);
@@ -1082,6 +1097,9 @@ fn test_import_profile_reuses_migrated_store_by_code_and_applies_printer_config(
     let sk = generate_signing_keypair();
     let mut printer_cfg = sample_printer_profile();
     printer_cfg.printer_name_or_port = "COM3".to_string();
+    printer_cfg.paper_width = PaperWidth::Mm58;
+    printer_cfg.columns_override = Some(30);
+    printer_cfg.encoding = EscPosEncoding::Cp1252;
     printer_cfg.drawer_kick = DrawerKickConfig {
         pin: 0,
         t1_pulse: 25,
@@ -1127,11 +1145,39 @@ fn test_import_profile_reuses_migrated_store_by_code_and_applies_printer_config(
         assert_eq!(loaded.printer_name, "COM3");
         assert_eq!(loaded.serial_port.as_deref(), Some("COM3"));
         assert!(loaded.cash_drawer_enabled);
+        assert_eq!(loaded.receipt.paper_width, PaperWidth::Mm58);
+        assert_eq!(loaded.receipt.columns_override, Some(30));
+        assert_eq!(loaded.receipt.encoding, EscPosEncoding::Cp1252);
         assert_eq!(
             get_setting(&conn, "printer_serial_port").unwrap().as_deref(),
             Some("COM3")
         );
     }
+
+    // Switching the connection to the mock printer preserves the imported format.
+    update_printer_config_headless(&state, "MOCK".to_string(), None, true).unwrap();
+    let sale = create_sale_headless(
+        &state,
+        CreateSaleInput {
+            items: vec![SaleItemInput {
+                product_id: prod_id.clone(),
+                qty: 1,
+                unit_price_cents: 45_000,
+            }],
+            payments: vec![PaymentInput {
+                method: "card".to_string(),
+                amount_cents: 45_000,
+                reference: Some("ABC-123".to_string()),
+            }],
+            cashier_name: "Elena".to_string(),
+            print_receipt: Some(true),
+        },
+    )
+    .unwrap();
+    assert!(sale.printed);
+    let bytes = state.mock_printer.last_job().unwrap();
+    assert!(bytes.starts_with(&[0x1b, 0x40, 0x1b, 0x74, 16]));
+    assert!(bytes.windows(7).any(|w| w == b"ABC-123"));
 
     let mut disabled_printer_cfg = sample_printer_profile();
     disabled_printer_cfg.printer_name_or_port = "EPSON TM-T20III".to_string();
@@ -1165,6 +1211,8 @@ fn test_import_profile_reuses_migrated_store_by_code_and_applies_printer_config(
     assert!(!status2.cash_drawer_enabled);
 
     let conn = state.conn().unwrap();
+    let loaded = load_printer_config(&conn).unwrap();
+    assert_eq!(loaded.receipt, pos_core::escpos::ReceiptConfig::default());
     assert_eq!(
         get_setting(&conn, "printer_serial_port").unwrap().as_deref(),
         Some("")
