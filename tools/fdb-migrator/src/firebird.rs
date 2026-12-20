@@ -225,6 +225,11 @@ fn run_isql_raw(paths: &FirebirdPaths, db_path: &Path, sql: &str) -> Result<Vec<
         let lock_dir = TempDir::new().context("creating FIREBIRD_LOCK temp dir")?;
         let tmp_dir = TempDir::new().context("creating FIREBIRD_TMP temp dir")?;
         let isql_exe = paths.win32_dir.join("isql.exe");
+        // Win32 isql treats piped stdin as interactive, printing banners and
+        // SQL>/CON> prompts into the LIST output. A regular file enables batch mode.
+        let script_path = tmp_dir.path().join("query.sql");
+        fs::write(&script_path, sql).context("writing Firebird query script")?;
+        let script = fs::File::open(&script_path).context("opening Firebird query script")?;
         let output = Command::new(&isql_exe)
             .arg("-u")
             .arg("SYSDBA")
@@ -235,17 +240,8 @@ fn run_isql_raw(paths: &FirebirdPaths, db_path: &Path, sql: &str) -> Result<Vec<
             .env("FIREBIRD", &paths.win32_dir)
             .env("FIREBIRD_LOCK", lock_dir.path())
             .env("FIREBIRD_TMP", tmp_dir.path())
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write;
-                if let Some(stdin) = child.stdin.as_mut() {
-                    stdin.write_all(sql.as_bytes())?;
-                }
-                child.wait_with_output()
-            })
+            .stdin(script)
+            .output()
             .with_context(|| format!("executing {}", isql_exe.display()))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1086,6 +1082,29 @@ mod tests {
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn windows_batch_list_output_preserves_product_code_and_cp1252_name() {
+        let rows = parse_isql_list_bytes(
+            b"\r\nID                              42\r\nCODIGO                          00123\r\nDESCRIPCION                     Pantal\xf3n\r\n\r\n\r\n",
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(row_i64(&rows[0], "ID"), Some(42));
+        assert_eq!(row_text(&rows[0], "CODIGO").as_deref(), Some("00123"));
+        assert_eq!(row_text(&rows[0], "DESCRIPCION").as_deref(), Some("Pantalón"));
+    }
+
+    #[test]
+    fn list_output_retains_real_products_with_missing_codes() {
+        let rows = parse_isql_list_bytes(
+            b"\r\nID                              42\r\nCODIGO                          \r\n\r\nID                              43\r\nCODIGO                          <null>\r\n",
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(row_i64(&rows[0], "ID"), Some(42));
+        assert_eq!(row_i64(&rows[1], "ID"), Some(43));
+        assert_eq!(row_text(&rows[0], "CODIGO"), None);
+        assert_eq!(row_text(&rows[1], "CODIGO"), None);
+    }
 
     #[test]
     fn firebird_paths_from_env_resolves_override_and_default() {
