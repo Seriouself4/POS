@@ -438,25 +438,40 @@ pub fn complete_exchange_headless(
 }
 
 #[tauri::command]
-pub fn verify_exchange_pin(
+pub async fn verify_exchange_pin(
     state: tauri::State<'_, AppState>,
     pin: String,
+    cashier_nonce: Option<String>,
 ) -> Result<ExchangePinVerifyDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "exchanges").await?;
     verify_exchange_pin_headless(&state, pin)
 }
 
 #[tauri::command]
-pub fn preview_exchange(
+pub async fn preview_exchange(
     state: tauri::State<'_, AppState>,
     input: ExchangePreviewInput,
+    cashier_nonce: Option<String>,
 ) -> Result<ExchangePreviewDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "exchanges").await?;
     preview_exchange_headless(&state, input)
 }
 
 #[tauri::command]
-pub fn complete_exchange(
+pub async fn complete_exchange(
     state: tauri::State<'_, AppState>,
     input: CompleteExchangeInput,
+    cashier_nonce: Option<String>,
 ) -> Result<ExchangeResultDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "exchanges").await?;
     complete_exchange_headless(&state, input)
 }

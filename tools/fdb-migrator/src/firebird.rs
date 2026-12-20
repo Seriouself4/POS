@@ -1,6 +1,6 @@
 //! Firebird `.FDB` (ODS 11.2 & ODS 10.1 via Wine `gbak`) and JSON fixture extractor.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -625,16 +625,20 @@ fn extract_firebird_fdb(
     )?;
     let mut products = Vec::with_capacity(prod_rows.len());
     for r in &prod_rows {
-        let Some(barcode) = row_text(r, "CODIGO") else {
-            continue;
-        };
+        let barcode = row_text(r, "CODIGO")
+            .with_context(|| format!("{store_code}: empty product code, ID {:?}", row_i64(r, "ID")))?;
         let name = row_text(r, "DESCRIPCION").unwrap_or_else(|| barcode.clone());
         let department_name = row_i64(r, "DEPT").and_then(|d| dept_map.get(&d).cloned());
         let cost_cents = Money::from_f64(row_f64(r, "PCOSTO").unwrap_or(0.0));
         let price_cents = Money::from_f64(row_f64(r, "PVENTA").unwrap_or(0.0));
         let wholesale_cents = Money::from_f64(row_f64(r, "MAYOREO").unwrap_or(0.0));
         let tracks_inventory = is_fb_true(r, "USA_INVENTARIO");
-        let stock_qty = row_f64(r, "DINVENTARIO").unwrap_or(0.0).round() as i64;
+        let stock_qty = match r.get("DINVENTARIO") {
+            Some(None) => None,
+            _ => Some(row_f64(r, "DINVENTARIO")
+                .filter(|q| q.is_finite() && q.fract() == 0.0 && q.abs() < i64::MAX as f64)
+                .with_context(|| format!("{store_code}/{barcode}: DINVENTARIO unreadable or fractional; review before import"))? as i64),
+        };
         let min_stock = row_f64(r, "DINVMINIMO").unwrap_or(0.0).round() as i64;
         let is_active = r.get("ELIMINADO_EN").and_then(|o| o.as_ref()).is_none();
         let checked_at = row_ts(r, "CHECADO_EN");
@@ -642,6 +646,9 @@ fn extract_firebird_fdb(
         let last_history_at = last_hist_by_barcode.get(&barcode).copied();
 
         products.push(StoreProductRecord {
+            legacy_id: row_i64(r, "ID"),
+            size: None,
+            color: None,
             store_code: store_code.to_string(),
             store_rank,
             barcode,
@@ -1055,38 +1062,8 @@ fn extract_firebird_fdb(
         });
     }
 
-    // Ensure deterministic product order by barcode, preferring active / latest activity / positive stock
-    let max_opt_ts = |a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>| -> Option<DateTime<Utc>> {
-        match (a, b) {
-            (Some(x), Some(y)) => Some(x.max(y)),
-            (Some(x), None) => Some(x),
-            (None, Some(y)) => Some(y),
-            (None, None) => None,
-        }
-    };
-    let mut dedup_order: BTreeMap<String, StoreProductRecord> = BTreeMap::new();
-    for p in products {
-        match dedup_order.get(&p.barcode) {
-            Some(existing) => {
-                let new_key = (
-                    p.is_active,
-                    max_opt_ts(p.last_sold_at, p.last_history_at),
-                    p.stock_qty > 0,
-                );
-                let old_key = (
-                    existing.is_active,
-                    max_opt_ts(existing.last_sold_at, existing.last_history_at),
-                    existing.stock_qty > 0,
-                );
-                if new_key > old_key {
-                    dedup_order.insert(p.barcode.clone(), p);
-                }
-            }
-            None => {
-                dedup_order.insert(p.barcode.clone(), p);
-            }
-        }
-    }
+    // Preserve all source identities. Validation reports ambiguous barcodes before loading.
+    products.sort_by(|a,b| a.barcode.cmp(&b.barcode));
 
     Ok(StoreExtract {
         store_code: store_code.to_string(),
@@ -1095,7 +1072,7 @@ fn extract_firebird_fdb(
         epoch,
         epoch_signals,
         departments,
-        products: dedup_order.into_values().collect(),
+        products,
         layaway_accounts,
         sales_tickets,
         cortes,

@@ -1,3 +1,5 @@
+import { Grants, Grant, labels } from '../lib/session';
+const admin = Object.keys(labels) as Grant[];
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   act,
@@ -233,10 +235,10 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     vi.useRealTimers();
   });
 
-  it('shows Master sub-tabs (Existencias, Por surtir, Ventas / Reportes) and hides them on Satellite', async () => {
+  it('shows granted report and restock tabs and hides them after revocation', async () => {
     const onNotify = vi.fn();
     const { rerender } = render(
-      <InventoryView storeStatus={MASTER_STATUS} onNotify={onNotify} />,
+      <Grants.Provider value={admin}><InventoryView storeStatus={MASTER_STATUS} onNotify={onNotify} /></Grants.Provider>,
     );
 
     expect(await screen.findByRole('tab', { name: 'Existencias' })).toBeInTheDocument();
@@ -249,7 +251,7 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     );
 
     expect(
-      await screen.findByText(/Solo lectura en sucursal Satélite/i),
+      await screen.findByText(/Solo lectura. Solicita permiso/i),
     ).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: 'Existencias' })).not.toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /Por surtir/ })).not.toBeInTheDocument();
@@ -269,12 +271,12 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     vi.useFakeTimers();
 
     render(
-      <RestockQueuePanel
+      <Grants.Provider value={admin}><RestockQueuePanel
         storeStatus={MASTER_STATUS}
         stores={STORES}
         onNotify={onNotify}
         onInventoryChanged={onInventoryChanged}
-      />,
+      /></Grants.Provider>,
     );
 
     // Flush initial async effects (getRestockPreferences -> getRestockQueue)
@@ -469,7 +471,7 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     const noop = vi.fn();
 
     render(
-      <SalesView
+      <Grants.Provider value={admin}><SalesView
         searchInputRef={searchRef}
         cart={cart}
         selectedCartIdx={0}
@@ -489,7 +491,7 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
         cashierName="Cajero"
         onNotify={noop}
         onSaleCompleted={noop}
-      />,
+      /></Grants.Provider>,
     );
 
     await waitFor(() => {

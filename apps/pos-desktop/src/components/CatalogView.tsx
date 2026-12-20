@@ -1,3 +1,4 @@
+import { useCan } from '../lib/session';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   adjustInventory,
@@ -41,9 +42,9 @@ const EMPTY_FORM: {
 };
 
 export const CatalogView: React.FC<CatalogViewProps> = ({
-  storeStatus,
   onNotify,
 }) => {
+  const can = useCan();
   const [form, setForm] = useState(EMPTY_FORM);
   const [loadedProduct, setLoadedProduct] = useState<ProductStockDto | null>(null);
   const [storeInventories, setStoreInventories] = useState<ProductStoreStockDto[]>([]);
@@ -56,7 +57,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const lookupSeqRef = useRef(0);
   const loadedProductIdRef = useRef<string | null>(null);
   const selectingSuggestionRef = useRef(false);
-  const isMaster = storeStatus?.role === 'master';
+  const canEdit = can('catalog');
 
   async function loadStoreStocks(productId: string) {
     try {
@@ -136,11 +137,11 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     ) {
       return;
     }
-    const code = form.barcode.trim().toLowerCase();
+    const code = form.barcode.trim();
     try {
       const matches = await searchProducts({ query: form.barcode.trim(), limit: 10 });
       if (selectingSuggestionRef.current || loadedProductIdRef.current) return;
-      const exact = matches.find((p) => p.barcode.toLowerCase() === code);
+      const exact = matches.find((p) => p.barcode === code);
       if (exact) {
         await selectExistingProduct(exact);
       }
@@ -180,9 +181,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    if (!isMaster && !form.id) {
+    if ((!canEdit || !can('prices')) && !form.id) {
       onNotify(
-        'En sucursal Satélite está bloqueado crear nuevas prendas.',
+        'Necesitas permiso para crear prendas.',
         true,
       );
       return;
@@ -199,8 +200,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         barcode: form.barcode.trim(),
         name: form.name.trim(),
         category: form.category.trim() || 'General',
-        size: form.size.trim() || 'Unitalla',
-        color: form.color.trim() || 'Surtido',
+        size: form.size.trim(),
+        color: form.color.trim(),
         priceCents: parsePesosToCents(form.pricePesos),
         costCents: parsePesosToCents(form.costPesos),
         active: form.active,
@@ -221,7 +222,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       });
       onNotify(
         form.id
-          ? isMaster
+          ? canEdit
             ? `Prenda "${saved.name}" actualizada.`
             : `Precio actualizado para "${saved.name}".`
           : `Prenda "${saved.name}" guardada.`,
@@ -238,7 +239,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   }
 
   async function handleStoreAdjust(storeStock: ProductStoreStockDto) {
-    if (!isMaster || !form.id) return;
+    if (!can('adjustments') || !form.id) return;
     const raw = storeDeltas[storeStock.storeId] ?? '';
     const parsedDelta = parseInt(raw, 10);
     if (!Number.isFinite(parsedDelta) || parsedDelta === 0) {
@@ -251,7 +252,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         productId: form.id,
         storeId: storeStock.storeId,
         deltaQty: parsedDelta,
-        reason: 'Ajuste desde catálogo Master',
+        reason: 'Ajuste desde catálogo',
       });
       setStoreDeltas((prev) => ({ ...prev, [storeStock.storeId]: '' }));
       onNotify(
@@ -268,22 +269,22 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     }
   }
 
-  const nonPriceDisabled = !isMaster && Boolean(form.id);
-  const metadataDisabled = !isMaster;
+  const nonPriceDisabled = !canEdit && Boolean(form.id);
+  const metadataDisabled = !canEdit;
 
   const submitLabel = saving
     ? 'Guardando...'
     : form.id
-      ? isMaster
+      ? canEdit
         ? 'Actualizar Prenda'
         : 'Actualizar Precio'
       : 'Guardar Prenda';
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      {!isMaster && (
+      {!canEdit && (
         <div className="notice-readonly" role="status">
-          Sucursal Satélite: no es posible crear nuevas prendas. Busca una prenda existente por código o descripción para actualizar su precio.
+          Solo puedes cambiar precios. Busca una prenda existente por código o descripción para actualizar su precio.
         </div>
       )}
 
@@ -291,7 +292,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         <div className="panel-header">
           <h2>
             {form.id
-              ? isMaster
+              ? canEdit
                 ? 'Actualizar Prenda (F3 Productos)'
                 : 'Actualizar Precio (F3 Productos)'
               : 'Nueva Prenda (F3 Productos)'}
@@ -469,6 +470,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
               <label htmlFor="prod-price">Precio Venta ($)</label>
               <input
                 id="prod-price"
+                disabled={!can('prices')}
                 type="text"
                 value={form.pricePesos}
                 onChange={(e) =>
@@ -506,7 +508,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={saving || (!isMaster && !form.id)}
+              disabled={saving || ((!canEdit || !can('prices')) && !form.id)}
             >
               {submitLabel}
             </button>
@@ -530,14 +532,14 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   <th>Rol</th>
                   <th className="num">Existencia</th>
                   <th className="num">Apartados</th>
-                  {isMaster && <th>Ajuste (Master)</th>}
+                  {can('adjustments') && <th>Ajuste</th>}
                 </tr>
               </thead>
               <tbody>
                 {storeInventories.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={isMaster ? 5 : 4}
+                      colSpan={can('adjustments') ? 5 : 4}
                       style={{
                         textAlign: 'center',
                         color: 'var(--text-muted)',
@@ -552,9 +554,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                     <tr key={s.storeId}>
                       <td style={{ fontWeight: 600 }}>{s.storeName}</td>
                       <td>{s.role === 'master' ? 'Master' : 'Satélite'}</td>
-                      <td className="num">{s.stockQty}</td>
+                      <td className="num">{s.stockKnown === false ? 'Sin dato' : s.stockQty}</td>
                       <td className="num">{s.apartadosQty}</td>
-                      {isMaster && (
+                      {can('adjustments') && (
                         <td>
                           <div className="row" style={{ gap: 6 }}>
                             <input

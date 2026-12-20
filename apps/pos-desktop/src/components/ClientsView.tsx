@@ -1,3 +1,4 @@
+import { useCan } from '../lib/session';
 import React, { useEffect, useState } from 'react';
 import {
   cancelLayaway,
@@ -40,6 +41,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   onLayawaysChanged,
   onNotify,
 }) => {
+  const canLayaway = useCan()('layaways');
   // Clients state
   const [clientQuery, setClientQuery] = useState('');
   const [clients, setClients] = useState<ClientDto[]>([]);
@@ -119,9 +121,11 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
 
   useEffect(() => {
     void loadClients('');
-    void loadProducts('');
-    void loadLayaways('');
-  }, []);
+    if (canLayaway) {
+      void loadProducts('');
+      void loadLayaways('');
+    }
+  }, [canLayaway]);
 
   async function handleCreateClient(e: React.FormEvent) {
     e.preventDefault();
@@ -465,7 +469,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
           </div>
         </div>
 
-        <div className="panel">
+        {canLayaway && <div className="panel">
           <div className="panel-header">
             <h2>
               {selectedClient
@@ -641,11 +645,11 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
               </button>
             </form>
           )}
-        </div>
+        </div>}
       </div>
 
       {/* Right column: Active Layaways + Inline Payment */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {canLayaway && <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div className="panel">
           <div className="panel-header">
             <h2>Apartados Activos</h2>
@@ -877,7 +881,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
             </form>
           </div>
         )}
-      </div>
+      </div>}
     </div>
   );
 };

@@ -1,3 +1,4 @@
+pub mod cashier;
 pub mod commands;
 pub mod db;
 pub mod hardware;
@@ -65,6 +66,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            cashier::cashier_status, cashier::cashier_login, cashier::cashier_logout, cashier::cashier_bootstrap, cashier::cashier_save, cashier::cashier_list, cashier::cashier_list_conflicts, cashier::cashier_resolve_conflict,
             commands::config::get_store_status,
             commands::config::import_store_profile,
             commands::config::import_seed_database,

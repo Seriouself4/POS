@@ -12,7 +12,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::db::{ensure_master, get_setting, set_setting, AppState};
+use crate::db::{get_setting, set_setting, AppState};
+
+const DENIED: &str = "Sesión vencida o sin permiso. Inicia sesión de nuevo.";
 
 const RESTOCK_CUTOFF_SETTING_KEY: &str = "restock_cutoff_utc";
 const RESTOCK_PINNED_STORE_SETTING_KEY: &str = "restock_pinned_store_id";
@@ -72,12 +74,16 @@ fn sales_group_by_param(group_by: SalesGroupBy) -> &'static str {
     }
 }
 
-fn load_remote_config(conn: &Connection) -> Result<(String, String), String> {
+fn load_remote_config(conn: &Connection) -> Result<(String, String, Option<String>), String> {
     let server_url = get_setting(conn, "server_url")?.unwrap_or_default();
     let sync_token = get_setting(conn, "sync_token")?.unwrap_or_default();
+    let session_token = crate::cashier::current(conn)?
+        .map(|s| s.token)
+        .filter(|t| !t.is_empty());
     Ok((
         server_url.trim().trim_end_matches('/').to_string(),
         sync_token.trim().to_string(),
+        session_token,
     ))
 }
 
@@ -493,9 +499,8 @@ pub async fn get_sales_report_headless(
     }
     let normalized_store_id = trim_non_empty(store_id.as_deref());
 
-    let (server_url, sync_token) = {
+    let (server_url, sync_token, session_token) = {
         let conn = state.conn()?;
-        ensure_master(&conn)?;
         load_remote_config(&conn)?
     };
 
@@ -522,6 +527,9 @@ pub async fn get_sales_report_headless(
             .timeout(Duration::from_secs(REMOTE_TIMEOUT_SECS));
         if !sync_token.is_empty() {
             req = req.bearer_auth(&sync_token);
+        }
+        if let Some(tok) = session_token.as_deref() {
+            req = req.header("x-cashier-session", tok);
         }
 
         match req.send().await {
@@ -551,7 +559,6 @@ pub async fn get_sales_report_headless(
     }
 
     let conn = state.conn()?;
-    ensure_master(&conn)?;
     query_sales_report_sqlite(
         &conn,
         start_dt,
@@ -569,7 +576,10 @@ pub async fn get_sales_report(
     end_utc: String,
     store_id: Option<String>,
     group_by: SalesGroupBy,
+    cashier_nonce: Option<String>,
 ) -> Result<SalesReportResponseDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "reports").await?;
     get_sales_report_headless(&state, start_utc, end_utc, store_id, group_by).await
 }
 
@@ -584,9 +594,8 @@ pub async fn get_restock_queue_headless(
     }
     let today_start_dt = parse_rfc3339_utc(&today_start_utc, "today_start_utc")?;
 
-    let (server_url, sync_token) = {
+    let (server_url, sync_token, session_token) = {
         let conn = state.conn()?;
-        ensure_master(&conn)?;
         load_remote_config(&conn)?
     };
 
@@ -606,6 +615,9 @@ pub async fn get_restock_queue_headless(
             .timeout(Duration::from_secs(REMOTE_TIMEOUT_SECS));
         if !sync_token.is_empty() {
             req = req.bearer_auth(&sync_token);
+        }
+        if let Some(tok) = session_token.as_deref() {
+            req = req.header("x-cashier-session", tok);
         }
 
         match req.send().await {
@@ -635,7 +647,6 @@ pub async fn get_restock_queue_headless(
     }
 
     let conn = state.conn()?;
-    ensure_master(&conn)?;
     query_restock_queue_sqlite(&conn, &trimmed_store_id, today_start_dt, fallback_notice)
 }
 
@@ -644,7 +655,10 @@ pub async fn get_restock_queue(
     state: tauri::State<'_, AppState>,
     store_id: String,
     today_start_utc: String,
+    cashier_nonce: Option<String>,
 ) -> Result<RestockQueueResponseDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "restock").await?;
     get_restock_queue_headless(&state, store_id, today_start_utc).await
 }
 
@@ -664,9 +678,8 @@ pub async fn reset_restock_queue_headless(
     };
     let cutoff_str = resolved_cutoff.to_rfc3339();
 
-    let (server_url, sync_token) = {
+    let (server_url, sync_token, session_token) = {
         let conn = state.conn()?;
-        ensure_master(&conn)?;
         load_remote_config(&conn)?
     };
 
@@ -686,6 +699,9 @@ pub async fn reset_restock_queue_headless(
             .timeout(Duration::from_secs(REMOTE_TIMEOUT_SECS));
         if !sync_token.is_empty() {
             req = req.bearer_auth(&sync_token);
+        }
+        if let Some(tok) = session_token.as_deref() {
+            req = req.header("x-cashier-session", tok);
         }
 
         match req.send().await {
@@ -725,7 +741,6 @@ pub async fn reset_restock_queue_headless(
     }
 
     let conn = state.conn()?;
-    ensure_master(&conn)?;
     let _store_name = resolve_store_name_sqlite(&conn, &trimmed_store_id)?;
     upsert_store_restock_cutoff(&conn, &trimmed_store_id, &cutoff_str)?;
 
@@ -742,13 +757,15 @@ pub async fn reset_restock_queue(
     state: tauri::State<'_, AppState>,
     store_id: String,
     cutoff_utc: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<ResetRestockQueueResponseDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "restock_reset").await?;
     reset_restock_queue_headless(&state, store_id, cutoff_utc).await
 }
 
 pub fn get_restock_preferences_headless(state: &AppState) -> Result<RestockPreferencesDto, String> {
     let conn = state.conn()?;
-    ensure_master(&conn)?;
     let pinned_store_id = get_setting(&conn, RESTOCK_PINNED_STORE_SETTING_KEY)?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -756,9 +773,12 @@ pub fn get_restock_preferences_headless(state: &AppState) -> Result<RestockPrefe
 }
 
 #[tauri::command]
-pub fn get_restock_preferences(
+pub async fn get_restock_preferences(
     state: tauri::State<'_, AppState>,
+    cashier_nonce: Option<String>,
 ) -> Result<RestockPreferencesDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "restock").await?;
     get_restock_preferences_headless(&state)
 }
 
@@ -767,7 +787,6 @@ pub fn set_restock_pinned_store_headless(
     store_id: Option<String>,
 ) -> Result<RestockPreferencesDto, String> {
     let conn = state.conn()?;
-    ensure_master(&conn)?;
     let normalized = trim_non_empty(store_id.as_deref());
     set_setting(
         &conn,
@@ -780,10 +799,13 @@ pub fn set_restock_pinned_store_headless(
 }
 
 #[tauri::command]
-pub fn set_restock_pinned_store(
+pub async fn set_restock_pinned_store(
     state: tauri::State<'_, AppState>,
     store_id: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<RestockPreferencesDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "restock").await?;
     set_restock_pinned_store_headless(&state, store_id)
 }
 
@@ -832,11 +854,6 @@ pub fn export_sales_report_csv_headless(
     filename_hint: String,
     output_dir: Option<String>,
 ) -> Result<CsvExportResultDto, String> {
-    {
-        let conn = state.conn()?;
-        ensure_master(&conn)?;
-    }
-
     let csv_content = sales_report_to_csv(&report);
     let filename = sanitize_csv_filename(&filename_hint);
     let target_dir = resolve_export_dir(&state.db_path, output_dir.as_deref());
@@ -862,11 +879,14 @@ pub fn export_sales_report_csv_headless(
 }
 
 #[tauri::command]
-pub fn export_sales_report_csv(
+pub async fn export_sales_report_csv(
     state: tauri::State<'_, AppState>,
     report: SalesReportResponseDto,
     filename_hint: String,
     output_dir: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<CsvExportResultDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "reports").await?;
     export_sales_report_csv_headless(&state, report, filename_hint, output_dir)
 }

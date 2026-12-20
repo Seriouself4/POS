@@ -107,8 +107,9 @@ Because internal binaries are not EV-signed, Windows SmartScreen may show **"Win
   3. El script decodifica Firebird 1.5 ODS 10.1 (`NONE` -> **`CP1252`** -> **UTF-8 NFC**), poda clientes en saldo cero y genera los CSVs en `C:\POS-LocalTest\plan\`.
 - **English:** If reading the live `PDVDATA.FDB`, close *Abarrotes PDV* briefly (~5s) while copying (no need to close if using an already-exported `.fdb`/`.fbk`/`.zip`). Double-click **`1-Preparar-Prueba-Local.bat`**, confirm your exported file (or pick it via Windows file dialog), wait for SHA-256 + `+R` confirmation, and inspect outputs in `C:\POS-LocalTest\plan\`.
 
-### Revisión de CSVs antes de aplicar / CSV Review (`product-merges.csv` & `layaway-review.csv`)
-- **`C:\POS-LocalTest\plan\product-merges.csv`:** Revise los productos normalizados y duplicados detectados; confirme nombres, precios y códigos de barras.
+### Revisión de CSVs antes de aplicar / CSV Review (`product-outcomes.csv`, `product-merges.csv` & `layaway-review.csv`)
+- **`C:\POS-LocalTest\plan\product-outcomes.csv`:** Trazabilidad fila por fila de cada producto origen hacia el catálogo final (`source_stock` vs `target_shop_stock`, `action`, `review_required`, `review_reason`, `conflict`). Revise filas con stock negativo, `NULL` o no resuelto antes de aplicar.
+- **`C:\POS-LocalTest\plan\product-merges.csv`:** Revise los productos normalizados y duplicados detectados; confirme nombres, tallas/colores, precios y códigos de barras (variantes distintas como *caballero bombacho* o `"black"` vs `"negro"` se conservan separadas).
 - **`C:\POS-LocalTest\plan\layaway-review.csv`:** Apartados con saldo positivo agrupados por antigüedad (**`<=60d`**, **`61-365d`**, **`>365d`**). La columna `action` viene en **`IMPORT`**; cámbiela a **`WRITE_OFF`** en apartados incobrables antiguos si desea excluirlos. Todos los apartados importados llevan **`stock_already_deducted = true`** (no vuelven a descontar inventario al liquidarse).
 
 ### Paso 2 — `2-Configurar-Hardware-Local.bat` (Hardware y coexistencia)
@@ -128,7 +129,8 @@ Because internal binaries are not EV-signed, Windows SmartScreen may show **"Win
   2. En el primer arranque, la impresora inicia en modo seguro **`MOCK`** (no imprime accidentalmente).
   3. Presione **`F8`** (**`F8 Config`**) -> **Importar Perfil de Sucursal (1 clic)** -> **Seleccionar `store-profile.json`** y elija `C:\POS-LocalTest\store-profile.json` (si no se cargó automáticamente).
   4. Confirme en **`F8 Config`** que **Rol** muestra **`Master`** y **Servidor Sync** muestra **`No configurado`** (modo offline).
-- **English:** Double-click **`3-Iniciar-Prueba-Local.bat`** (`run-local-test.ps1`), press **`F8`** (**`F8 Config`**) -> **Importar Perfil de Sucursal (1 clic)** -> select `C:\POS-LocalTest\store-profile.json`, and verify `Master` role and offline status (`No configurado`).
+  5. **Bootstrap local y permisos de cajero (LocalTest):** Cree o inicie sesión con su cuenta de administrador/cajero local. En prueba local aislada (`LocalTest`), las concesiones (*grants*) compartidas de cajero usan **autoridad local persistente sin expiración** (no requieren renovación de arrendamiento de 24 h contra `master-server`).
+- **English:** Double-click **`3-Iniciar-Prueba-Local.bat`** (`run-local-test.ps1`), press **`F8`** (**`F8 Config`**) -> **Importar Perfil de Sucursal (1 clic)** -> select `C:\POS-LocalTest\store-profile.json`, verify `Master` role and offline status (`No configurado`), and complete local cashier bootstrap (in `LocalTest`, shared cashier grants use persistent local authority without expiry).
 
 ---
 
@@ -144,7 +146,8 @@ Atajos exactos en `POS Boutique` (`App.tsx` / `usePosHotkeys.ts`):
   - Nuevo apartado (`Abrir Apartado` -> abono -> liquidación total): **descuenta stock** y **elimina el cliente** si no quedan otros apartados abiertos.
   - Apartado migrado (`stock_already_deducted = true`): al liquidarlo **NO vuelve a descontar inventario** y **elimina el cliente** si ya no tiene otros apartados abiertos.
   - Confirmar banner superior **`Apartados vencidos (>60 días): N`** -> **Ver en F2 Clientes**.
-- [ ] **Catálogo (`F3 Productos`), Inventario (`F4 Inventario`) y Corte (`F6 Corte`):** Confirmar edición de precio en `F3`, ajuste manual habilitado en `F4` (rol `Master`) con insignia `Apartados: N`, y totales en `F6`.
+- [ ] **Catálogo (`F3 Productos`), Inventario (`F4 Inventario`) y Corte (`F6 Corte`):** Confirmar edición de precio en `F3`, ajuste manual habilitado en `F4` según los **permisos compartidos del cajero** (no exclusivo de `Master`) con insignia `Apartados: N`, y totales en `F6`.
+- [ ] **Interfaz en español a `1280×800`:** Validar legibilidad sin recortes horizontales ni botones ocultos en `F1 Venta`, `F2 Clientes`, `F3 Productos`, `F4 Inventario`, `F6 Corte`, `F7` Historial, `F8 Config` y `F9 Cambio`, verificando sesión activa de cajero, mensajes de permiso y flujo completo de venta/apartado/ajuste/corte.
 - [ ] **Verificación en *Abarrotes PDV*:** Confirmar que el sistema original sigue exactamente igual que antes de la prueba.
 
 ---

@@ -259,6 +259,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
                     <td>
                       <StockReadout
                         stockQty={prod.stockQty}
+                        stockKnown={prod.stockKnown}
                         apartadosQty={prod.apartadosQty}
                       />
                     </td>
@@ -373,7 +374,9 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
           {requiresPinGate && (
             <div className="notice-readonly">
               <div style={{ marginBottom: 6 }}>
-                Cambio sin ticket requiere autorización con PIN de supervisor.
+                {hasTicket
+                  ? 'Este cambio requiere autorización con PIN de supervisor.'
+                  : 'Cambio sin ticket requiere autorización con PIN de supervisor.'}
               </div>
               <div className="row">
                 <input

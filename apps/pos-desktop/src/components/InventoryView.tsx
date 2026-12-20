@@ -1,3 +1,4 @@
+import { useCan } from '../lib/session';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   adjustInventory,
@@ -18,7 +19,7 @@ import {
 import { SalesReportPanel } from './SalesReportPanel';
 import { StockReadout } from './StockReadout';
 
-type MasterInventoryTab = 'stock' | 'restock' | 'reports';
+type InventoryTab = 'stock' | 'restock' | 'reports';
 
 interface InventoryViewProps {
   storeStatus: StoreStatusDto;
@@ -29,9 +30,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   storeStatus,
   onNotify,
 }) => {
-  const isMaster = storeStatus.role === 'master';
+  const can = useCan();
+  const canAdjust = can('adjustments');
+  const restock = can('restock');
+  const reports = can('reports');
 
-  const [activeTab, setActiveTab] = useState<MasterInventoryTab>('stock');
+  const [activeTab, setActiveTab] = useState<InventoryTab>('stock');
   const [pendingRestockCount, setPendingRestockCount] = useState<number | null>(
     null,
   );
@@ -42,15 +46,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [stores, setStores] = useState<StoreDto[]>([]);
   const [selectedStoreId, setSelectedStoreId] = useState(storeStatus.storeId);
 
-  // Manual row adjustment state (Master only)
+  // Manual row adjustment state
   const [editingProduct, setEditingProduct] = useState<ProductStockDto | null>(
     null,
   );
   const [deltaQty, setDeltaQty] = useState('1');
-  const [reason, setReason] = useState('Ajuste de inventario Master');
+  const [reason, setReason] = useState('Ajuste de inventario');
   const [submitting, setSubmitting] = useState(false);
 
-  // Quick scanner restock state (Master only)
+  // Quick scanner restock state
   const [scanBarcode, setScanBarcode] = useState('');
   const [scanQty, setScanQty] = useState('1');
   const [scannedProduct, setScannedProduct] = useState<ProductStockDto | null>(
@@ -68,7 +72,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     try {
       const list = await listInventory({
         query: q.trim() || undefined,
-        storeId: isMaster ? storeId : undefined,
+        storeId: canAdjust ? storeId : undefined,
       });
       setItems(list);
     } catch (err) {
@@ -82,11 +86,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   useEffect(() => {
     setSelectedStoreId(storeStatus.storeId);
     void loadInventory('', storeStatus.storeId);
-    if (isMaster) {
+    if (canAdjust || restock || reports) {
       let cancelled = false;
       void Promise.all([
         listStores(),
-        getRestockPreferences().catch(() => ({ pinnedStoreId: null })),
+        !restock ? { pinnedStoreId: null } : getRestockPreferences().catch(() => ({ pinnedStoreId: null })),
       ])
         .then(([storeList, prefs]) => {
           if (cancelled) return;
@@ -96,7 +100,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             prefs.pinnedStoreId,
             storeStatus.storeId,
           );
-          if (defaultRestockStore) {
+          if (restock && defaultRestockStore) {
             void getRestockQueue({
               storeId: defaultRestockStore,
               todayStartUtc: getTodayLocalStartUtc(),
@@ -122,7 +126,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       setActiveTab('stock');
       setPendingRestockCount(null);
     }
-  }, [isMaster, storeStatus.storeId]);
+  }, [canAdjust, restock, reports, storeStatus.storeId]);
 
   async function handleStoreChange(nextStoreId: string) {
     setSelectedStoreId(nextStoreId);
@@ -142,7 +146,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     try {
       const matches = await searchProducts({ query: code, limit: 20 });
       const exact = matches.find(
-        (p) => p.barcode.toLowerCase() === code.toLowerCase(),
+        (p) => p.barcode === code,
       );
       if (!exact) {
         setScannedProduct(null);
@@ -150,17 +154,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         onNotify(`No se encontró prenda con código "${code}".`, true);
         return;
       }
-      let storeStock = exact.stockQty;
+      let storeStock: number | null = null;
       const inList = items.find((i) => i.id === exact.id);
       if (inList) {
-        storeStock = inList.stockQty;
+        storeStock = inList.stockKnown === false ? null : inList.stockQty;
       } else {
         const storeItems = await listInventory({
           query: exact.barcode,
           storeId: selectedStoreId,
         });
         const foundInStore = storeItems.find((i) => i.id === exact.id);
-        if (foundInStore) storeStock = foundInStore.stockQty;
+        if (foundInStore && foundInStore.stockKnown !== false) storeStock = foundInStore.stockQty;
       }
       setScannedProduct(exact);
       setScannedStoreStock(storeStock);
@@ -178,7 +182,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   }
 
   async function submitQuickScan() {
-    if (!isMaster || !scannedProduct) return;
+    if (!canAdjust || !scannedProduct) return;
     const qty = parseInt(scanQty, 10);
     if (!Number.isFinite(qty) || qty === 0) {
       onNotify('La cantidad debe ser un entero distinto de 0.', true);
@@ -190,7 +194,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         productId: scannedProduct.id,
         storeId: selectedStoreId,
         deltaQty: qty,
-        reason: 'Ingreso por escaneo Master',
+        reason: 'Ingreso por escaneo',
       });
       if (qty > 0) {
         void triggerSync().catch(() => undefined);
@@ -227,7 +231,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   async function handleAdjustSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!isMaster || !editingProduct) return;
+    if (!canAdjust || !editingProduct) return;
     const parsedDelta = parseInt(deltaQty, 10);
     if (!Number.isFinite(parsedDelta) || parsedDelta === 0) {
       onNotify('La cantidad de ajuste debe ser distinta de 0.', true);
@@ -239,7 +243,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         productId: editingProduct.id,
         storeId: selectedStoreId,
         deltaQty: parsedDelta,
-        reason: reason.trim() || 'Ajuste manual Master',
+        reason: reason.trim() || 'Ajuste manual',
       });
       if (parsedDelta > 0) {
         void triggerSync().catch(() => undefined);
@@ -266,8 +270,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      {isMaster && (
-        <div className="subtabs-bar" role="tablist" aria-label="Vistas de inventario Master">
+      {(restock || reports) && (
+        <div className="subtabs-bar" role="tablist" aria-label="Vistas de inventario">
           <button
             type="button"
             role="tab"
@@ -277,7 +281,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           >
             Existencias
           </button>
-          <button
+          {restock && <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'restock'}
@@ -290,8 +294,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 {pendingRestockCount}
               </span>
             )}
-          </button>
-          <button
+          </button>}
+          {reports && <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'reports'}
@@ -299,17 +303,17 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             onClick={() => setActiveTab('reports')}
           >
             Ventas / Reportes
-          </button>
+          </button>}
         </div>
       )}
 
-      {!isMaster && (
+      {!canAdjust && (
         <div className="notice-readonly" role="status">
-          Solo lectura en sucursal Satélite — ajustes únicamente en Master
+          Solo lectura. Solicita permiso para ajustar inventario.
         </div>
       )}
 
-      {isMaster && activeTab === 'restock' && (
+      {restock && activeTab === 'restock' && (
         <RestockQueuePanel
           storeStatus={storeStatus}
           stores={stores}
@@ -320,7 +324,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         />
       )}
 
-      {isMaster && activeTab === 'reports' && (
+      {reports && activeTab === 'reports' && (
         <SalesReportPanel
           storeStatus={storeStatus}
           stores={stores}
@@ -328,12 +332,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         />
       )}
 
-      {(!isMaster || activeTab === 'stock') && (
+      {activeTab === 'stock' && (
         <>
-          {isMaster && (
+          {canAdjust && (
         <div className="panel">
           <div className="panel-header">
-            <h2>Ingreso Rápido por Escáner (Master)</h2>
+            <h2>Ingreso Rápido por Escáner</h2>
             <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
               Destino: {selectedStoreLabel}
             </span>
@@ -388,7 +392,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
               </span>
               <span>
                 Stock actual en {selectedStoreLabel}:{' '}
-                <strong>{scannedStoreStock ?? scannedProduct.stockQty}</strong>
+                <strong>{scannedStoreStock ?? 'Sin dato'}</strong>
               </span>
             </div>
           )}
@@ -399,12 +403,12 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         <div className="panel-header">
           <h2>Inventario de Sucursal (F4 Inventario)</h2>
           <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-            Sucursal: {selectedStoreLabel} ({isMaster ? 'Master' : 'Satélite'})
+            Sucursal: {selectedStoreLabel}
           </span>
         </div>
 
         <div className="row" style={{ marginBottom: 8 }}>
-          {isMaster && (
+          {canAdjust && (
             <div className="field" style={{ minWidth: 220 }}>
               <label htmlFor="inv-store-select">Sucursal destino</label>
               <select
@@ -454,7 +458,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 <th>Talla / Color</th>
                 <th className="num">Precio</th>
                 <th>Existencia y Apartados</th>
-                {isMaster && <th>Ajuste (Master)</th>}
+                {canAdjust && <th>Ajuste</th>}
               </tr>
             </thead>
             <tbody>
@@ -473,11 +477,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   <td className="num">{formatCents(item.priceCents)}</td>
                   <td>
                     <StockReadout
-                      stockQty={item.stockQty}
+                      stockKnown={item.stockKnown} stockQty={item.stockQty}
                       apartadosQty={item.apartadosQty}
                     />
                   </td>
-                  {isMaster && (
+                  {canAdjust && (
                     <td>
                       <button
                         type="button"
@@ -495,7 +499,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         </div>
       </div>
 
-      {isMaster && editingProduct && (
+      {canAdjust && editingProduct && (
         <div className="panel">
           <div className="panel-header">
             <h2>Ajustar Existencia: {editingProduct.name}</h2>

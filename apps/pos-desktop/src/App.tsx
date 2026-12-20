@@ -1,3 +1,6 @@
+import { SessionGate, SignedIn } from './components/SessionGate';
+import { Accounts } from './components/Accounts';
+import { useCan } from './lib/session';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   getOverdue60dLayaways,
@@ -35,7 +38,22 @@ const DEFAULT_STORE_STATUS: StoreStatusDto = {
   isDefaultEmptyDb: false,
 };
 
-export const App: React.FC = () => {
+export const App: React.FC = () => (
+  <SessionGate>{props => <Workspace {...props}/>}</SessionGate>
+);
+
+function Workspace({session, logout, refresh}: SignedIn) {
+  const can = useCan();
+  const [accountsModal, setAccountsModal] = useState<'accounts' | 'conflicts' | null>(null);
+  const allowed: Record<PosTab,boolean> = {
+    ventas: can('checkout') || can('history'),
+    clientes: can('layaways') || can('clients'),
+    inventario: can('checkout') || can('adjustments') || can('reports') || can('restock'),
+    productos: can('catalog') || can('prices'),
+    config: can('configuration'), corte: can('corte'),
+  };
+  const canSell = can('checkout');
+  const canLayaway = can('layaways');
   const [activeTab, setActiveTab] = useState<PosTab>('ventas');
   const [storeStatus, setStoreStatus] = useState<StoreStatusDto>(DEFAULT_STORE_STATUS);
   const [overdueLayaways, setOverdueLayaways] = useState<LayawayDto[]>([]);
@@ -51,7 +69,7 @@ export const App: React.FC = () => {
     text: string;
     isError: boolean;
   } | null>(null);
-  const [cashierName] = useState('Cajero');
+  const cashierName = session.account!.username;
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const noticeIdRef = useRef(0);
@@ -70,13 +88,14 @@ export const App: React.FC = () => {
   }, [notice?.id]);
 
   const refreshOverdue = useCallback(async () => {
+    if (!canLayaway) return;
     try {
       const list = await getOverdue60dLayaways();
       setOverdueLayaways(list);
     } catch {
       // ignore background refresh error
     }
-  }, []);
+  }, [canLayaway]);
 
   const refreshStoreStatus = useCallback(async () => {
     try {
@@ -177,42 +196,50 @@ export const App: React.FC = () => {
     setCheckoutOpen(true);
   }, [cart.length, notify]);
 
-  usePosHotkeys({
+  function permit(ok: boolean) {
+    if (!ok) notify(session.offline ? 'Reconecta para realizar esta acción.' : 'Tu cuenta no tiene permiso para esta acción.', true);
+    return ok;
+  }
+  usePosHotkeys(accountsModal !== null ? {} : {
     onF1: () => {
+      if (!permit(allowed.ventas)) return;
       setActiveTab('ventas');
       setTimeout(() => searchInputRef.current?.focus(), 0);
     },
     onF2: () => {
+      if (!permit(allowed.clientes)) return;
       setClientsInitialOnlyOverdue(false);
       setActiveTab('clientes');
     },
-    onF3: () => setActiveTab('productos'),
-    onF4: () => setActiveTab('inventario'),
+    onF3: () => permit(allowed.productos) && setActiveTab('productos'),
+    onF4: () => permit(allowed.inventario) && setActiveTab('inventario'),
     onF5: () => {
+      if (!permit(allowed.clientes)) return;
       setClientsInitialOnlyOverdue(false);
       setActiveTab('clientes');
     },
-    onF6: () => setActiveTab('corte'),
+    onF6: () => permit(allowed.corte) && setActiveTab('corte'),
     onF7: () => {
+      if (!permit(can('history'))) return;
       setActiveTab('ventas');
       setHistoryOpen(true);
     },
-    onF8: () => setActiveTab('config'),
-    onF9: () => setExchangeOpen(true),
-    onF10: () => void handleReprintLast(),
-    onF11: () => void handleOpenDrawer(),
-    onF12: handleOpenCheckout,
+    onF8: () => permit(allowed.config) && setActiveTab('config'),
+    onF9: () => permit(can('exchanges')) && setExchangeOpen(true),
+    onF10: () => permit(can('history')) && void handleReprintLast(),
+    onF11: () => permit(can('history')) && void handleOpenDrawer(),
+    onF12: () => permit(canSell) && handleOpenCheckout(),
     onInsert: () => {
-      if (activeTab === 'ventas') {
+      if (canSell && activeTab === 'ventas') {
         handleIncrementSelected();
       }
     },
     onDelete: () => {
-      if (activeTab === 'ventas') {
+      if (canSell && activeTab === 'ventas') {
         handleRemoveSelected();
       }
     },
-    onCtrlP: () => void handleReprintLast(),
+    onCtrlP: () => permit(can('history')) && void handleReprintLast(),
     onEscape: () => {
       if (historyOpen) {
         setHistoryOpen(false);
@@ -233,6 +260,15 @@ export const App: React.FC = () => {
     { tab: 'config', label: 'F8 Config' },
   ];
 
+  if (accountsModal && can('accounts')) {
+    return (
+      <Accounts
+        initialTab={accountsModal}
+        close={() => setAccountsModal(null)}
+        refresh={refresh}
+      />
+    );
+  }
   return (
     <div className="pos-shell">
       <header className="pos-topbar">
@@ -245,12 +281,30 @@ export const App: React.FC = () => {
         <div className="pos-status-strip">
           <span>{storeStatus.storeName}</span>
           <span>Cajero: {cashierName}</span>
-          <span>Pendientes sync: {storeStatus.syncPendingCount}</span>
+          <span>Por enviar: {storeStatus.syncPendingCount}</span>
+          {session.conflicts > 0 && (
+            can('accounts') ? (
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => setAccountsModal('conflicts')}
+              >
+                En revisión: {session.conflicts}
+              </button>
+            ) : (
+              <span role="alert">En revisión: {session.conflicts}</span>
+            )
+          )}
+          {session.offline && <span>Sin conexión · ventas y apartados hasta {session.expiresAt && new Date(session.expiresAt).toLocaleString('es-MX')}</span>}
+          {can('accounts') && <button className="btn" onClick={() => setAccountsModal('accounts')}>Cuentas</button>}
+          <button className="btn" onClick={() => {
+            if (!cart.length || window.confirm('Se descartará la venta sin cobrar. ¿Cerrar sesión?')) logout();
+          }}>Salir / cambiar</button>
         </div>
       </header>
 
       <nav className="pos-nav" aria-label="Navegación principal">
-        {navItems.map((item) => (
+        {navItems.filter(item => allowed[item.tab]).map((item) => (
           <button
             key={item.tab}
             type="button"
@@ -265,30 +319,30 @@ export const App: React.FC = () => {
             {item.label}
           </button>
         ))}
-        <button
+        {can('exchanges') && <button
           type="button"
           className="nav-btn action"
           onClick={() => setExchangeOpen(true)}
         >
           F9 Cambio
-        </button>
-        <button
+        </button>}
+        {can('history') && <button
           type="button"
           className="nav-btn action"
           onClick={() => void handleOpenDrawer()}
         >
           F11 Cajón
-        </button>
-        <button
+        </button>}
+        {canSell && <button
           type="button"
           className="nav-btn cobrar"
           onClick={handleOpenCheckout}
         >
           F12 Cobrar
-        </button>
+        </button>}
       </nav>
 
-      {storeStatus?.isDefaultEmptyDb && !setupBannerDismissed && (
+      {allowed.config && storeStatus?.isDefaultEmptyDb && !setupBannerDismissed && (
         <div className="overdue-banner" role="region" aria-label="Configuración inicial">
           <span>
             Base de datos inicial vacía — importa tu archivo .db, store-profile.json o credenciales en F8 Config.
@@ -308,7 +362,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {overdueLayaways.length > 0 && (
+      {canLayaway && overdueLayaways.length > 0 && (
         <div className="overdue-banner" role="alert">
           <span>
             Apartados vencidos (&gt;60 días): {overdueLayaways.length}
@@ -343,7 +397,8 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {activeTab === 'ventas' && (
+        {!allowed[activeTab] && <p className="notice-readonly">Selecciona una acción disponible o solicita permisos al administrador.</p>}
+        {allowed.ventas && activeTab === 'ventas' && (
           <SalesView
             searchInputRef={searchInputRef}
             cart={cart}
@@ -353,10 +408,10 @@ export const App: React.FC = () => {
             onIncrementSelected={handleIncrementSelected}
             onRemoveSelected={handleRemoveSelected}
             onClearCart={() => setCart([])}
-            checkoutOpen={checkoutOpen}
+            checkoutOpen={canSell && checkoutOpen}
             onOpenCheckout={handleOpenCheckout}
             onCloseCheckout={() => setCheckoutOpen(false)}
-            historyOpen={historyOpen}
+            historyOpen={can('history') && historyOpen}
             onSetHistoryOpen={setHistoryOpen}
             onOpenExchange={() => setExchangeOpen(true)}
             onReprintLast={() => void handleReprintLast()}
@@ -369,7 +424,7 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeTab === 'clientes' && (
+        {allowed.clientes && activeTab === 'clientes' && (
           <ClientsView
             cashierName={cashierName}
             initialOnlyOverdue={clientsInitialOnlyOverdue}
@@ -378,19 +433,19 @@ export const App: React.FC = () => {
           />
         )}
 
-        {activeTab === 'productos' && (
+        {allowed.productos && activeTab === 'productos' && (
           <CatalogView storeStatus={storeStatus} onNotify={notify} />
         )}
 
-        {activeTab === 'inventario' && (
+        {allowed.inventario && activeTab === 'inventario' && (
           <InventoryView storeStatus={storeStatus} onNotify={notify} />
         )}
 
-        {activeTab === 'corte' && (
+        {allowed.corte && activeTab === 'corte' && (
           <CorteView cashierName={cashierName} onNotify={notify} />
         )}
 
-        {activeTab === 'config' && (
+        {allowed.config && activeTab === 'config' && (
           <ConfigView
             storeStatus={storeStatus}
             onStatusUpdated={setStoreStatus}
@@ -415,7 +470,7 @@ export const App: React.FC = () => {
       </footer>
 
       <ExchangeModal
-        open={exchangeOpen}
+        open={can('exchanges') && exchangeOpen}
         onClose={() => setExchangeOpen(false)}
         cashierName={cashierName}
         onNotify={notify}

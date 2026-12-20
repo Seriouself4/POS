@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use pos_core::Money;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
@@ -13,17 +13,23 @@ use unicode_normalization::UnicodeNormalization;
 /// Per-store product record extracted from a legacy database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoreProductRecord {
+    #[serde(default)]
+    pub legacy_id: Option<i64>,
     pub store_code: String,
     /// Precedence rank (`0` = master, `1` = store2, `2` = store3).
     pub store_rank: usize,
     pub barcode: String,
     pub name: String,
+    #[serde(default)]
+    pub size: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
     pub department_name: Option<String>,
     pub cost_cents: Money,
     pub price_cents: Money,
     pub wholesale_cents: Money,
     pub tracks_inventory: bool,
-    pub stock_qty: i64,
+    pub stock_qty: Option<i64>,
     pub min_stock: i64,
     pub is_active: bool,
     pub last_sold_at: Option<DateTime<Utc>>,
@@ -80,6 +86,10 @@ pub struct ProductMergeRow {
 pub struct CanonicalProduct {
     pub barcode: String,
     pub name: String,
+    #[serde(default)]
+    pub size: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
     pub department_name: Option<String>,
     pub cost_cents: Money,
     pub price_cents: Money,
@@ -92,6 +102,8 @@ pub struct CanonicalProduct {
     /// Per-store inventory quantities keyed by `store_code`.
     pub stock_by_store: BTreeMap<String, i64>,
     /// Alias barcodes merged into this canonical product (`store_code`, `barcode`).
+    #[serde(default)]
+    pub sources: Vec<(String, String)>,
     pub merged_barcodes: Vec<(String, String)>,
 }
 
@@ -141,7 +153,7 @@ fn record_activity_key(r: &StoreProductRecord) -> ActivityKey {
     (
         r.is_active,
         last_activity,
-        r.stock_qty > 0,
+        r.stock_qty > Some(0),
         r.barcode.trim().len() >= 6,
         r.last_sold_at,
         r.last_history_at,
@@ -242,7 +254,7 @@ fn is_ascii_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn is_letter_size(s: &str) -> bool {
+pub(crate) fn is_letter_size(s: &str) -> bool {
     matches!(
         s,
         "ch" | "xs" | "s" | "m" | "g" | "l" | "xl" | "xg" | "2xl" | "xxl" | "3xl"
@@ -871,6 +883,26 @@ fn one_edit_residual_similarity(a: &[String], b: &[String]) -> Option<f64> {
     }
 }
 
+// Legacy style code followed by a three-digit size and one check digit.
+// Only consider the department label redundant when the extended code corroborates it.
+fn expanded_code(new: &CanonicalProduct, old: &CanonicalProduct) -> bool {
+    let Some(size) = old.size.as_deref().and_then(|s| s.parse::<u8>().ok()) else {
+        return false;
+    };
+    is_ascii_digits(&old.barcode) && old.barcode.len() <= 4
+        && is_ascii_digits(&new.barcode) && new.barcode.len() == old.barcode.len() + 4
+        && new.barcode.starts_with(&format!("{}{:03}", old.barcode, size))
+        && new.size == old.size && new.color == old.color
+}
+
+fn overlap_default(a: &StoreProductRecord, b: &StoreProductRecord) -> MergeAction {
+    if a.size != b.size || a.color != b.color {
+        MergeAction::KeepSeparate
+    } else {
+        MergeAction::Merge
+    }
+}
+
 fn default_fuzzy_action(
     winner: &CanonicalProduct,
     winner_meta: &CanonicalMeta,
@@ -885,42 +917,28 @@ fn default_fuzzy_action(
             "No size token in name; kept separate for review",
         );
     }
-    if !candidate_meta.is_active {
-        return (
-            MergeAction::Merge,
-            "Auto-merged fuzzy match: candidate is inactive",
-        );
-    }
-    if candidate.barcode.trim().len() <= 4
-        && winner.barcode.trim().len() >= 6
-        && winner_meta.last_activity >= candidate_meta.last_activity
+    if !winner.is_active || winner.size.is_none() || winner.size != candidate.size
+        || winner.color != candidate.color || winner.price_cents.cents() <= 0
+        || candidate.price_cents.cents() <= 0 || is_one_edit_fallback
     {
-        return (
-            MergeAction::Merge,
-            "Auto-merged fuzzy match: short legacy barcode (<=4 chars) superseded by >=6-char barcode",
-        );
+        return (MergeAction::KeepSeparate, "Variant, price or identity uncertain; review before merging");
     }
-    if candidate_meta.total_stock <= 0 && candidate_meta.last_activity < winner_meta.last_activity
+    if candidate.stock_by_store.values().any(|q| *q != 0)
+        || candidate.stock_by_store.len() != candidate.sources.len()
+        || !winner.stock_by_store.values().any(|q| *q > 0)
     {
-        return (
-            MergeAction::Merge,
-            "Auto-merged fuzzy match: zero-stock candidate with older or absent activity",
-        );
+        return (MergeAction::KeepSeparate, "Nonzero or unresolved inventory; reconcile per shop before merging");
     }
-    if let (Some(w_act), Some(c_act)) = (winner_meta.last_activity, candidate_meta.last_activity) {
-        if w_act.signed_duration_since(c_act) > Duration::days(365) {
-            return (
-                MergeAction::Merge,
-                "Auto-merged fuzzy match: candidate last activity >365 days older than winner",
-            );
-        }
+    if candidate_meta.last_activity < winner_meta.last_activity
+        && winner_meta.last_sold_at > candidate_meta.last_sold_at
+        && (winner.price_cents == candidate.price_cents || expanded_code(winner, candidate))
+    {
+        return (MergeAction::Merge, "Matching variant, zero stock, superseded sales and activity, price confirmed or expanded style/size code");
     }
-    let note = if is_one_edit_fallback {
-        "Distinct barcodes with 1-edit clothing/product signature match (co-active or stocked); review before merging"
-    } else {
-        "Distinct barcodes with matching clothing/product signature (co-active or stocked); review before merging"
-    };
-    (MergeAction::KeepSeparate, note)
+    (
+        MergeAction::KeepSeparate,
+        "Distinct barcodes with matching clothing/product signature (co-active or stocked); review before merging",
+    )
 }
 
 fn build_canonical_entry(
@@ -939,8 +957,10 @@ fn build_canonical_entry(
     let mut min_store_rank = usize::MAX;
 
     for &item in group {
-        *stock_by_store.entry(item.store_code.clone()).or_insert(0) += item.stock_qty;
-        total_stock += item.stock_qty;
+        if let Some(qty) = item.stock_qty {
+            *stock_by_store.entry(item.store_code.clone()).or_insert(0) += qty;
+            total_stock += qty;
+        }
         is_active |= item.is_active;
         last_sold_at = max_opt(last_sold_at, item.last_sold_at);
         last_history_at = max_opt(last_history_at, item.last_history_at);
@@ -957,6 +977,8 @@ fn build_canonical_entry(
     let prod = CanonicalProduct {
         barcode,
         name: winner.name.clone(),
+        size: winner.size.clone(),
+        color: winner.color.clone(),
         department_name: winner.department_name.clone(),
         cost_cents: winner.cost_cents,
         price_cents: winner.price_cents,
@@ -967,6 +989,7 @@ fn build_canonical_entry(
         winner_store_code: winner.store_code.clone(),
         price_updated_at,
         stock_by_store,
+        sources: group.iter().map(|r| (r.store_code.clone(), r.barcode.clone())).collect(),
         merged_barcodes: Vec::new(),
     };
     let meta = CanonicalMeta {
@@ -1021,7 +1044,7 @@ pub fn deduplicate_products(
             let override_key = format!("barcode:{barcode}:{}", item.store_code);
             let action = overrides
                 .and_then(|m| m.get(&override_key).copied())
-                .unwrap_or(MergeAction::Merge);
+                .unwrap_or_else(|| overlap_default(winner, item));
             if action == MergeAction::KeepSeparate {
                 separated_by_store
                     .entry(item.store_code.clone())
@@ -1044,9 +1067,9 @@ pub fn deduplicate_products(
                 let override_key = format!("barcode:{barcode}:{}", candidate.store_code);
                 let action = overrides
                     .and_then(|m| m.get(&override_key).copied())
-                    .unwrap_or(MergeAction::Merge);
+                    .unwrap_or_else(|| overlap_default(winner, candidate));
                 let notes = if action == MergeAction::KeepSeparate {
-                    "Shared barcode across stores kept separate by override"
+                    "Shared barcode with variant conflict or KEEP_SEPARATE override"
                 } else if differs {
                     "Shared barcode across stores with differing price or description; winner selected by latest activity/master precedence"
                 } else {
@@ -1096,10 +1119,31 @@ pub fn deduplicate_products(
     }
 
     // Compute canonical clothing signatures and bucket by (dept, protected_dims).
-    let sigs: Vec<ClothingSignature> = canonical_products
+    let mut sigs: Vec<ClothingSignature> = canonical_products
         .iter()
         .map(|p| canonical_clothing_signature(&p.name, p.department_name.as_deref()))
         .collect();
+
+    let by_code: HashMap<_, _> = canonical_products.iter().enumerate()
+        .map(|(i, p)| (p.barcode.as_str(), i)).collect();
+    for (i, product) in canonical_products.iter().enumerate() {
+        if !is_ascii_digits(&product.barcode) || product.barcode.len() <= 4 {
+            continue;
+        }
+        let prefix = &product.barcode[..product.barcode.len()-4];
+        let Some(&old) = by_code.get(prefix) else { continue };
+        let original = &canonical_products[old];
+        if !expanded_code(product, original) || sigs[i].dept != sigs[old].dept {
+            continue;
+        }
+        if let Some(style) = sigs[i].dept.split_whitespace().last() {
+            let long = normalize_product_name(&product.name);
+            let short = normalize_product_name(&original.name);
+            if long == format!("{short} {style}") {
+                sigs[old] = canonical_clothing_signature(&product.name, product.department_name.as_deref());
+            }
+        }
+    }
 
     let mut buckets: BTreeMap<(String, Vec<String>), Vec<usize>> = BTreeMap::new();
     for (idx, sig) in sigs.iter().enumerate() {
@@ -1217,13 +1261,9 @@ pub fn deduplicate_products(
                 if winner.barcode == candidate.barcode {
                     continue;
                 }
-                // Do not fuzzy-cluster items explicitly split apart from the same barcode via barcode_overlap.
-                if let Some(orig) = &candidate_meta.separated_from_barcode {
-                    if orig == &winner.barcode
-                        || winner_meta.separated_from_barcode.as_deref() == Some(orig.as_str())
-                    {
-                        continue;
-                    }
+                // Never undo a reviewed split in the second pass.
+                if winner_meta.separated_from_barcode.is_some() || candidate_meta.separated_from_barcode.is_some() {
+                    continue;
                 }
 
                 let (sim, is_one_edit_fallback) =
@@ -1290,6 +1330,7 @@ pub fn deduplicate_products(
         for (cand_code, target_code) in barcode_alias_target {
             if let Some(cand) = by_code.remove(&cand_code) {
                 if let Some(target) = by_code.get_mut(&target_code) {
+                    target.sources.extend(cand.sources);
                     for (store, qty) in cand.stock_by_store {
                         *target.stock_by_store.entry(store.clone()).or_insert(0) += qty;
                         target.merged_barcodes.push((store, cand_code.clone()));
@@ -1339,7 +1380,7 @@ pub fn read_product_merges_csv(path: &Path) -> Result<HashMap<String, MergeActio
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
+    use chrono::{TimeZone, Duration};
 
     use super::*;
 
@@ -1353,6 +1394,9 @@ mod tests {
         last_sold_at: Option<DateTime<Utc>>,
     ) -> StoreProductRecord {
         StoreProductRecord {
+            legacy_id: None,
+            size: name.split_whitespace().last().filter(|w| is_letter_size(&w.to_lowercase())).map(str::to_owned),
+            color: None,
             store_code: store_code.to_string(),
             store_rank,
             barcode: barcode.to_string(),
@@ -1362,7 +1406,7 @@ mod tests {
             price_cents: Money::from_cents(price_cents),
             wholesale_cents: Money::ZERO,
             tracks_inventory: true,
-            stock_qty,
+            stock_qty: Some(stock_qty),
             min_stock: 1,
             is_active: true,
             last_sold_at,
@@ -1779,7 +1823,7 @@ mod tests {
         let old_400d = now - Duration::days(400);
         let old_10d = now - Duration::days(10);
 
-        // 1. Inactive candidate -> MERGE
+        // 1. Stocked inactive candidate -> review
         let mut inactive = sample_record(
             "store2",
             1,
@@ -1800,7 +1844,7 @@ mod tests {
             Some(now),
         );
 
-        // 2. Short <=4-char barcode with older/equal activity -> MERGE
+        // 2. Short barcode with stock -> review
         let short_old = sample_record(
             "store2",
             1,
@@ -1840,7 +1884,7 @@ mod tests {
             Some(now),
         );
 
-        // 4. >365 days older stocked candidate -> MERGE
+        // 4. >365 days older stocked candidate -> review
         let stale_400 = sample_record(
             "store2",
             1,
@@ -1901,10 +1945,10 @@ mod tests {
         for row in &out.merge_manifest_rows {
             by_cand.insert(row.candidate_barcode.as_str(), row);
         }
-        assert_eq!(by_cand["7507002"].action, "MERGE");
-        assert_eq!(by_cand["1234"].action, "MERGE");
+        assert_eq!(by_cand["7507002"].action, "KEEP_SEPARATE");
+        assert_eq!(by_cand["1234"].action, "KEEP_SEPARATE");
         assert_eq!(by_cand["7507005"].action, "MERGE");
-        assert_eq!(by_cand["7507007"].action, "MERGE");
+        assert_eq!(by_cand["7507007"].action, "KEEP_SEPARATE");
         assert_eq!(by_cand["7507009"].action, "KEEP_SEPARATE");
         assert_ne!(by_cand["7507009"].similarity_score, "1.000");
     }

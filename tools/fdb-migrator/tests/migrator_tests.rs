@@ -41,6 +41,9 @@ fn prod_rec(
     last_sold_at: Option<DateTime<Utc>>,
 ) -> StoreProductRecord {
     StoreProductRecord {
+        legacy_id: None,
+        size: None,
+        color: None,
         store_code: store_code.to_string(),
         store_rank,
         barcode: barcode.to_string(),
@@ -50,7 +53,7 @@ fn prod_rec(
         price_cents: Money::from_cents(price_cents),
         wholesale_cents: Money::from_cents(price_cents * 9 / 10),
         tracks_inventory: true,
-        stock_qty,
+        stock_qty: Some(stock_qty),
         min_stock: 1,
         is_active: true,
         last_sold_at,
@@ -830,4 +833,291 @@ fn inspect_and_apply_sqlite_only_exports_master_db_with_app_settings() {
         .unwrap();
     assert_eq!(seq, "0");
     assert!(!sqlite_dir.join("store-credentials-master.json").exists());
+}
+
+#[test]
+fn reviewed_variant_stock_and_price_decrease_survive_restart() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = tmp.path().join("store.json");
+    let plan = tmp.path().join("plan");
+    let db = tmp.path().join("exports");
+    let now = ts(2026, 11, 1, 12);
+    let mut products = vec![
+        prod_rec("shop", 0, "871", "Stone 32", Some("Moda Cargo"), 55000, 0, Some(now - Duration::days(500))),
+        prod_rec("shop", 0, "8710328", "Stone 32 Cargo", Some("Moda Cargo"), 41000, 4, Some(now)),
+        prod_rec("shop", 0, "009-K", "Pantalón azul marino 32", Some("Moda"), 41000, -2, Some(now)),
+        prod_rec("shop", 0, "009-L", "Pantalón azul marino 32", Some("Moda"), 41000, 0, None),
+        prod_rec("shop", 0, "009-M", "Pantalón azul marino 32", Some("Moda"), 41000, 0, None),
+        prod_rec("shop", 0, "009-N", "Pantalón azul marino 32", Some("Moda"), 41000, 0, None),
+    ];
+    products[3].size = Some("34".into());
+    products[4].color = Some("negro".into());
+    products[5].stock_qty = None;
+    let store = StoreExtract {
+        store_code: "shop".into(),
+        store_rank: 0,
+        store_name: "Shop".into(),
+        epoch: SchemaEpoch::V2xActive,
+        epoch_signals: EpochSignals::default(),
+        departments: vec![],
+        products,
+        layaway_accounts: vec![],
+        sales_tickets: vec![],
+        cortes: vec![],
+        cash_movements: vec![],
+    };
+    write_json_fixture(&fixture, &store);
+    inspect_stores(&[("shop".into(), fixture.clone())],&plan).unwrap();
+    apply_plan_sqlite_only(&plan,&db).unwrap();
+    assert_eq!(fs::read(plan.join("product-outcomes.csv")).unwrap(), fs::read(db.join("product-outcomes.csv")).unwrap());
+    let conn = Connection::open(db.join("pos-shop.db")).unwrap();
+    let mut stmt = conn.prepare("SELECT barcode,size,color,price_cents,quantity FROM products p LEFT JOIN store_inventory i ON p.id=i.product_id ORDER BY barcode").unwrap();
+    let rows = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,i64>(3)?,r.get::<_,Option<i64>>(4)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+    assert_eq!(rows,vec![
+        ("009-K".into(),"32".into(),Some("azul marino".into()),41000,Some(-2)),
+        ("009-L".into(),"34".into(),Some("azul marino".into()),41000,Some(0)),
+        ("009-M".into(),"32".into(),Some("negro".into()),41000,Some(0)),
+        ("009-N".into(),"32".into(),Some("azul marino".into()),41000,None),
+        ("8710328".into(),"32".into(),None,41000,Some(4)),
+    ]);
+    assert!(inspect_stores(&[("shop".into(),fixture.clone()),("shop".into(),fixture)], &plan).is_err());
+}
+
+#[test]
+fn expanded_code_merges_same_dept_style_but_not_distinct_dept_style() {
+    let now = ts(2026, 12, 13, 12);
+    let mut records = vec![
+        prod_rec("shop", 0, "871", "Stone 32", Some("Caballero Bombacho"), 55000, 0, Some(now - Duration::days(300))),
+        prod_rec("shop", 0, "8710328", "Stone 32 Bombacho", Some("Caballero Bombacho"), 41000, 4, Some(now)),
+        prod_rec("shop", 0, "872", "Stone 32", Some("Caballero"), 55000, 0, Some(now - Duration::days(300))),
+        prod_rec("shop", 0, "8720328", "Stone 32", Some("Caballero Bombacho"), 41000, 4, Some(now)),
+    ];
+    for r in &mut records {
+        r.size = Some("32".into());
+    }
+
+    let out = deduplicate_products(&records, None, now);
+    let codes: Vec<&str> = out.canonical_products.iter().map(|p| p.barcode.as_str()).collect();
+    assert!(codes.contains(&"8710328"));
+    assert!(!codes.contains(&"871"));
+    assert!(codes.contains(&"872"));
+    assert!(codes.contains(&"8720328"));
+}
+
+#[test]
+fn price_decrease_stays_active_and_black_vs_negro_and_sizes_stay_separate() {
+    let now = ts(2026, 12, 13, 12);
+    let mut records = vec![
+        prod_rec("shop", 0, "A100", "Pantalon Bleach 36", Some("Dama"), 50000, 0, Some(now - Duration::days(100))),
+        prod_rec("shop", 0, "A200", "Pantalon Bleach 36", Some("Dama"), 39000, 3, Some(now)),
+        prod_rec("shop", 0, "B100", "Pantalon Black 32", Some("Dama"), 42000, 2, Some(now)),
+        prod_rec("shop", 0, "B200", "Pantalon Negro 32", Some("Dama"), 42000, 2, Some(now)),
+        prod_rec("shop", 0, "B300", "Pantalon Negro 34", Some("Dama"), 42000, 2, Some(now)),
+    ];
+    records[0].size = Some("36".into());
+    records[1].size = Some("36".into());
+    records[2].size = Some("32".into());
+    records[2].color = Some("black".into());
+    records[3].size = Some("32".into());
+    records[3].color = Some("negro".into());
+    records[4].size = Some("34".into());
+    records[4].color = Some("negro".into());
+
+    let out = deduplicate_products(&records, None, now);
+    assert_eq!(out.canonical_products.len(), 5);
+    assert!(out.canonical_products.iter().all(|p| p.is_active));
+    let discounted = out.canonical_products.iter().find(|p| p.barcode == "A200").unwrap();
+    assert_eq!(discounted.price_cents, Money::from_cents(39000));
+    let old = out.canonical_products.iter().find(|p| p.barcode == "A100").unwrap();
+    assert_eq!(old.price_cents, Money::from_cents(50000));
+}
+
+#[test]
+fn dinventario_null_zero_and_negative_persist_accurately() {
+    let tmp = TempDir::new().unwrap();
+    let fixture = tmp.path().join("shop.json");
+    let plan = tmp.path().join("plan");
+    let db_dir = tmp.path().join("exports");
+
+    let mut p_null = prod_rec("shop", 0, "INV-NULL", "Pantalon 32", Some("Moda"), 10000, 0, None);
+    p_null.stock_qty = None;
+    let p_zero = prod_rec("shop", 0, "INV-ZERO", "Pantalon 34", Some("Moda"), 10000, 0, None);
+    let p_neg = prod_rec("shop", 0, "INV-NEG", "Pantalon 36", Some("Moda"), 10000, -3, None);
+
+    let store = StoreExtract {
+        store_code: "shop".into(),
+        store_rank: 0,
+        store_name: "Shop".into(),
+        epoch: SchemaEpoch::V2xActive,
+        epoch_signals: EpochSignals::default(),
+        departments: vec![],
+        products: vec![p_null, p_zero, p_neg],
+        layaway_accounts: vec![],
+        sales_tickets: vec![],
+        cortes: vec![],
+        cash_movements: vec![],
+    };
+    write_json_fixture(&fixture, &store);
+    inspect_stores(&[("shop".into(), fixture)], &plan).unwrap();
+    apply_plan_sqlite_only(&plan, &db_dir).unwrap();
+
+    let conn = Connection::open(db_dir.join("pos-shop.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT p.barcode, i.quantity FROM products p LEFT JOIN store_inventory i ON p.id = i.product_id ORDER BY p.barcode")
+        .unwrap();
+    let rows: Vec<(String, Option<i64>)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("INV-NEG".into(), Some(-3)),
+            ("INV-NULL".into(), None),
+            ("INV-ZERO".into(), Some(0)),
+        ]
+    );
+
+    let outcomes = fs::read_to_string(plan.join("product-outcomes.csv")).unwrap();
+    assert!(outcomes.contains("INV-NULL"));
+    assert!(outcomes.contains("unresolved shop stock"));
+}
+
+#[test]
+fn split_barcode_ticket_lookup_and_layaway_payoff_rules() {
+    use pos_core::domain::layaway::{apply_layaway_payment, Layaway, LayawayStatus};
+    use uuid::Uuid;
+
+    let tmp = TempDir::new().unwrap();
+    let fixtures = tmp.path().join("fixtures");
+    let plan = tmp.path().join("plan");
+    let db_dir = tmp.path().join("exports");
+    fs::create_dir_all(&fixtures).unwrap();
+    let now = ts(2026, 12, 13, 12);
+
+    let mut m_prod = prod_rec("master", 0, "DUP-1", "Pantalon Negro 32", Some("Moda"), 30000, 5, Some(now));
+    m_prod.size = Some("32".into());
+    m_prod.color = Some("negro".into());
+
+    let mut s_prod = prod_rec("store2", 1, "DUP-1", "Pantalon Negro 34", Some("Moda"), 32000, 2, Some(now));
+    s_prod.size = Some("34".into());
+    s_prod.color = Some("negro".into());
+
+    let mk_ticket = |id: i64, num: &str, price: i64| LegacySalesTicket {
+        legacy_ticket_id: id,
+        ticket_number: num.into(),
+        subtotal_cents: Money::from_cents(price),
+        discount_cents: Money::ZERO,
+        total_cents: Money::from_cents(price),
+        status: "completed".into(),
+        sold_at: now,
+        items: vec![LegacySalesTicketItem {
+            barcode: "DUP-1".into(),
+            product_name: "Pantalon Negro".into(),
+            quantity: 1,
+            unit_price_cents: Money::from_cents(price),
+            discount_cents: Money::ZERO,
+            line_total_cents: Money::from_cents(price),
+            used_wholesale: false,
+        }],
+        payments: vec![LegacyMixedPayment {
+            payment_method: "cash".into(),
+            amount_cents: Money::from_cents(price),
+            tendered_cents: Money::from_cents(price),
+            change_cents: Money::ZERO,
+            reference: None,
+        }],
+    };
+
+    let master = StoreExtract {
+        store_code: "master".into(),
+        store_rank: 0,
+        store_name: "Master".into(),
+        epoch: SchemaEpoch::V2xActive,
+        epoch_signals: EpochSignals::default(),
+        departments: vec![],
+        products: vec![m_prod],
+        layaway_accounts: vec![],
+        sales_tickets: vec![mk_ticket(1, "M-1", 30000)],
+        cortes: vec![],
+        cash_movements: vec![],
+    };
+    let store2 = StoreExtract {
+        store_code: "store2".into(),
+        store_rank: 1,
+        store_name: "Store2".into(),
+        epoch: SchemaEpoch::V2xActive,
+        epoch_signals: EpochSignals::default(),
+        departments: vec![],
+        products: vec![s_prod],
+        layaway_accounts: vec![],
+        sales_tickets: vec![mk_ticket(2, "S-1", 32000)],
+        cortes: vec![],
+        cash_movements: vec![],
+    };
+
+    let m_json = fixtures.join("master.json");
+    let s_json = fixtures.join("store2.json");
+    write_json_fixture(&m_json, &master);
+    write_json_fixture(&s_json, &store2);
+    inspect_stores(&[("master".into(), m_json), ("store2".into(), s_json)], &plan).unwrap();
+    apply_plan_sqlite_only(&plan, &db_dir).unwrap();
+
+    let query_tickets = |db_file: &str| -> Vec<(String, String)> {
+        let conn = Connection::open(db_dir.join(db_file)).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT t.ticket_number, p.barcode FROM sales_tickets t JOIN sales_ticket_items i ON t.id = i.ticket_id JOIN products p ON p.id = i.product_id ORDER BY t.ticket_number")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(query_tickets("pos-master.db"), vec![("M-1".into(), "DUP-1".into())]);
+    assert_eq!(query_tickets("pos-store2.db"), vec![("S-1".into(), "DUP-1-store2".into())]);
+
+    let mk_layaway = |stock_already_deducted: bool| Layaway {
+        id: Uuid::new_v4(),
+        store_id: Uuid::new_v4(),
+        client_id: Some(Uuid::new_v4()),
+        client_name_snapshot: "Cliente Prueba".into(),
+        status: LayawayStatus::Open,
+        total_cents: Money::from_cents(10000),
+        paid_cents: Money::from_cents(4000),
+        remaining_cents: Money::from_cents(6000),
+        stock_already_deducted,
+        opened_at: now - Duration::days(5),
+        paid_at: None,
+    };
+
+    // Migrated layaway (stock_already_deducted = true)
+    let migrated = mk_layaway(true);
+    let partial = apply_layaway_payment(&migrated, Money::from_cents(2000), 0).unwrap();
+    assert!(!partial.completed);
+    assert!(!partial.deduct_stock);
+    assert!(!partial.delete_client);
+
+    let still_open = apply_layaway_payment(&migrated, Money::from_cents(6000), 1).unwrap();
+    assert!(still_open.completed);
+    assert!(!still_open.deduct_stock);
+    assert!(!still_open.delete_client);
+
+    let last_migrated = apply_layaway_payment(&migrated, Money::from_cents(6000), 0).unwrap();
+    assert!(last_migrated.completed);
+    assert_eq!(last_migrated.new_status, LayawayStatus::Paid);
+    assert!(!last_migrated.deduct_stock);
+    assert!(last_migrated.delete_client);
+
+    // New layaway (stock_already_deducted = false)
+    let fresh = mk_layaway(false);
+    let fresh_with_other = apply_layaway_payment(&fresh, Money::from_cents(6000), 1).unwrap();
+    assert!(fresh_with_other.completed);
+    assert!(fresh_with_other.deduct_stock);
+    assert!(!fresh_with_other.delete_client);
+
+    let fresh_last = apply_layaway_payment(&fresh, Money::from_cents(6000), 0).unwrap();
+    assert!(fresh_last.completed);
+    assert!(fresh_last.deduct_stock);
+    assert!(fresh_last.delete_client);
 }

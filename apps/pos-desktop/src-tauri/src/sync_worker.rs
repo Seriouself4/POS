@@ -1,6 +1,10 @@
 use std::time::Duration;
 
 use chrono::Utc;
+use pos_core::sync::protocol::{
+    PushEventStatus, PushEventsResponse, SYNC_PROTOCOL_VERSION,
+};
+use reqwest::StatusCode;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -16,11 +20,19 @@ struct PushItem {
     operation: String,
     payload: serde_json::Value,
     created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actor_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grant_version: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PushRequest {
+    #[serde(rename = "protocol_version")]
+    protocol_version: u32,
     store_id: String,
     events: Vec<PushItem>,
 }
@@ -58,6 +70,8 @@ struct PullResponse {
 }
 
 pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
+    let _ = crate::cashier::refresh(state).await;
+
     let (store_id, server_url, sync_token, sync_state_key, since_seq, last_sync_at, pending_items) = {
         let conn = state.conn()?;
         let store_id = active_store_id(&conn)?;
@@ -78,7 +92,7 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
 
         let mut stmt = conn
             .prepare(
-                "SELECT event_id, event_type, payload_json, created_at
+                "SELECT event_id, event_type, payload_json, created_at, actor_id, grant_version, auth_json
                  FROM sync_outbox
                  WHERE acked_at IS NULL
                  ORDER BY seq ASC
@@ -91,6 +105,11 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
                 let event_type: String = r.get(1)?;
                 let payload_str: String = r.get(2)?;
                 let created_at: String = r.get(3)?;
+                let actor_id: Option<String> = r.get(4)?;
+                let grant_version: Option<i64> = r.get(5)?;
+                let auth_json: Option<String> = r.get(6)?;
+                let auth: Option<serde_json::Value> =
+                    auth_json.and_then(|s| serde_json::from_str(&s).ok());
                 let parsed_json: serde_json::Value = serde_json::from_str(&payload_str)
                     .unwrap_or_else(|_| serde_json::Value::String(payload_str));
                 let (fallback_entity_type, fallback_op) = event_type
@@ -129,6 +148,9 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
                     operation,
                     payload,
                     created_at,
+                    actor_id,
+                    grant_version,
+                    auth,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -162,9 +184,11 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
     }
 
     let mut pushed_count: i64 = 0;
+    let mut push_error: Option<String> = None;
     if !pending_items.is_empty() {
         let all_ids: Vec<String> = pending_items.iter().map(|i| i.id.clone()).collect();
         let req_body = PushRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
             store_id: store_id.clone(),
             events: pending_items,
         };
@@ -175,25 +199,91 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
         }
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
-                let parsed: PushResponse = resp.json().await.unwrap_or(PushResponse {
-                    accepted_ids: Vec::new(),
-                    acked: None,
-                });
-                let ack_ids = if parsed.accepted_ids.is_empty() {
-                    all_ids
-                } else {
-                    parsed.accepted_ids
-                };
-                pushed_count = parsed.acked.unwrap_or(ack_ids.len() as i64);
+                let raw_body: serde_json::Value = resp
+                    .json()
+                    .await
+                    .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
+                let v2_parsed = serde_json::from_value::<PushEventsResponse>(raw_body.clone())
+                    .ok()
+                    .filter(|r| !r.results.is_empty());
                 let now = Utc::now().to_rfc3339();
                 let conn = state.conn()?;
-                for id in &ack_ids {
-                    conn.execute(
-                        "UPDATE sync_outbox SET acked_at = ?1 WHERE event_id = ?2",
-                        params![now, id],
-                    )
-                    .map_err(|e| e.to_string())?;
+                if let Some(parsed) = v2_parsed {
+                    let mut rejected_errors = Vec::new();
+                    for res in parsed.results {
+                        let event_id = res.event_id.to_string();
+                        match res.status {
+                            PushEventStatus::Accepted | PushEventStatus::Duplicate => {
+                                conn.execute(
+                                    "UPDATE sync_outbox SET acked_at = ?1 WHERE event_id = ?2",
+                                    params![now, event_id],
+                                )
+                                .map_err(|e| e.to_string())?;
+                                pushed_count += 1;
+                            }
+                            PushEventStatus::Quarantined => {
+                                let reason = res
+                                    .error
+                                    .unwrap_or_else(|| "Requiere conciliación.".to_string());
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO cashier_conflicts (event_id, reason) VALUES (?1, ?2)",
+                                    params![event_id, reason],
+                                )
+                                .map_err(|e| e.to_string())?;
+                                conn.execute(
+                                    "UPDATE sync_outbox SET acked_at = ?1 WHERE event_id = ?2",
+                                    params![now, event_id],
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
+                            PushEventStatus::Rejected => {
+                                rejected_errors.push(
+                                    res.error
+                                        .unwrap_or_else(|| format!("Evento rechazado: {event_id}")),
+                                );
+                            }
+                        }
+                    }
+                    if !rejected_errors.is_empty() {
+                        let msg = rejected_errors.join("; ");
+                        let _ = set_setting(&conn, "last_sync_error", &msg);
+                        push_error = Some(msg);
+                    }
+                } else {
+                    let parsed: PushResponse = serde_json::from_value(raw_body).unwrap_or(
+                        PushResponse {
+                            accepted_ids: Vec::new(),
+                            acked: None,
+                        },
+                    );
+                    let ack_ids = if parsed.accepted_ids.is_empty() {
+                        all_ids
+                    } else {
+                        parsed.accepted_ids
+                    };
+                    pushed_count = parsed.acked.unwrap_or(ack_ids.len() as i64);
+                    for id in &ack_ids {
+                        conn.execute(
+                            "UPDATE sync_outbox SET acked_at = ?1 WHERE event_id = ?2",
+                            params![now, id],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
                 }
+            }
+            Ok(resp) if resp.status() == StatusCode::UPGRADE_REQUIRED => {
+                let err_msg =
+                    "Versión de sincronización desactualizada (protocolo v2 requerido)."
+                        .to_string();
+                if let Ok(conn) = state.conn() {
+                    let _ = set_setting(&conn, "last_sync_error", &err_msg);
+                }
+                return Ok(SyncResultDto {
+                    pushed: 0,
+                    pulled: 0,
+                    last_sync_at,
+                    error: Some(err_msg),
+                });
             }
             Ok(resp) => {
                 let err_msg = format!("Sync push HTTP {}", resp.status());
@@ -262,12 +352,13 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
             )
             .map_err(|e| e.to_string())?;
             set_setting(&conn, "last_sync_at", &now)?;
-            set_setting(&conn, "last_sync_error", "")?;
+            let err_str = push_error.as_deref().unwrap_or("");
+            set_setting(&conn, "last_sync_error", err_str)?;
             Ok(SyncResultDto {
                 pushed: pushed_count,
                 pulled: pulled_count,
                 last_sync_at: Some(now),
-                error: None,
+                error: push_error,
             })
         }
         Ok(resp) => {

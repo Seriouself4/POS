@@ -28,7 +28,7 @@ const MIGRATOR_UUID_NAMESPACE: Uuid = Uuid::from_bytes([
     0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
 ]);
 
-fn deterministic_uuid(kind: &str, key: &str) -> Uuid {
+pub(crate) fn deterministic_uuid(kind: &str, key: &str) -> Uuid {
     let material = format!("{kind}:{key}");
     Uuid::new_v5(&MIGRATOR_UUID_NAMESPACE, material.as_bytes())
 }
@@ -132,8 +132,11 @@ pub fn inspect_stores(stores: &[(String, PathBuf)], out_dir: &Path) -> Result<In
     let mut store_summaries = Vec::with_capacity(stores.len());
 
     for (rank, (code, path)) in stores.iter().enumerate() {
-        let extract = extract_store(path, code, rank, None)
+        let mut extract = extract_store(path, code, rank, None)
             .with_context(|| format!("extracting store '{code}' from {}", path.display()))?;
+        for product in &mut extract.products {
+            crate::variant::enrich(product);
+        }
         let store_layaway = reconcile_layaways(&extract.layaway_accounts, now, None);
 
         store_summaries.push(StoreAuditSummary {
@@ -155,6 +158,7 @@ pub fn inspect_stores(stores: &[(String, PathBuf)], out_dir: &Path) -> Result<In
         extracts.push(extract);
     }
 
+    crate::outcomes::validate(extracts.iter().map(|s| (s.store_code.as_str(), s.products.as_slice())))?;
     let dedup: DedupOutput = deduplicate_products(&all_products, None, now);
     let layaway_out: LayawayReconcileOutput = reconcile_layaways(&all_accounts, now, None);
 
@@ -181,6 +185,7 @@ pub fn inspect_stores(stores: &[(String, PathBuf)], out_dir: &Path) -> Result<In
         stores: extracts,
     };
 
+    crate::outcomes::write(out_dir, &crate::outcomes::reconcile(&all_products, &dedup)?)?;
     write_product_merges_csv(&out_dir.join("product-merges.csv"), &dedup.merge_manifest_rows)?;
     write_layaway_review_csv(&out_dir.join("layaway-review.csv"), &layaway_out.review_rows)?;
 
@@ -213,6 +218,8 @@ struct DepartmentRow {
 
 #[derive(Debug, Clone)]
 struct ProductRow {
+    size: Option<String>,
+    color: Option<String>,
     id: Uuid,
     barcode: String,
     name: String,
@@ -378,6 +385,7 @@ struct CashMovementRow {
 }
 
 struct MigrationBundle {
+    outcomes: Vec<crate::outcomes::Outcome>,
     stores: Vec<StoreRow>,
     departments: Vec<DepartmentRow>,
     products: Vec<ProductRow>,
@@ -450,7 +458,12 @@ fn build_migration_bundle(
         .iter()
         .flat_map(|s| s.products.iter().cloned())
         .collect();
+    crate::outcomes::validate(snapshot.stores.iter().map(|s| (s.store_code.as_str(), s.products.as_slice())))?;
     let dedup = deduplicate_products(&all_products, product_overrides, now);
+    let outcomes = crate::outcomes::reconcile(&all_products, &dedup)?;
+    let source_ids: HashMap<_,_> = outcomes.iter().map(|row|
+        ((row.store.as_str(), row.source_barcode.trim()), row.product_id)
+    ).collect();
 
     let all_accounts: Vec<LegacyLayawayAccount> = snapshot
         .stores
@@ -519,6 +532,8 @@ fn build_migration_bundle(
             id: prod_id,
             barcode: cp.barcode.clone(),
             name: cp.name.clone(),
+            size: cp.size.clone(),
+            color: cp.color.clone(),
             department_id,
             cost_cents: cp.cost_cents.cents(),
             price_cents: cp.price_cents.cents(),
@@ -535,7 +550,7 @@ fn build_migration_bundle(
 
         for (store_code, &qty) in &cp.stock_by_store {
             let Some(&store_id) = store_id_by_code.get(store_code) else {
-                continue;
+                bail!("unknown inventory store {store_code}");
             };
             inventory.push(InventoryRow {
                 store_id,
@@ -562,7 +577,7 @@ fn build_migration_bundle(
 
     // Helper closure to resolve or create stub inactive product for deleted historical barcodes
     let mut stub_products_created = 0usize;
-    let mut resolve_or_stub_product = |raw_barcode: &str,
+    let mut resolve_or_stub_product = |shop: &str, raw_barcode: &str,
                                        fallback_name: &str,
                                        unit_price_cents: i64|
      -> Uuid {
@@ -571,6 +586,9 @@ fn build_migration_bundle(
         } else {
             raw_barcode.trim().to_string()
         };
+        if let Some(&id) = source_ids.get(&(shop, barcode.as_str())) {
+            return id;
+        }
         if let Some(&id) = barcode_to_product_id.get(&barcode) {
             return id;
         }
@@ -584,6 +602,8 @@ fn build_migration_bundle(
             id,
             barcode: barcode.clone(),
             name,
+            size: None,
+            color: None,
             department_id: None,
             cost_cents: 0,
             price_cents: unit_price_cents,
@@ -657,6 +677,7 @@ fn build_migration_bundle(
 
         for (idx, item) in l.items.iter().enumerate() {
             let product_id = resolve_or_stub_product(
+                &l.store_code,
                 &item.barcode,
                 &item.product_name,
                 item.unit_price_cents.cents(),
@@ -742,6 +763,7 @@ fn build_migration_bundle(
 
             for (idx, item) in t.items.iter().enumerate() {
                 let product_id = resolve_or_stub_product(
+                    &store.store_code,
                     &item.barcode,
                     &item.product_name,
                     item.unit_price_cents.cents(),
@@ -832,6 +854,7 @@ fn build_migration_bundle(
     }
 
     Ok(MigrationBundle {
+        outcomes,
         stores,
         departments,
         products,
@@ -902,8 +925,8 @@ async fn load_postgres(
             "INSERT INTO products (
                 id, barcode, name, department_id, cost_cents, price_cents, wholesale_cents,
                 wholesale_min_qty, tracks_inventory, min_stock, price_updated_at,
-                price_updated_by_store_id, is_active, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                price_updated_by_store_id, is_active, created_at, updated_at, size, color
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(p.id)
@@ -921,6 +944,8 @@ async fn load_postgres(
         .bind(p.is_active)
         .bind(p.created_at)
         .bind(p.updated_at)
+        .bind(&p.size)
+        .bind(&p.color)
         .execute(&mut *tx)
         .await?;
     }
@@ -1214,8 +1239,8 @@ fn export_store_sqlite(
             "INSERT INTO products (
                 id, barcode, name, department_id, cost_cents, price_cents, wholesale_cents,
                 wholesale_min_qty, tracks_inventory, min_stock, price_updated_at,
-                price_updated_by_store_id, is_active, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                price_updated_by_store_id, is_active, created_at, updated_at, size, color
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         )?;
         for p in &bundle.products {
             stmt.execute(params![
@@ -1234,6 +1259,8 @@ fn export_store_sqlite(
                 i32::from(p.is_active),
                 p.created_at.to_rfc3339(),
                 p.updated_at.to_rfc3339(),
+                p.size,
+                p.color,
             ])?;
         }
     }
@@ -1630,6 +1657,7 @@ fn export_bundle_sqlite_dir(
         }
     }
 
+    crate::outcomes::write(export_sqlite_dir, &bundle.outcomes)?;
     Ok(ApplyReport {
         stores_loaded: bundle.stores.len(),
         departments_loaded: bundle.departments.len(),
@@ -1690,6 +1718,7 @@ mod tests {
         let now = Utc::now();
         let store_id = deterministic_uuid("store", "master");
         let bundle = MigrationBundle {
+            outcomes: vec![],
             stores: vec![StoreRow {
                 id: store_id,
                 code: "master".to_string(),

@@ -68,6 +68,17 @@ async fn run_server(shutdown_rx: oneshot::Receiver<()>) -> anyhow::Result<()> {
         .await
         .context("failed to apply PostgreSQL migrations")?;
 
+    if std::env::args().any(|arg|arg=="--bootstrap-admin") {
+        if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM cashier_accounts)").fetch_one(&pool).await? {
+            println!("Usuario del administrador inicial:");
+            let mut name=String::new();
+            std::io::stdin().read_line(&mut name)?;
+            let password=rpassword::prompt_password("Contraseña (8 caracteres mínimo): ")?;
+            anyhow::ensure!(password==rpassword::prompt_password("Confirme la contraseña: ")?,"Las contraseñas no coinciden");
+            master_server::routes::accounts::bootstrap(&pool,name.trim().to_owned(),password).await.map_err(|e|anyhow::anyhow!(e.message))?;
+        }
+        return Ok(());
+    }
     let mut state = AppState::new(pool);
     if let Ok(admin_token) = std::env::var("ADMIN_TOKEN") {
         state = state.with_admin_token(admin_token);

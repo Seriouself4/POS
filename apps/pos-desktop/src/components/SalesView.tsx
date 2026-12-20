@@ -1,3 +1,4 @@
+import { useCan } from '../lib/session';
 import React, { useEffect, useRef, useState } from 'react';
 import { createSale, quickAddZeroStock, searchProducts } from '../lib/ipc';
 import { formatCents, parsePesosToCents, paymentMethodLabel } from '../lib/format';
@@ -83,6 +84,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
   onNotify,
   onSaleCompleted,
 }) => {
+  const can = useCan();
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<ProductStockDto[]>([]);
   const [highlightedIdx, setHighlightedIdx] = useState(0);
@@ -162,6 +164,9 @@ export const SalesView: React.FC<SalesViewProps> = ({
   }, [zeroStockProduct]);
 
   function handleAttemptAddProduct(product: ProductStockDto) {
+    if (!can('checkout')) return onNotify('Sin permiso para vender.', true);
+    if (product.stockKnown === false) return onNotify('No hay datos de inventario para esta sucursal. Revisa la importación.', true);
+    if (product.stockQty <= 0 && !can('adjustments')) return onNotify('Sin existencias. Solicita un ajuste de inventario.', true);
     if (TEMP_ALLOW_ZERO_STOCK_QUICK_ADD && product.stockQty <= 0) {
       setZeroStockProduct(product);
       setZeroStockQtyInput('1');
@@ -214,11 +219,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
       const found = await searchProducts({ query: trimmed, limit: 25 });
       setResults(found);
       setHighlightedIdx(0);
-      const exact = found.find(
-        (p) =>
-          p.barcode.toLowerCase() === trimmed.toLowerCase() ||
-          p.sku.toLowerCase() === trimmed.toLowerCase(),
-      );
+      const exact = found.find(p => p.barcode === trimmed) ?? found.find(p => p.sku === trimmed);
       if (exact) {
         handleAttemptAddProduct(exact);
         setQuery('');
@@ -491,6 +492,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
             <button
               type="button"
               className="btn"
+              disabled={!can('exchanges')}
               onClick={onOpenExchange}
               title="Atajo: F9"
             >
@@ -499,6 +501,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
             <button
               type="button"
               className="btn"
+              disabled={!can('history')}
               onClick={onReprintLast}
               title="Atajo: F10 o CTRL+P"
             >
@@ -507,6 +510,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
             <button
               type="button"
               className="btn"
+              disabled={!can('history')}
               onClick={() => onSetHistoryOpen(true)}
               title="Atajo: F7"
             >
@@ -515,6 +519,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
             <button
               type="button"
               className="btn"
+              disabled={!can('history')}
               onClick={onOpenDrawer}
               title="Atajo: F11"
             >
@@ -583,7 +588,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                       </td>
                       <td>
                         <StockReadout
-                          stockQty={line.product.stockQty}
+                          stockKnown={line.product.stockKnown} stockQty={line.product.stockQty}
                           apartadosQty={line.product.apartadosQty}
                         />
                       </td>
@@ -632,7 +637,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                     <td className="num">{formatCents(prod.priceCents)}</td>
                     <td>
                       <StockReadout
-                        stockQty={prod.stockQty}
+                        stockKnown={prod.stockKnown} stockQty={prod.stockQty}
                         apartadosQty={prod.apartadosQty}
                       />
                     </td>

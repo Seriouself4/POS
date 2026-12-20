@@ -4,9 +4,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
 use crate::commands::catalog::{get_single_product_stock, query_product_stock};
-use crate::db::{
-    AppState, ProductStockDto, active_store_id, enqueue_outbox, ensure_master,
-};
+use crate::db::{AppState, ProductStockDto, active_store_id, enqueue_outbox};
+
+const DENIED: &str = "Sesión vencida o sin permiso. Inicia sesión de nuevo.";
 
 fn resolve_target_store_id(conn: &Connection, store_id: Option<String>) -> Result<String, String> {
     let target = match store_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -54,7 +54,6 @@ pub fn adjust_inventory_headless(
         return Err("delta_qty must be non-zero".to_string());
     }
     let mut conn = state.conn()?;
-    ensure_master(&conn)?;
     let active_id = active_store_id(&conn)?;
     let target_store_id = resolve_target_store_id(&conn, store_id)?;
     let now = Utc::now().to_rfc3339();
@@ -237,30 +236,39 @@ pub fn quick_add_zero_stock_headless(
 }
 
 #[tauri::command]
-pub fn list_inventory(
+pub async fn list_inventory(
     state: tauri::State<'_, AppState>,
     query: Option<String>,
     store_id: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<Vec<ProductStockDto>, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "").await?;
     list_inventory_headless(&state, query, store_id)
 }
 
 #[tauri::command]
-pub fn adjust_inventory(
+pub async fn adjust_inventory(
     state: tauri::State<'_, AppState>,
     product_id: String,
     delta_qty: i64,
     reason: String,
     store_id: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<ProductStockDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "adjustments").await?;
     adjust_inventory_headless(&state, product_id, delta_qty, reason, store_id)
 }
 
 #[tauri::command]
-pub fn quick_add_zero_stock(
+pub async fn quick_add_zero_stock(
     state: tauri::State<'_, AppState>,
     product_id: String,
     qty: i64,
+    cashier_nonce: Option<String>,
 ) -> Result<ProductStockDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "adjustments").await?;
     quick_add_zero_stock_headless(&state, product_id, qty)
 }

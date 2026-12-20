@@ -494,7 +494,13 @@ try {
     }
 
     if ([string]::IsNullOrWhiteSpace($PostgresUrl)) {
-        $PostgresUrl = Read-Host "Ingrese POSTGRES_URL (ej. postgres://pos:PASSWORD@127.0.0.1:5432/pos_master)"
+        $securePg = Read-Host "Ingrese POSTGRES_URL (ej. postgres://pos:PASSWORD@127.0.0.1:5432/pos_master)" -AsSecureString
+        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($securePg)
+        try {
+            $PostgresUrl = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
+        } finally {
+            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        }
     }
     if ([string]::IsNullOrWhiteSpace($PostgresUrl)) {
         throw "PostgresUrl es obligatorio para ejecutar fdb-migrator apply."

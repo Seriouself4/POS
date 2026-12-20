@@ -733,53 +733,85 @@ pub fn cancel_layaway_headless(
 }
 
 #[tauri::command]
-pub fn list_clients(
+pub async fn list_clients(
     state: tauri::State<'_, AppState>,
     query: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<Vec<ClientDto>, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "layaways|clients").await?;
     list_clients_headless(&state, query)
 }
 
 #[tauri::command]
-pub fn create_client(
+pub async fn create_client(
     state: tauri::State<'_, AppState>,
     name: String,
     phone: Option<String>,
     notes: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<ClientDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "layaways|clients").await?;
     create_client_headless(&state, name, phone, notes)
 }
 
 #[tauri::command]
-pub fn list_active_layaways(
+pub async fn list_active_layaways(
     state: tauri::State<'_, AppState>,
     query: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<Vec<LayawayDto>, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "layaways").await?;
     list_active_layaways_headless(&state, query)
 }
 
 #[tauri::command]
-pub fn get_overdue_60d_layaways(state: tauri::State<'_, AppState>) -> Result<Vec<LayawayDto>, String> {
+pub async fn get_overdue_60d_layaways(
+    state: tauri::State<'_, AppState>,
+    cashier_nonce: Option<String>,
+) -> Result<Vec<LayawayDto>, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "layaways").await?;
     get_overdue_60d_layaways_headless(&state)
 }
 
 #[tauri::command]
-pub fn open_layaway(
+pub async fn open_layaway(
     state: tauri::State<'_, AppState>,
     input: OpenLayawayInput,
+    cashier_nonce: Option<String>,
 ) -> Result<LayawayDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "layaways").await?;
     open_layaway_headless(&state, input)
 }
 
 #[tauri::command]
-pub fn record_layaway_payment(
+pub async fn record_layaway_payment(
     state: tauri::State<'_, AppState>,
     layaway_id: String,
     amount_cents: i64,
     payment_method: String,
     cashier_name: String,
     reference: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<LayawayDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "layaways").await?;
     record_layaway_payment_headless(
         &state,
         layaway_id,
@@ -791,9 +823,14 @@ pub fn record_layaway_payment(
 }
 
 #[tauri::command]
-pub fn cancel_layaway(
+pub async fn cancel_layaway(
     state: tauri::State<'_, AppState>,
     layaway_id: String,
+    cashier_nonce: Option<String>,
 ) -> Result<LayawayDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "layaways").await?;
     cancel_layaway_headless(&state, layaway_id)
 }

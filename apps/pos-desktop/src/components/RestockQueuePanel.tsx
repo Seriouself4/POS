@@ -1,3 +1,4 @@
+import { useCan } from '../lib/session';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   adjustInventory,
@@ -74,6 +75,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
   onPendingCountChange,
   refreshSignal = 0,
 }) => {
+  const can = useCan();
   const [selectedStoreId, setSelectedStoreId] = useState<string>('');
   const [isPinned, setIsPinned] = useState(false);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
@@ -218,11 +220,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
     code: string,
   ): Promise<ProductStockDto | null> {
     const matches = await searchProducts({ query: code, limit: 20 });
-    const exact = matches.find(
-      (p) =>
-        p.barcode.toLowerCase() === code.toLowerCase() ||
-        p.sku.toLowerCase() === code.toLowerCase(),
-    );
+    const exact = matches.find(p => p.barcode === code) ?? matches.find(p => p.sku === code);
     return exact ?? null;
   }
 
@@ -286,6 +284,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
 
     setSubmittingScan(true);
     try {
+      if (!can('adjustments')) throw new Error('Sin permiso para ajustar inventario.');
       const updated = await adjustInventory({
         productId: target.id,
         storeId: selectedStoreId,
@@ -318,6 +317,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
     if (!selectedStoreId || item.pendingQty <= 0) return;
     setBusyProductId(item.productId);
     try {
+      if (!can('adjustments')) throw new Error('Sin permiso para ajustar inventario.');
       const updated = await adjustInventory({
         productId: item.productId,
         storeId: selectedStoreId,
@@ -450,7 +450,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
                 type="button"
                 className="btn"
                 onClick={() => setConfirmResetOpen(true)}
-                disabled={!selectedStoreId || resetting}
+                disabled={!can('restock_reset') || !selectedStoreId || resetting}
               >
                 Marcar todo surtido / Reiniciar corte
               </button>
@@ -520,7 +520,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
           <button
             type="button"
             className="btn btn-success"
-            disabled={(!scannedProduct && !scanBarcode.trim()) || submittingScan}
+            disabled={!can('adjustments') || (!scannedProduct && !scanBarcode.trim()) || submittingScan}
             onClick={() => void submitQuickScan()}
           >
             {submittingScan ? 'Aplicando...' : 'Ingresar'}
@@ -549,7 +549,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
                 <th>Producto</th>
                 <th>Talla / Color</th>
                 <th className="num">Vendidas desde corte</th>
-                <th className="num">Surtidas por Master</th>
+                <th className="num">Surtidas</th>
                 <th className="num">Por surtir</th>
                 <th className="num">Existencia actual</th>
                 <th>Acción</th>
@@ -592,12 +592,14 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
                     <td className="num" style={{ fontWeight: 700 }}>
                       {item.pendingQty}
                     </td>
-                    <td className="num">{item.currentStockQty}</td>
+                    <td className="num">
+                      {item.stockKnown === false ? 'Sin dato' : item.currentStockQty}
+                    </td>
                     <td>
                       <button
                         type="button"
                         className="btn btn-primary"
-                        disabled={
+                        disabled={!can('adjustments') ||
                           item.pendingQty <= 0 || busyProductId === item.productId
                         }
                         onClick={() => void handleRestockRow(item)}

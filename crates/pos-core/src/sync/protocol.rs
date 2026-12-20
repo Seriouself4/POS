@@ -10,6 +10,8 @@ use crate::money::Money;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncEnvelope {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub auth: Option<crate::accounts::EventAuth>,
     pub event_id: Uuid,
     pub origin_store_id: Uuid,
     pub origin_role: StoreRole,
@@ -26,6 +28,8 @@ pub enum SyncEvent {
     PromotionUpserted(PromotionUpsertPayload),
     SaleCompleted(SaleCompletedPayload),
     ExchangeCompleted(ExchangeCompletedPayload),
+    ClientUpserted(ClientUpsertPayload),
+    LayawayCancelled(LayawayCancelledPayload),
     LayawayOpened(LayawayOpenedPayload),
     LayawayPaymentRecorded(LayawayPaymentPayload),
     InventoryAdjusted(InventoryAdjustedPayload),
@@ -42,6 +46,8 @@ impl SyncEvent {
             Self::PromotionUpserted(_) => "promotion_upserted",
             Self::SaleCompleted(_) => "sale_completed",
             Self::ExchangeCompleted(_) => "exchange_completed",
+            Self::ClientUpserted(_) => "client_upserted",
+            Self::LayawayCancelled(_) => "layaway_cancelled",
             Self::LayawayOpened(_) => "layaway_opened",
             Self::LayawayPaymentRecorded(_) => "layaway_payment_recorded",
             Self::InventoryAdjusted(_) => "inventory_adjusted",
@@ -58,6 +64,7 @@ pub struct ProductUpsertPayload {
     pub sku: Option<String>,
     pub name: String,
     pub department_id: Option<Uuid>,
+    pub department_name: Option<String>,
     pub group_id: Option<Uuid>,
     pub size: Option<String>,
     pub color: Option<String>,
@@ -256,8 +263,16 @@ pub struct CashMovementPayload {
 
 // --- Push / Pull HTTP DTOs ---
 
+pub const SYNC_PROTOCOL_VERSION: u32 = 2;
+
+fn default_protocol_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushEventsRequest {
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
     pub store_id: Uuid,
     pub events: Vec<SyncEnvelope>,
 }
@@ -268,6 +283,7 @@ pub enum PushEventStatus {
     Accepted,
     Duplicate,
     Rejected,
+    Quarantined,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,4 +319,20 @@ pub struct PullEventsResponse {
     pub events: Vec<ServerSyncEvent>,
     pub latest_seq: i64,
     pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientUpsertPayload {
+    pub client_id: Uuid,
+    pub store_id: Uuid,
+    pub full_name: String,
+    pub phone: Option<String>,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayawayCancelledPayload {
+    pub layaway_id: Uuid,
+    pub store_id: Uuid,
+    pub cancelled_at: DateTime<Utc>,
 }

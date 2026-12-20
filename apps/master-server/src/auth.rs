@@ -25,6 +25,8 @@ pub struct AuthenticatedStore {
 #[derive(Debug, Clone)]
 pub struct AdminPrincipal {
     pub store: Option<AuthenticatedStore>,
+    pub actor: Option<Uuid>,
+    pub grant_version: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -155,19 +157,24 @@ impl FromRequestParts<AppState> for AdminPrincipal {
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
         let token = extract_bearer_token(parts)?;
-        if let Some(expected_admin) = &state.admin_token {
-            if constant_time_eq(token.as_bytes(), expected_admin.as_bytes()) {
-                return Ok(Self { store: None });
-            }
+        let path = parts.uri.path();
+        // Infrastructure token only provisions devices and triggers scheduled backups.
+        if matches!(path, "/api/v1/admin/stores"|"/api/v1/admin/backup"|"/api/v1/admin/backup/run")
+          && state.admin_token.as_ref().is_some_and(|t|constant_time_eq(token.as_bytes(),t.as_bytes())) {
+            return Ok(Self {store:None, actor:None, grant_version:None});
         }
-
         let store = authenticate_store_token(state, token).await?;
-        if store.role != StoreRole::Master {
-            return Err(AuthRejection {
-                status: StatusCode::FORBIDDEN,
-                message: "admin endpoint requires Master store role or admin token".to_string(),
-            });
-        }
-        Ok(Self { store: Some(store) })
+        let grant=match path {
+            "/api/v1/admin/reports/sales"=>"reports",
+            "/api/v1/admin/reports/restock-queue"=>"restock",
+            "/api/v1/admin/reports/restock-queue/reset"=>"restock_reset",
+            "/api/v1/admin/inventory/adjust"=>"adjustments",
+            "/api/v1/admin/inventory"=>"adjustments",
+            _ if path.starts_with("/api/v1/admin/inventory/")=>"adjustments",
+            _=>"configuration",
+        };
+        let actor=crate::routes::accounts::principal(&state.pool,store.store_id,&parts.headers,grant).await?;
+        crate::routes::accounts::audit(&mut *state.pool.acquire().await?,Some(actor.id),Some(store.store_id),path,None).await?;
+        Ok(Self {store:Some(store),actor:Some(actor.id),grant_version:Some(actor.version)})
     }
 }

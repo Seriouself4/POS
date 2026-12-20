@@ -192,15 +192,17 @@ Run **`1-Capturar-Hardware-Tienda.bat`** on **Master**, **Store 2**, and **Store
 2. En la **PC Master**, haga doble clic en **`2-Preparar-Migracion-3-Tiendas.bat`** en fase de **inspección**:
    - Ejecuta `fdb-migrator.exe inspect` sobre copias temporales privadas (decodificando `CP1252` -> **UTF-8 NFC**).
 3. **Revisión obligatoria de CSVs con la/el dueña(o)** en `C:\POS\migration\plan\` (o ruta indicada por el script):
-   - **`product-merges.csv`:** Revisa duplicados entre las 3 sucursales; el ganador de precio/catálogo se elige automáticamente por **`MAX(VENDIDO_EN)`**. Confirme nombres, códigos y precios.
+   - **`product-outcomes.csv`:** Trazabilidad completa fila por fila (`source_stock` vs `target_shop_stock`, `review_required`, `review_reason`, `conflict`) para auditar existencias negativas, `NULL` o no resueltas antes de aplicar.
+   - **`product-merges.csv`:** Revisa duplicados entre las 3 sucursales; el ganador de precio/catálogo se elige automáticamente por **`MAX(VENDIDO_EN)`** y las variantes distintas (*caballero bombacho*, `"black"` vs `"negro"`) permanecen separadas. Confirme nombres, códigos y precios.
    - **`layaway-review.csv`:** Lista apartados activos con saldo positivo (clientes en saldo cero ya podados) agrupados en **`<=60d`**, **`61-365d`** y **`>365d`**. Cambie la columna `action` de **`IMPORT`** a **`WRITE_OFF`** únicamente en los apartados antiguos incobrables que no deban pasar. Todos los apartados migrados quedan con **`stock_already_deducted = true`** para evitar doble descuento de inventario al liquidarse.
-4. **Aplicar migración:** Vuelva a ejecutar **`2-Preparar-Migracion-3-Tiendas.bat`** en modo **Apply** (o con la contraseña de `postgres` para `pos_master`). El script puebla PostgreSQL (`pos_master`) y genera las semillas por sucursal:
+4. **Aplicar migración y manejo seguro de `$PostgresUrl`:** Vuelva a ejecutar **`2-Preparar-Migracion-3-Tiendas.bat`** (`prepare-production-migration.ps1`) en modo **Apply**. El script solicita `$PostgresUrl` mediante `Read-Host -AsSecureString`, la convierte temporalmente vía BSTR y limpia el búfer con `ZeroFreeBSTR` para poblar PostgreSQL (`pos_master`) y generar las semillas por sucursal:
    - `pos-master.db`
    - `pos-store2.db`
    - `pos-store3.db`
+   - **Advertencia de seguridad operativa:** `Start-Transcript` envuelve la sesión y `$PostgresUrl` se pasa como argumento de línea de comandos a `fdb-migrator apply`; trate los logs/transcripciones locales como sensibles (bórrelos o protéjalos tras el corte) y evite compartir la ventana de consola o la lista de procesos durante el paso *Apply*.
 
 ### English
-Close *Abarrotes PDV* on all 3 PCs, run **`2-Preparar-Migracion-3-Tiendas.bat`** to verify SHA-256 read-only copies and run `fdb-migrator inspect`. Review **`product-merges.csv`** (winner by `MAX(VENDIDO_EN)`) and **`layaway-review.csv`** (`<=60d`, `61-365d`, `>365d`; `IMPORT` vs `WRITE_OFF`; `stock_already_deducted = true`) with the owner. Then run the **Apply** step to populate PostgreSQL `pos_master` and export `pos-master.db`, `pos-store2.db`, and `pos-store3.db`.
+Close *Abarrotes PDV* on all 3 PCs, run **`2-Preparar-Migracion-3-Tiendas.bat`** (`prepare-production-migration.ps1`) to verify SHA-256 read-only copies and run `fdb-migrator inspect`. Review **`product-outcomes.csv`** (per-row stock/conflict audit), **`product-merges.csv`** (winner by `MAX(VENDIDO_EN)`), and **`layaway-review.csv`** (`<=60d`, `61-365d`, `>365d`; `IMPORT` vs `WRITE_OFF`; `stock_already_deducted = true`) with the owner. Then run the **Apply** step: `$PostgresUrl` is read via `Read-Host -AsSecureString` + BSTR conversion + `ZeroFreeBSTR` to populate PostgreSQL `pos_master` and export `pos-master.db`, `pos-store2.db`, and `pos-store3.db`. **Caveat:** `Start-Transcript` runs around the session and `PostgresUrl` is passed on the CLI to `fdb-migrator apply`—treat session transcripts as sensitive and remove/restrict them after cutover.
 
 ---
 
@@ -213,7 +215,7 @@ Close *Abarrotes PDV* on all 3 PCs, run **`2-Preparar-Migracion-3-Tiendas.bat`**
    - **RESPALDO OFFLINE OBLIGATORIO DE `backup-age-key.txt`:** Sin este archivo **nadie puede descifrar los respaldos de Google Drive**. Apenas termine de generarse:
      - Copie `C:\POS\keys\backup-age-key.txt` a una **memoria USB dedicada** guardada en lugar seguro / caja fuerte.
      - **Imprima en papel** (o anote a mano con doble verificación) la clave secreta `AGE-SECRET-KEY-1...` y guárdela fuera de la tienda.
-   - Copia **`master-server.exe`** de forma persistente a **`C:\POS\bin\master-server.exe`** y lo instala como el servicio Windows **`PosMasterServer`** (arranque automático y reinicio ante fallos) llamando a `C:\POS\scripts\install-windows-service.ps1` (usando `New-Service` con soporte para rutas con espacios, registro inmediato sin reinicio de variables en `REG_MULTI_SZ` `Environment`, `-BackupGDriveDir "G:\Mi unidad\POS-Backups"` auto-detectado y `-BackupTaskUser` del usuario de Google Drive).
+   - Copia **`master-server.exe`** de forma persistente a **`C:\POS\bin\master-server.exe`**, ejecuta el **bootstrap inicial de administrador** (`master-server.exe --bootstrap-admin`, con `$env:DATABASE_URL` asignado temporalmente y restaurado en `finally`), y lo instala como el servicio Windows **`PosMasterServer`** (arranque automático y reinicio ante fallos) llamando a `C:\POS\scripts\install-windows-service.ps1` (usando `New-Service` con soporte para rutas con espacios, registro inmediato sin reinicio de variables en `REG_MULTI_SZ` `Environment`, `-BackupGDriveDir "G:\Mi unidad\POS-Backups"` auto-detectado y `-BackupTaskUser` del usuario de Google Drive).
    - Programa la tarea diaria **`PosMasterServer-DailyBackup`** a las **`02:30`** (`pg_dump` -> `zstd` -> `age` + `.sha256` + `.manifest.json`, copia a Google Drive y rotación a 30 días).
 3. **Verificar servicio y respaldo inicial:**
    ```powershell
@@ -223,7 +225,7 @@ Close *Abarrotes PDV* on all 3 PCs, run **`2-Preparar-Migracion-3-Tiendas.bat`**
    Confirme desde Sucursal 2 y Sucursal 3 que responde `Invoke-RestMethod http://<MASTER_TAILSCALE_IP>:8080/health`.
 
 ### English
-Run **`3-Instalar-Servidor-Master.bat`** (`setup-master-production.ps1`) as Administrator on Master. It generates **`C:\POS\keys\backup-age-key.txt`**, installs the `PosMasterServer` Windows Service (`install-windows-service.ps1` with `-BackupGDriveDir` and `-BackupTaskUser`), and schedules daily encrypted backups at `02:30`. **Immediately copy `C:\POS\keys\backup-age-key.txt` to an offline USB AND print/write down `AGE-SECRET-KEY-1...` in a safe place**—backups cannot be decrypted without it. Verify `/health` over Tailscale from Store 2 and Store 3 and run an initial `backup.ps1`.
+Run **`3-Instalar-Servidor-Master.bat`** (`setup-master-production.ps1`) as Administrator on Master. It generates **`C:\POS\keys\backup-age-key.txt`**, runs initial admin bootstrap (`--bootstrap-admin` with `$env:DATABASE_URL` temporarily set and restored in `finally`), installs the `PosMasterServer` Windows Service (`install-windows-service.ps1` with `-BackupGDriveDir` and `-BackupTaskUser`), and schedules daily encrypted backups at `02:30`. **Immediately copy `C:\POS\keys\backup-age-key.txt` to an offline USB AND print/write down `AGE-SECRET-KEY-1...` in a safe place**—backups cannot be decrypted without it. Verify `/health` over Tailscale from Store 2 and Store 3 and run an initial `backup.ps1`.
 
 ---
 
@@ -236,10 +238,18 @@ En **Master**, **Sucursal 2** y **Sucursal 3** (sin tocar `%APPDATA%` ni usar `m
 3. Presione **`F8`** (**`F8 Config`**):
    - En **Importar Perfil de Sucursal (1 clic)**, seleccione el archivo `store-profile-<master|store2|store3>.json` correspondiente a esa PC.
    - Importe/sincronice la semilla inicial de la sucursal (`pos-master.db`, `pos-store2.db`, `pos-store3.db` o mediante **Sincronizar Ahora** contra el Master).
-   - Confirme en la cabecera y en `F8 Config` el **Rol** (`Master` o `Satélite`), el **Servidor Sync** (`http://<MASTER_TAILSCALE_IP>:8080`) y que **Sincronizar Ahora** responde sin errores.
+   - Confirme en la cabecera y en `F8 Config` el **Rol** (`Master` o `Satélite`), el **Servidor Sync** (`http://<MASTER_TAILSCALE_IP>:8080`), el inicio de sesión del cajero con **permisos compartidos** y que **Sincronizar Ahora** responde sin errores.
+4. **Secuencia de actualización a protocolo v2 (HTTP `426 Upgrade Required`):**
+   - Actualice **primero** `master-server.exe` en la PC Master (con la migración PostgreSQL de `sync_events`/`disputed_events` y cuentas de cajero).
+   - Actualice **después** `POS Boutique` en las 3 PCs (Master, Sucursal 2 y Sucursal 3). Cualquier cliente antiguo que envíe `protocol_version < 2` recibe **HTTP `426 Upgrade Required`** hasta actualizarse.
+5. **Política de sesión offline (24 h), revocación y reloj:**
+   - En producción, cada sucursal opera offline con una **concesión (*lease*) de 24 h**; al expirar o si el reloj retrocede (`cashier_clock` monótono), falla de forma cerrada (*fail-closed*) exigiendo reconexión/revalidación.
+   - Si un evento llega con permiso revocado, versión obsoleta o firma/actor inválido, `master-server` lo pone en **cuarentena** (`disputed_events`) para revisión y conciliación administrativa (sin perder el evento).
 
 ### English
-On Master, Store 2, and Store 3: run the NSIS `.exe` installer in `installer\`, launch **`POS Boutique`**, open **`F8 Config`**, import that store's `store-profile.json` in 1 click, load/sync the store's seeded data, and click **Sincronizar Ahora** (no manual `%APPDATA%` copying or `mkdir`).
+On Master, Store 2, and Store 3: run the NSIS `.exe` installer in `installer\`, launch **`POS Boutique`**, open **`F8 Config`**, import that store's `store-profile.json` in 1 click, load/sync the store's seeded data, sign in with shared cashier grants, and click **Sincronizar Ahora** (no manual `%APPDATA%` copying or `mkdir`).
+- **Protocol v2 upgrade order:** Upgrade `master-server.exe` **first**, then upgrade all 3 `POS Boutique` clients; older clients sending `protocol_version < 2` receive **HTTP `426 Upgrade Required`**.
+- **Offline lease & quarantine:** Production grants carry a **24 h offline lease** with fail-closed expiry, revocation, and monotonic clock rollback protection (`cashier_clock`). Unauthorized/revoked sync events are quarantined in `disputed_events` for admin reconciliation.
 
 ---
 
@@ -252,7 +262,7 @@ Atajos exactos (`App.tsx`): `F1 Venta` · `F2 Clientes` (`F5`) · `F3 Productos`
 - [ ] **Impresión ESC/POS y cajón:** Ticket completo con acentos/`ñ`, apertura automática de cajón, **`F11 Cajón`** y reimpresión con **`F10`** / **`Ctrl+P`**.
 - [ ] **Modo offline y reconexión:** Desconectar red/Tailscale en Sucursal 2, realizar 1 venta (sube *Pendientes sync*), reconectar, pulsar **Sincronizar Ahora** en **`F8 Config`** y confirmar que llega a Master.
 - [ ] **Precios bidireccionales (`F3 Productos`):** Cambiar un precio de prueba en Sucursal 2, sincronizar y verificar que se refleja en Master y Sucursal 3 (luego restaurar precio real).
-- [ ] **Bloqueo de inventario en satélites (`F4 Inventario`):** Confirmar que el ajuste manual de inventario funciona en **Master** y está bloqueado en Sucursal 2 y Sucursal 3.
+- [ ] **Permisos compartidos y ajuste de inventario (`F4 Inventario`):** Confirmar que un cajero autorizado con permiso compartido puede ajustar inventario en **Master**, Sucursal 2 o Sucursal 3, y que una cuenta sin ese permiso queda bloqueada (además de validar que un evento revocado/no autorizado entra a `disputed_events` para conciliación).
 - [ ] **Liquidación de apartado migrado (`F2 Clientes` / `F5`):** Confirmar que liquidar un apartado con `stock_already_deducted = true` **no vuelve a descontar stock**, y que el cliente se **elimina** al no quedar otros apartados abiertos.
 - [ ] **Prueba de respaldo cifrado y restauración:**
   ```powershell
@@ -275,7 +285,7 @@ Si ocurre un incidente bloqueante el Día 1:
 ### English — Day-1 Verification & Rollback Summary
 - [ ] Barcode sale (`F1 Venta` -> `F12 Cobrar`), ESC/POS receipt + drawer (`F11 Cajón`, `F10`/`Ctrl+P`), and `F7` history.
 - [ ] Offline sale on Store 2 -> reconnect Tailscale -> **Sincronizar Ahora** in `F8 Config` drains to Master.
-- [ ] Bidirectional price sync (`F3 Productos`) and Master-only inventory lock (`F4 Inventario`).
+- [ ] Bidirectional price sync (`F3 Productos`) and shared cashier grants across all 3 stores (authorized adjustments in `F4 Inventario`, unauthorized/revoked events quarantined in `disputed_events`).
 - [ ] Migrated layaway payoff (`F2 Clientes` / `F5`): `stock_already_deducted = true` prevents double stock deduction and deletes client when no open layaways remain.
 - [ ] Run `C:\POS\scripts\verify-backup.ps1` with `-AgeIdentityFile C:\POS\keys\backup-age-key.txt` and confirm Google Drive sync (`G:\Mi unidad\POS-Backups`).
 - **Rollback:** Close `POS Boutique` on all 3 PCs, run `Stop-Service PosMasterServer` on Master, restart legacy Firebird if stopped, and launch *Abarrotes PDV* against the untouched original `PDVDATA.FDB` files.

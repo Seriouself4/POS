@@ -1,8 +1,18 @@
+import { invoke } from '@tauri-apps/api/core';
+import { Grants, labels, routine, Grant } from '../lib/session';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+function signedIn(grants:Grant[] = Object.keys(labels) as Grant[]) {
+  return { account: {id:'1', username:'Cajero', grants, enabled:true}, nonce:'session', offline:false, conflicts:0 };
+}
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from '../App';
+import { Accounts } from '../components/Accounts';
 import { CatalogView } from '../components/CatalogView';
 import { ConfigView } from '../components/ConfigView';
+import { ExchangeModal } from '../components/ExchangeModal';
+import { RestockQueuePanel } from '../components/RestockQueuePanel';
 import * as ipc from '../lib/ipc';
 import type {
   LayawayDto,
@@ -49,6 +59,8 @@ vi.mock('../lib/ipc', () => ({
   getRestockPreferences: vi.fn(),
   setRestockPinnedStore: vi.fn(),
   exportSalesReportCsv: vi.fn(),
+  listPendingConflicts: vi.fn(),
+  resolveConflict: vi.fn(),
 }));
 
 const mockedIpc = vi.mocked(ipc);
@@ -270,7 +282,28 @@ function setupDefaultMocks(status: StoreStatusDto = MASTER_STATUS) {
 describe('POS Desktop App', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(invoke).mockResolvedValue(signedIn());
     setupDefaultMocks();
+  });
+
+  it('requires login, blocks privileged shortcuts offline and clears the workspace on logout', async () => {
+    const anonymous = { account:null, nonce:null, bootstrap:false };
+    vi.mocked(invoke).mockResolvedValueOnce(anonymous)
+      .mockResolvedValueOnce({...signedIn(), offline:true, expiresAt:'2030-01-01T00:00:00Z'})
+      .mockResolvedValueOnce(anonymous);
+    render(<App/>);
+    fireEvent.change(await screen.findByLabelText('Usuario'), {target:{value:'ana'}});
+    fireEvent.change(screen.getByLabelText('Contraseña'), {target:{value:'clave'}});
+    fireEvent.click(screen.getByText('Entrar'));
+    await screen.findByText('Camisa Oxford Azul');
+    expect(screen.queryByText('Cuentas')).toBeNull();
+    fireEvent.keyDown(window, {key:'F11'});
+    expect(mockedIpc.openCashDrawer).not.toHaveBeenCalled();
+    expect(screen.getByText(/Reconecta para realizar/)).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Salir / cambiar'));
+    await screen.findByText('Entrar');
+    expect(screen.queryByText('Camisa Oxford Azul')).toBeNull();
+    expect(invoke).toHaveBeenCalledWith('cashier_logout', {cashierNonce:'session'});
   });
 
   it('handles all hotkeys F1-F12, INS, DEL, CTRL+P, ESC', async () => {
@@ -441,6 +474,7 @@ describe('POS Desktop App', () => {
     });
 
     render(<App />);
+    await screen.findByText("Camisa Oxford Azul");
     fireEvent.keyDown(window, { key: 'F9' });
 
     await screen.findByRole('dialog', { name: 'Cambio de Prenda' });
@@ -492,14 +526,15 @@ describe('POS Desktop App', () => {
     await waitFor(() => expect(mockedIpc.completeExchange).toHaveBeenCalledTimes(2));
   });
 
-  it('locks F4 Inventario on satellite and allows adjustInventory on master', async () => {
+  it('locks F4 adjustments without the grant and allows them with it', async () => {
     setupDefaultMocks(SATELLITE_STATUS);
+    vi.mocked(invoke).mockResolvedValueOnce(signedIn(routine));
     const { unmount } = render(<App />);
 
     await screen.findByText('Sucursal Norte');
     fireEvent.keyDown(window, { key: 'F4' });
     expect(
-      await screen.findByText(/Solo lectura en sucursal Satélite/i),
+      await screen.findByText(/Solo lectura. Solicita permiso/i),
     ).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Ajustar' })).not.toBeInTheDocument();
     unmount();
@@ -531,6 +566,7 @@ describe('POS Desktop App', () => {
     mockedIpc.importStoreProfile.mockResolvedValue(SATELLITE_STATUS);
     render(<App />);
 
+    await screen.findByText("Camisa Oxford Azul");
     fireEvent.keyDown(window, { key: 'F8' });
     const fileInput = await screen.findByLabelText(/Seleccionar store-profile\.json/i);
     const jsonText = JSON.stringify({ storeId: 'suc-sat-1', role: 'satellite' });
@@ -854,7 +890,7 @@ describe('POS Desktop App', () => {
     expect(screen.getByTestId('sales-total')).toHaveTextContent('$499.00');
   });
 
-  it('Suite 6: CatalogView hides #prod-sku, loads store inventories on blur, and enforces Master vs Satellite permissions', async () => {
+  it('Suite 6: CatalogView hides #prod-sku, loads store inventories on blur, and enforces catalog vs price permissions', async () => {
     const { container, unmount } = render(<App />);
     await screen.findByText('Camisa Oxford Azul');
 
@@ -896,6 +932,7 @@ describe('POS Desktop App', () => {
 
     // Satellite mode
     setupDefaultMocks(SATELLITE_STATUS);
+    vi.mocked(invoke).mockResolvedValueOnce(signedIn(['checkout','prices']));
     const satRender = render(<App />);
     await satRender.findByText('Sucursal Norte');
     fireEvent.keyDown(window, { key: 'F3' });
@@ -991,7 +1028,7 @@ describe('POS Desktop App', () => {
         productId: 'prod-1',
         storeId: 'suc-sat-1',
         deltaQty: 4,
-        reason: 'Ingreso por escaneo Master',
+        reason: 'Ingreso por escaneo',
       });
     });
   });
@@ -1053,11 +1090,13 @@ describe('POS Desktop App', () => {
     mockedIpc.updateSupervisorPin.mockResolvedValue(MASTER_STATUS);
 
     const { container } = render(
-      <ConfigView
-        storeStatus={{ ...MASTER_STATUS, hasSyncToken: false, serverUrl: '' }}
-        onStatusUpdated={onStatusUpdated}
-        onNotify={onNotify}
-      />,
+      <Grants.Provider value={Object.keys(labels) as Grant[]}>
+        <ConfigView
+          storeStatus={{ ...MASTER_STATUS, hasSyncToken: false, serverUrl: '' }}
+          onStatusUpdated={onStatusUpdated}
+          onNotify={onNotify}
+        />
+      </Grants.Provider>,
     );
 
     // 1. Seed .db import
@@ -1137,5 +1176,118 @@ describe('POS Desktop App', () => {
       });
     });
     expect(onNotify).toHaveBeenCalledWith('PIN de supervisor actualizado.');
+  });
+
+  it('Suite 11: Accounts reconciles conflicts (approve_apply & dismiss), reloads list, and calls refresh', async () => {
+    const refresh = vi.fn();
+    const close = vi.fn();
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    vi.mocked(invoke).mockImplementation(async (cmd) => (cmd === 'cashier_list' ? [] : undefined));
+    mockedIpc.listPendingConflicts
+      .mockResolvedValueOnce([
+        { eventId: 'evt-1', reason: 'stock_conflict', storeId: 'suc-sat-1', actorId: 'ana', eventType: 'sale', occurredAt: '2026-12-20T10:00:00Z' },
+        { eventId: 'evt-2', reason: 'price_mismatch', storeId: 'suc-sat-2', actorId: 'luis', eventType: 'price_update', occurredAt: '2026-12-20T11:00:00Z' },
+      ])
+      .mockResolvedValueOnce([
+        { eventId: 'evt-2', reason: 'price_mismatch', storeId: 'suc-sat-2', actorId: 'luis', eventType: 'price_update', occurredAt: '2026-12-20T11:00:00Z' },
+      ])
+      .mockResolvedValueOnce([]);
+    mockedIpc.resolveConflict.mockResolvedValue(undefined);
+
+    render(<Accounts initialTab="conflicts" close={close} refresh={refresh} />);
+    await waitFor(() => expect(screen.getByText('evt-1')).toBeInTheDocument());
+
+    fireEvent.change(screen.getByLabelText('Nota para evt-1'), { target: { value: 'Verificado' } });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Aprobar y aplicar' })[0]);
+    await waitFor(() => expect(mockedIpc.resolveConflict).toHaveBeenCalledWith({
+      eventId: 'evt-1', action: 'approve_apply', note: 'Verificado',
+    }));
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByText('evt-1')).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Descartar' }));
+    await waitFor(() => expect(mockedIpc.resolveConflict).toHaveBeenCalledWith({
+      eventId: 'evt-2', action: 'dismiss',
+    }));
+    expect(refresh).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(screen.getByText('No hay eventos en revisión.')).toBeInTheDocument());
+    confirmSpy.mockRestore();
+  });
+
+  it('Suite 12: ExchangeModal and RestockQueuePanel show unknown stock and accurate ticketed PIN message', async () => {
+    mockedIpc.searchProducts.mockResolvedValue([{ ...SAMPLE_PRODUCTS[0], stockKnown: false }]);
+    mockedIpc.previewExchange.mockResolvedValue({
+      returnCreditCents: 49900,
+      replacementTotalCents: 49900,
+      netDueCents: 0,
+      requiresPin: true,
+    });
+    render(<ExchangeModal open onClose={vi.fn()} cashierName="Ana" onNotify={vi.fn()} onExchangeCompleted={vi.fn()} />);
+    await waitFor(() => expect(screen.getByText('Existencia: sin dato')).toBeInTheDocument());
+    fireEvent.change(screen.getByLabelText(/Folio \/ ID de Ticket Original/i), { target: { value: 'T-100' } });
+    fireEvent.click(screen.getByRole('button', { name: '+ Devuelve' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Calcular Vista Previa' }));
+    await waitFor(() => expect(screen.getByText('Este cambio requiere autorización con PIN de supervisor.')).toBeInTheDocument());
+
+    mockedIpc.getRestockPreferences.mockResolvedValue({ pinnedStoreId: 'suc-sat-1' });
+    mockedIpc.getRestockQueue.mockResolvedValue({
+      storeId: 'suc-sat-1',
+      storeName: 'Sucursal Norte',
+      cutoffUtc: '2026-12-20T00:00:00Z',
+      refreshedAtUtc: '2026-12-20T12:00:00Z',
+      totalPendingQty: 1,
+      offlineFallback: false,
+      offlineNotice: null,
+      items: [{
+        productId: 'p-1', barcode: '123', sku: 'S1', name: 'Blusa', category: 'Ropa',
+        color: 'Blanco', size: 'M', netSoldQty: 1, masterRestockedQty: 0,
+        pendingQty: 1, currentStockQty: 0, stockKnown: false,
+      }],
+    });
+    render(
+      <Grants.Provider value={Object.keys(labels) as Grant[]}>
+        <RestockQueuePanel storeStatus={MASTER_STATUS} stores={[{ id: 'suc-sat-1', code: 'NOR', name: 'Sucursal Norte', role: 'satellite', isActive: true }]} onNotify={vi.fn()} onInventoryChanged={vi.fn()} />
+      </Grants.Provider>,
+    );
+    await waitFor(() => expect(screen.getByText('Sin dato')).toBeInTheDocument());
+  });
+
+  it('Suite 13: ConfigView gates supervisor PIN and drawer/reprint actions by grants', () => {
+    const onNotify = vi.fn();
+    render(
+      <Grants.Provider value={['checkout']}>
+        <ConfigView storeStatus={MASTER_STATUS} onStatusUpdated={vi.fn()} onNotify={onNotify} />
+      </Grants.Provider>,
+    );
+    expect(screen.getByText('Requiere permiso de configuración para cambiar el PIN de supervisor.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Actualizar PIN' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'F11 Abrir Cajón' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Ctrl+P Reimprimir Ticket' })).toBeDisabled();
+    expect(screen.getByText('Abrir cajón y reimprimir ticket requieren permiso de historial, reimpresión y cajón.')).toBeInTheDocument();
+  });
+
+  it('Suite 14: App conflicts badge is actionable for admins and read-only for non-admins', async () => {
+    mockedIpc.getStoreStatus.mockResolvedValue(MASTER_STATUS);
+    mockedIpc.getOverdue60dLayaways.mockResolvedValue([]);
+    mockedIpc.listPendingConflicts.mockResolvedValue([]);
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === 'cashier_status') return { ...signedIn(Object.keys(labels) as Grant[]), conflicts: 2 };
+      if (cmd === 'cashier_list') return [];
+      return [];
+    });
+    const first = render(<App />);
+    const badgeBtn = await screen.findByRole('button', { name: 'En revisión: 2' });
+    fireEvent.click(badgeBtn);
+    await waitFor(() => expect(screen.getByRole('tab', { name: 'En revisión' })).toHaveAttribute('aria-selected', 'true'));
+    first.unmount();
+
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === 'cashier_status') return { ...signedIn(routine), conflicts: 2 };
+      return [];
+    });
+    render(<App />);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('En revisión: 2');
+    expect(screen.queryByRole('button', { name: 'En revisión: 2' })).not.toBeInTheDocument();
   });
 });

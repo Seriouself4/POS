@@ -77,7 +77,7 @@ pub struct ResetRestockQueueRequest {
 
 /// `GET /api/v1/admin/reports/sales`
 pub async fn get_sales_report(
-    _admin: AdminPrincipal,
+    admin: AdminPrincipal,
     State(state): State<AppState>,
     Query(query): Query<SalesReportQuery>,
 ) -> Result<Json<SalesReportResponseDto>, AdminError> {
@@ -92,6 +92,24 @@ pub async fn get_sales_report(
         Some(sid) => resolve_store_name(&state, sid).await?,
         None => "Todas las sucursales".to_string(),
     };
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(|e| internal_error("acquire audit conn failed", e))?;
+    crate::routes::accounts::audit(
+        &mut conn,
+        admin.actor,
+        admin.store.as_ref().map(|s| s.store_id).or(query.store_id),
+        "reports_sales",
+        query.store_id,
+    )
+    .await
+    .map_err(|e| AdminError {
+        status: e.status,
+        message: e.message,
+    })?;
+    drop(conn);
 
     let sql = "
         SELECT
@@ -245,11 +263,29 @@ pub async fn get_sales_report(
 
 /// `GET /api/v1/admin/reports/restock-queue`
 pub async fn get_restock_queue(
-    _admin: AdminPrincipal,
+    admin: AdminPrincipal,
     State(state): State<AppState>,
     Query(query): Query<RestockQueueQuery>,
 ) -> Result<Json<RestockQueueResponseDto>, AdminError> {
     let store_name = resolve_store_name(&state, query.store_id).await?;
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(|e| internal_error("acquire audit conn failed", e))?;
+    crate::routes::accounts::audit(
+        &mut conn,
+        admin.actor,
+        admin.store.as_ref().map(|s| s.store_id).or(Some(query.store_id)),
+        "reports_restock_queue",
+        Some(query.store_id),
+    )
+    .await
+    .map_err(|e| AdminError {
+        status: e.status,
+        message: e.message,
+    })?;
+    drop(conn);
 
     let setting_row = sqlx::query(
         "SELECT value_json FROM app_settings WHERE store_id = $1 AND key = $2",
@@ -477,13 +513,19 @@ pub async fn get_restock_queue(
 
 /// `POST /api/v1/admin/reports/restock-queue/reset`
 pub async fn reset_restock_queue(
-    _admin: AdminPrincipal,
+    admin: AdminPrincipal,
     State(state): State<AppState>,
     Json(req): Json<ResetRestockQueueRequest>,
 ) -> Result<Json<ResetRestockQueueResponseDto>, AdminError> {
     let _store_name = resolve_store_name(&state, req.store_id).await?;
     let cutoff = req.cutoff_utc.unwrap_or_else(Utc::now);
     let now = Utc::now();
+
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|e| internal_error("begin restock reset tx failed", e))?;
 
     sqlx::query(
         "INSERT INTO app_settings (store_id, key, value_json, updated_at)
@@ -496,9 +538,26 @@ pub async fn reset_restock_queue(
     .bind(RESTOCK_CUTOFF_SETTING_KEY)
     .bind(Value::String(cutoff.to_rfc3339()))
     .bind(now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| internal_error("upsert restock cutoff failed", e))?;
+
+    crate::routes::accounts::audit(
+        &mut tx,
+        admin.actor,
+        admin.store.as_ref().map(|s| s.store_id).or(Some(req.store_id)),
+        "restock_queue_reset",
+        Some(req.store_id),
+    )
+    .await
+    .map_err(|e| AdminError {
+        status: e.status,
+        message: e.message,
+    })?;
+
+    tx.commit()
+        .await
+        .map_err(|e| internal_error("commit restock reset tx failed", e))?;
 
     Ok(Json(ResetRestockQueueResponseDto {
         store_id: req.store_id.to_string(),

@@ -85,8 +85,8 @@ flowchart TB
   - **ES:** El "cascarón" nativo de Windows que convierte la aplicación en un programa real de escritorio (`POS Boutique.exe`) usando el visor WebView2 integrado de Windows y un núcleo en Rust.
   - **EN:** The native Windows desktop wrapper that turns the app into a real Windows program (`POS Boutique.exe`) using Windows WebView2 and a Rust backend.
 - **Qué hace / What it does:**
-  - **ES:** Abre la ventana del punto de venta, guarda datos en SQLite local, imprime tickets directo a impresoras térmicas ESC/POS, abre el cajón de dinero y lee archivos de perfil (`F8 Config`).
-  - **EN:** Runs the POS window, reads/writes local SQLite, prints directly to ESC/POS thermal printers, pops the cash drawer, and imports store profiles (`F8 Config`).
+  - **ES:** Abre la ventana del punto de venta, guarda datos en SQLite local, aplica **permisos compartidos por cajero** con paridad entre host (`Master`) y satélites, imprime tickets directo a impresoras térmicas ESC/POS, abre el cajón de dinero y lee archivos de perfil (`F8 Config`).
+  - **EN:** Runs the POS window, reads/writes local SQLite, enforces **shared human cashier grants** with host/satellite parity, prints directly to ESC/POS thermal printers, pops the cash drawer, and imports store profiles (`F8 Config`).
 - **Por qué se usa / Why we use it:**
   - **ES:** Ocupa mucha menos memoria RAM y disco que otras tecnologías (como Electron), arranca rápido en PCs de mostrador y tiene acceso directo y seguro al hardware USB/Serial de la tienda.
   - **EN:** Uses far less RAM and disk space than alternatives like Electron, starts quickly on counter PCs, and talks directly and safely to store hardware.
@@ -96,8 +96,8 @@ flowchart TB
   - **ES:** Las herramientas con las que está dibujada la pantalla de caja: botones, tablas de productos, buscador, modales de cobro y atajos de teclado (`F1` Venta, `F2` Clientes, `F12` Cobrar, etc.).
   - **EN:** The user-interface layer that renders every button, product table, checkout dialog, and keyboard shortcut (`F1` Sale, `F2` Customers, `F12` Pay, etc.).
 - **Qué hace / What it does:**
-  - **ES:** Muestra el carrito de venta, valida precios, muestra alertas (como apartados vencidos `>60 días`) y evita errores de captura antes de guardar una operación.
-  - **EN:** Displays the active cart, validates totals, surfaces alerts (such as overdue layaways `>60 days`), and catches input errors before saving.
+  - **ES:** Muestra el carrito de venta, valida precios, muestra alertas (como apartados vencidos `>60 días`), refleja las acciones habilitadas según la **concesión compartida del cajero** (mismas reglas en host y satélites) y evita errores de captura antes de guardar una operación.
+  - **EN:** Displays the active cart, validates totals, surfaces alerts (such as overdue layaways `>60 days`), reflects actions authorized by the **signed-in cashier's shared grant** (host/satellite parity), and catches input errors before saving.
 - **Por qué se usa / Why we use it:**
   - **ES:** Permite una interfaz rápida pensada para teclado y escáner (sin depender del ratón) y TypeScript detecta errores de programación antes de que lleguen a la tienda.
   - **EN:** Enables a fast keyboard-and-scanner-first cashier interface while TypeScript catches bugs at build time before they reach the counter.
@@ -107,8 +107,9 @@ flowchart TB
   - **ES:** El programa servidor que corre en segundo plano como servicio de Windows (`PosMasterServer`) en la **PC Master**, instalado de forma persistente en `C:\POS\bin\master-server.exe` con variables de entorno registradas en `REG_MULTI_SZ` (`Environment`) sin requerir reinicio y soporte para rutas con espacios vía `New-Service`.
   - **EN:** The background server program running as a Windows Service (`PosMasterServer`) on the **Master PC**, persistently installed at `C:\POS\bin\master-server.exe` with zero-reboot `REG_MULTI_SZ` `Environment` registry variables and `New-Service` support for paths with spaces.
 - **Qué hace / What it does:**
-  - **ES:** Recibe por red las ventas, pagos de apartados y cambios de precio de las 3 sucursales, actualiza PostgreSQL y reparte los cambios a las demás PCs.
-  - **EN:** Receives sales, layaway payments, and price updates from all 3 stores, writes them to PostgreSQL, and distributes updates back to every store.
+  - **ES:** Recibe por red (protocolo de sincronización **v2**: `protocol_version: 2`, `actorId`, `grantVersion`, `auth`) las ventas, pagos de apartados y cambios de precio de las 3 sucursales, valida `EventAuth` contra las concesiones vigentes, pone en **cuarentena** (`disputed_events`) los eventos no autorizados o revocados, actualiza PostgreSQL y reparte los cambios a las demás PCs. Los clientes con versión `< 2` reciben **HTTP `426 Upgrade Required`**.
+  - **EN:** Receives sales, layaway payments, and price updates over **sync protocol v2** (`protocol_version: 2`, `actorId`, `grantVersion`, `auth`), verifies `EventAuth` against active grants, quarantines unauthorized/revoked events in `disputed_events`, writes accepted events to PostgreSQL, and distributes updates to every store. Clients with `protocol_version < 2` receive **HTTP `426 Upgrade Required`**.
+  - **Nota de seguimiento previo al corte / Pre-cutover follow-up note:** `master-server` ya valida el camino tipado `SyncEnvelope` con UUID + `EventAuth::verify` (probado por sus **8/8 pruebas de integración**). Queda documentado como seguimiento previo al corte el puente de formato en red (*wire bridge*) entre `PushItem` con IDs `String` en `apps/pos-desktop` y el `SyncEnvelope` con UUID tipados en `apps/master-server`.
 - **Por qué se usa / Why we use it:**
   - **ES:** Rust es extremadamente estable, rápido y seguro con la memoria: puede estar encendido meses seguidos sin fugas de memoria ni caídas inesperadas.
   - **EN:** Rust is fast, memory-safe, and reliable enough to run continuously for months without memory leaks or unexpected crashes.
@@ -118,8 +119,8 @@ flowchart TB
   - **ES:** Una base de datos completa guardada dentro de un solo archivo `.db` en el disco duro de cada PC.
   - **EN:** A complete database stored inside a single `.db` file on each store PC's hard drive.
 - **Qué hace / What it does:**
-  - **ES:** Guarda el catálogo, inventario, ventas y apartados localmente para que cada sucursal pueda cobrar al instante **incluso si se va el internet**. Cuando vuelve la conexión, envía lo pendiente al Master.
-  - **EN:** Stores catalog, stock, sales, and layaways locally so each store can keep selling **even when the internet goes down**, then syncs queued changes once reconnected.
+  - **ES:** Guarda el catálogo, inventario, ventas, apartados y la cola `sync_outbox` (con `actor_id`, `grant_version` y `auth_json` para protocolo v2) localmente para que cada sucursal pueda cobrar al instante **incluso si se va el internet**. Cuando vuelve la conexión, envía lo pendiente al Master; en producción el arrendamiento offline de 24 h falla cerrado (*fail-closed*) si expira o retrocede `cashier_clock`.
+  - **EN:** Stores catalog, stock, sales, layaways, and `sync_outbox` (with `actor_id`, `grant_version`, and `auth_json` for protocol v2) locally so each store can keep selling **even when the internet goes down**, then syncs queued changes once reconnected; production enforces a 24 h fail-closed offline lease with monotonic `cashier_clock` rollback protection.
 - **Por qué se usa / Why we use it:**
   - **ES:** Garantiza operación **offline-first** real: una caída de Wi-Fi o internet jamás detiene la fila de cobro.
   - **EN:** Guarantees true **offline-first** operation—an internet outage never stops the checkout line.
@@ -132,8 +133,8 @@ flowchart TB
   - **ES:** Es la "fuente única de verdad" que consolida las ventas, precios, existencias y apartados de las 3 tiendas, además de generar los respaldos diarios con `pg_dump`.
   - **EN:** Acts as the single source of truth consolidating sales, prices, inventory, and layaways across all 3 stores, and feeds daily `pg_dump` backups.
 - **Por qué se usa / Why we use it:**
-  - **ES:** Soporta múltiples sucursales escribiendo al mismo tiempo sin corromper datos y permite bloqueos seguros (por ejemplo, que solo Master haga ajustes manuales de inventario).
-  - **EN:** Safely handles concurrent multi-store writes without corruption and enforces strict rules (such as Master-only manual inventory adjustments).
+  - **ES:** Soporta múltiples sucursales escribiendo al mismo tiempo sin corromper datos y centraliza el hospedaje, la sincronización y la auditoría de **permisos compartidos por cajero** (las acciones de negocio se autorizan por la persona con sesión iniciada en cualquier tienda, manteniendo a Master solo para hospedar la BD y sincronizar).
+  - **EN:** Safely handles concurrent multi-store writes without corruption and centralizes DB hosting, sync, and audit for **shared human cashier grants** (business actions are authorized by the signed-in cashier at every shop, retaining Master for database hosting and synchronization).
 
 ### 6. Tailscale VPN
 - **Qué es / What it is:**
@@ -164,8 +165,8 @@ flowchart TB
     - `fdb-migrator.exe` (versión Win32 x86): migrador de bases legadas.
   - **EN:** Two portable command-line utilities included in both `.zip` kits: `store-port-wizard.exe` (hardware/profile assistant) and 32-bit `fdb-migrator.exe` (legacy DB migrator).
 - **Qué hace / What it does:**
-  - **ES:** `store-port-wizard` detecta impresora térmica, cajón y escáner, los prueba en vivo y genera `store-profile.json` firmado con Ed25519 para importarlo en `F8 Config`. `fdb-migrator` inspecciona `PDVDATA.FDB`, genera los CSV de revisión (`product-merges.csv` y `layaway-review.csv`) y carga los datos validados a PostgreSQL/SQLite.
-  - **EN:** `store-port-wizard` tests printer, drawer, and scanner live and writes an Ed25519-signed `store-profile.json` for `F8 Config`. `fdb-migrator` inspects `PDVDATA.FDB`, produces review CSVs (`product-merges.csv`, `layaway-review.csv`), and writes approved records to PostgreSQL/SQLite.
+  - **ES:** `store-port-wizard` detecta impresora térmica, cajón y escáner, los prueba en vivo y genera `store-profile.json` firmado con Ed25519 para importarlo en `F8 Config`. `fdb-migrator` inspecciona `PDVDATA.FDB`, analiza variantes sin colapsar prendas distintas (por ejemplo, `caballero bombacho` se conserva aparte y `"black"` vs `"negro"` no se fusionan), genera los CSV de deduplicación revisable (`product-outcomes.csv`, `product-merges.csv` y `layaway-review.csv`) y carga los datos validados a PostgreSQL/SQLite.
+  - **EN:** `store-port-wizard` tests printer, drawer, and scanner live and writes an Ed25519-signed `store-profile.json` for `F8 Config`. `fdb-migrator` inspects `PDVDATA.FDB`, parses variants without collapsing distinct items (`caballero bombacho` kept distinct, `"black"` vs `"negro"` kept distinct), produces reviewable dedup CSVs (`product-outcomes.csv`, `product-merges.csv`, `layaway-review.csv`), and writes approved records to PostgreSQL/SQLite.
 - **Por qué se usa / Why we use it:**
   - **ES:** Separa la detección de hardware y la revisión humana de datos antiguos del funcionamiento diario de la caja, reduciendo errores en el día de arranque.
   - **EN:** Keeps hardware testing and human CSV review separate from daily cashier operations, preventing cutover-day surprises.

@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS inventory_movements (
     store_id TEXT NOT NULL REFERENCES stores(id),
     product_id TEXT NOT NULL REFERENCES products(id),
     delta INTEGER NOT NULL,
-    reason TEXT NOT NULL CHECK (reason IN ('sale', 'exchange_in', 'exchange_out', 'layaway_complete', 'master_adjustment')),
+    reason TEXT NOT NULL CHECK (reason IN ('sale', 'exchange_in', 'exchange_out', 'layaway_complete', 'layaway_cancelled', 'master_adjustment')),
     reference_id TEXT,
     authorized_by_store_id TEXT NOT NULL REFERENCES stores(id),
     cashier_id TEXT REFERENCES cashiers(id),

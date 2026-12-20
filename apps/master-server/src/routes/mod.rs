@@ -10,6 +10,7 @@ use sqlx::PgPool;
 
 use crate::backup::BackupConfig;
 
+pub mod accounts;
 pub mod admin;
 pub mod reports;
 pub mod sync;
@@ -73,6 +74,11 @@ async fn health(
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .route("/api/v1/accounts", get(accounts::list).post(accounts::save))
+        .route("/api/v1/accounts/login",post(accounts::login))
+        .route("/api/v1/accounts/logout",post(accounts::logout))
+        .route("/api/v1/accounts/refresh",post(accounts::refresh))
+        .route("/api/v1/accounts/disputes",get(accounts::disputes).post(accounts::resolve))
         .route("/health", get(health))
         .route("/api/v1/sync/push", post(sync::push_events))
         .route("/api/v1/sync/pull", get(sync::pull_events))

@@ -421,65 +421,110 @@ pub async fn trigger_sync_headless(state: &AppState) -> Result<SyncResultDto, St
 }
 
 #[tauri::command]
-pub fn get_store_status(state: tauri::State<'_, AppState>) -> Result<StoreStatusDto, String> {
+pub async fn get_store_status(
+    state: tauri::State<'_, AppState>,
+    cashier_nonce: Option<String>,
+) -> Result<StoreStatusDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "").await?;
     get_store_status_headless(&state)
 }
 
 #[tauri::command]
-pub fn import_store_profile(
+pub async fn import_store_profile(
     state: tauri::State<'_, AppState>,
     profile_json: String,
     verifying_key_hex: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<StoreStatusDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "configuration").await?;
     import_store_profile_headless(&state, profile_json, verifying_key_hex)
 }
 
 #[tauri::command]
-pub async fn trigger_sync(state: tauri::State<'_, AppState>) -> Result<SyncResultDto, String> {
+pub async fn trigger_sync(
+    state: tauri::State<'_, AppState>,
+    cashier_nonce: Option<String>,
+) -> Result<SyncResultDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "").await?;
+    drop(_lock);
     trigger_sync_headless(&state).await
 }
 
 #[tauri::command]
-pub fn update_printer_config(
+pub async fn update_printer_config(
     state: tauri::State<'_, AppState>,
     printer_name: String,
     serial_port: Option<String>,
     cash_drawer_enabled: bool,
+    cashier_nonce: Option<String>,
 ) -> Result<StoreStatusDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "configuration").await?;
     update_printer_config_headless(&state, printer_name, serial_port, cash_drawer_enabled)
 }
 
 #[tauri::command]
-pub fn import_seed_database(
+pub async fn import_seed_database(
     state: tauri::State<'_, AppState>,
     db_base64: String,
+    cashier_nonce: Option<String>,
 ) -> Result<StoreStatusDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "configuration").await?;
     import_seed_database_headless(&state, db_base64)
 }
 
 #[tauri::command]
-pub fn import_store_credentials(
+pub async fn import_store_credentials(
     state: tauri::State<'_, AppState>,
     credentials_json: String,
+    cashier_nonce: Option<String>,
 ) -> Result<StoreStatusDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "configuration").await?;
     import_store_credentials_headless(&state, credentials_json)
 }
 
 #[tauri::command]
-pub fn update_sync_config(
+pub async fn update_sync_config(
     state: tauri::State<'_, AppState>,
     server_url: String,
     sync_token: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<StoreStatusDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "configuration").await?;
     update_sync_config_headless(&state, server_url, sync_token)
 }
 
 #[tauri::command]
-pub fn update_supervisor_pin(
+pub async fn update_supervisor_pin(
     state: tauri::State<'_, AppState>,
     current_pin: String,
     new_pin: String,
     supervisor_name: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<StoreStatusDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "configuration").await?;
     update_supervisor_pin_headless(&state, current_pin, new_pin, supervisor_name)
 }

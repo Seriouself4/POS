@@ -11,7 +11,7 @@ use pos_core::sync::protocol::{
     InventoryAdjustedPayload, LayawayOpenedPayload, LayawayPaymentPayload, PriceUpdatePayload,
     ProductUpsertPayload, PromotionUpsertPayload, PullEventsQuery, PullEventsResponse,
     PushEventResult, PushEventStatus, PushEventsRequest, PushEventsResponse, SaleCompletedPayload,
-    ServerSyncEvent, SyncEnvelope, SyncEvent,
+    ServerSyncEvent, SyncEnvelope, SyncEvent, SYNC_PROTOCOL_VERSION,
 };
 use serde::Serialize;
 use sqlx::{Postgres, Row, Transaction};
@@ -52,6 +52,13 @@ impl SyncApiError {
             message: msg.into(),
         }
     }
+
+    fn upgrade_required(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UPGRADE_REQUIRED,
+            message: msg.into(),
+        }
+    }
 }
 
 impl IntoResponse for SyncApiError {
@@ -66,11 +73,63 @@ impl IntoResponse for SyncApiError {
     }
 }
 
+impl From<sqlx::Error> for SyncApiError {
+    fn from(e: sqlx::Error) -> Self { Self::internal(format!("sync database error: {e}")) }
+}
+async fn authorize(tx:&mut Transaction<'_,Postgres>,env:&mut SyncEnvelope)->Result<bool,sqlx::Error>{
+    let Some(auth)=env.auth.as_ref() else{return Ok(false)};
+    let store=env.origin_store_id;
+    let rows=sqlx::query("SELECT s.event_key,a.grants, s.refreshed_at > now()-interval '2 minutes' AND s.logged_out IS NULL AND s.expires_at>now() AS online
+      FROM cashier_sessions s JOIN cashier_accounts a ON a.id=s.account_id
+      WHERE a.enabled AND a.version=s.version AND s.account_id=$1 AND s.store_id=$2 AND s.version=$3
+      AND $4 BETWEEN s.issued_at-interval '30 seconds' AND least(s.expires_at,now()+interval '30 seconds')
+      FOR SHARE OF a,s").bind(auth.actor_id).bind(store).bind(auth.version).bind(env.occurred_at).fetch_all(&mut **tx).await?;
+    let Some(row)=rows.iter().find(|r|auth.verify(r.get("event_key"),env)) else{return Ok(false)};
+    let grants:Vec<String>=row.get("grants");
+    let allowed=|g:&str|grants.iter().any(|v|v==g);
+    let stamp=|slot:&mut Option<Uuid>|{
+        if slot.is_some_and(|id|id!=auth.actor_id){return false}
+        *slot=Some(auth.actor_id);true
+    };
+    if !matches!(env.event,SyncEvent::ClientUpserted(_)|SyncEvent::LayawayCancelled(_)|SyncEvent::SaleCompleted(_)|SyncEvent::LayawayOpened(_)|SyncEvent::LayawayPaymentRecorded(_)) && !row.get::<bool,_>("online"){return Ok(false)}
+    Ok(match &mut env.event{
+        SyncEvent::ProductUpserted(p)=>allowed("catalog") && allowed("prices") && p.price_updated_by_store_id==store,
+        SyncEvent::DepartmentUpserted(_)|SyncEvent::PromotionUpserted(_)=>allowed("catalog"),
+        SyncEvent::PriceUpdated(p)=>allowed("prices") && p.changed_by_store_id==store && stamp(&mut p.changed_by_cashier_id),
+        SyncEvent::InventoryAdjusted(p)=>allowed("adjustments") && p.delta!=0 && stamp(&mut p.cashier_id) &&
+            sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM stores WHERE id=$1 AND is_active)").bind(p.store_id).fetch_one(&mut **tx).await?,
+        SyncEvent::CorteClosed(p)=>allowed("corte") && p.store_id==store && stamp(&mut p.cashier_id),
+        SyncEvent::CashMovementRecorded(p)=>allowed("corte") && p.store_id==store && stamp(&mut p.cashier_id),
+        SyncEvent::ExchangeCompleted(p)=>allowed("exchanges") && p.store_id==store,
+        SyncEvent::SaleCompleted(p)=>allowed("checkout") && p.store_id==store && stamp(&mut p.cashier_id) && !p.items.is_empty() && p.items.iter().all(|i|i.quantity>0),
+        SyncEvent::ClientUpserted(p)=>allowed("layaways") && p.store_id==store && !p.full_name.trim().is_empty() && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM clients WHERE id=$1 AND (store_id<>$2 OR NOT $3))").bind(p.client_id).bind(store).bind(allowed("clients")).fetch_one(&mut **tx).await?,
+        SyncEvent::LayawayCancelled(p)=>allowed("layaways") && p.store_id==store && sqlx::query_scalar::<_,Uuid>("SELECT id FROM layaways WHERE id=$1 AND store_id=$2 AND status='open' FOR UPDATE").bind(p.layaway_id).bind(store).fetch_optional(&mut **tx).await?.is_some(),
+        SyncEvent::LayawayOpened(p)=>allowed("layaways") && p.store_id==store && stamp(&mut p.cashier_id) && !p.items.is_empty() && p.items.iter().all(|i|i.quantity>0) &&
+          !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM clients WHERE id=$1 AND store_id<>$2)").bind(p.client_id).bind(store).fetch_one(&mut **tx).await?,
+        SyncEvent::LayawayPaymentRecorded(p)=>{
+            if !allowed("layaways") || p.store_id!=store || !stamp(&mut p.cashier_id) || p.amount_cents.0<=0{return Ok(false)}
+            let Some(l)=sqlx::query("SELECT paid_cents, remaining_cents, stock_already_deducted,client_id FROM layaways WHERE id=$1 AND store_id=$2 AND status='open' FOR UPDATE").bind(p.layaway_id).bind(store).fetch_optional(&mut **tx).await? else{return Ok(false)};
+            let remaining:i64=l.get("remaining_cents");
+            if p.amount_cents.0>remaining || p.new_remaining_cents.0!=remaining-p.amount_cents.0 || l.get::<i64,_>("paid_cents").checked_add(p.amount_cents.0)!=Some(p.new_paid_cents.0){return Ok(false)}
+            p.client_id=l.get("client_id"); p.completed=p.new_remaining_cents.0==0;
+            p.deduct_stock=p.completed && !l.get::<bool,_>("stock_already_deducted");
+            p.delete_client=p.completed && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM layaways WHERE client_id=$1 AND id<>$2 AND status='open')").bind(p.client_id).bind(p.layaway_id).fetch_one(&mut **tx).await?;
+            true
+        }
+    })
+}
+
 pub async fn push_events(
     auth: AuthenticatedStore,
     State(state): State<AppState>,
     Json(req): Json<PushEventsRequest>,
 ) -> Result<Json<PushEventsResponse>, SyncApiError> {
+    if req.protocol_version < SYNC_PROTOCOL_VERSION {
+        return Err(SyncApiError::upgrade_required(format!(
+            "sync protocol version {} is outdated; minimum supported version is {SYNC_PROTOCOL_VERSION}",
+            req.protocol_version
+        )));
+    }
     if req.store_id != auth.store_id {
         return Err(SyncApiError::forbidden(
             "push store_id does not match authenticated store",
@@ -100,7 +159,26 @@ pub async fn push_events(
         .map_err(|e| SyncApiError::internal(format!("begin tx failed: {e}")))?;
 
     let mut results = Vec::with_capacity(req.events.len());
-    for envelope in req.events {
+    for mut envelope in req.events {
+        let actor=envelope.auth.as_ref().map(|a|a.actor_id);
+        let version=envelope.auth.as_ref().map(|a|a.version);
+        let id=envelope.event_id;
+        let existing=sqlx::query_scalar::<_,i64>("SELECT server_seq FROM sync_events WHERE event_id=$1 AND origin_store_id=$2 AND actor_id IS NOT DISTINCT FROM $3").bind(id).bind(auth.store_id).bind(actor).fetch_optional(&mut *tx).await?;
+        if existing.is_some(){
+            results.push(PushEventResult{event_id:id,status:PushEventStatus::Duplicate,server_seq:existing,error:None});
+            continue;
+        }
+        if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM disputed_events WHERE event_id=$1)").bind(id).fetch_one(&mut *tx).await? || !authorize(&mut tx,&mut envelope).await?{
+            let reason="Evento sin autorización vigente o datos incompatibles. Requiere conciliación.";
+            let origin_role_str = match envelope.origin_role {
+                StoreRole::Master => "master",
+                StoreRole::Satellite => "satellite",
+            };
+            sqlx::query("INSERT INTO disputed_events(event_id,store_id,claimed_actor,payload,reason,origin_role,occurred_at,grant_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING")
+            .bind(id).bind(auth.store_id).bind(actor).bind(serde_json::to_value(&envelope.event).unwrap()).bind(reason).bind(origin_role_str).bind(envelope.occurred_at).bind(version).execute(&mut *tx).await?;
+            results.push(PushEventResult{event_id:id,status:PushEventStatus::Quarantined,server_seq:None,error:Some(reason.into())});
+            continue;
+        }
         let role_str = match envelope.origin_role {
             StoreRole::Master => "master",
             StoreRole::Satellite => "satellite",
@@ -110,8 +188,8 @@ pub async fn push_events(
             .map_err(|e| SyncApiError::bad_request(format!("serialize event failed: {e}")))?;
 
         let inserted_seq: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO sync_events (event_id, origin_store_id, origin_role, event_type, payload_json, occurred_at)
-             VALUES ($1, $2, $3, $4, $5, $6)
+            "INSERT INTO sync_events (event_id, origin_store_id, origin_role, event_type, payload_json, occurred_at, actor_id, grant_version)
+             VALUES ($1, $2, $3, $4, $5, $6,$7,$8)
              ON CONFLICT (event_id) DO NOTHING
              RETURNING server_seq",
         )
@@ -121,6 +199,7 @@ pub async fn push_events(
         .bind(event_type)
         .bind(&payload_json)
         .bind(envelope.occurred_at)
+        .bind(actor).bind(version)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| SyncApiError::internal(format!("insert sync_events failed: {e}")))?;
@@ -227,6 +306,7 @@ pub async fn pull_events(
         events.push(ServerSyncEvent {
             server_seq,
             envelope: SyncEnvelope {
+                auth:None,
                 event_id,
                 origin_store_id,
                 origin_role,
@@ -274,6 +354,22 @@ pub async fn apply_event_projection(
         }
         SyncEvent::ExchangeCompleted(p) => {
             project_exchange_completed(tx, envelope.event_id, envelope.origin_store_id, p).await
+        }
+        SyncEvent::ClientUpserted(p)=>{
+            sqlx::query("INSERT INTO clients(id,store_id,full_name,phone,notes) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO UPDATE SET full_name=excluded.full_name,phone=excluded.phone,notes=excluded.notes,updated_at=now() WHERE clients.store_id=excluded.store_id")
+                .bind(p.client_id).bind(p.store_id).bind(&p.full_name).bind(&p.phone).bind(&p.notes).execute(&mut **tx).await?;
+            Ok(())
+        }
+        SyncEvent::LayawayCancelled(p)=>{
+            let restore=sqlx::query_scalar::<_,bool>("UPDATE layaways SET status='cancelled', updated_at=$3 WHERE id=$1 AND store_id=$2 AND status='open' RETURNING stock_already_deducted")
+                .bind(p.layaway_id).bind(p.store_id).bind(p.cancelled_at).fetch_optional(&mut **tx).await?;
+            if restore==Some(true){
+                let items=sqlx::query("SELECT product_id,quantity FROM layaway_items WHERE layaway_id=$1 ORDER BY id").bind(p.layaway_id).fetch_all(&mut **tx).await?;
+                for (i,item) in items.iter().enumerate(){
+                    apply_inventory_delta_row(tx,Uuid::new_v5(&envelope.event_id,format!("cancel:{i}").as_bytes()),p.store_id,envelope.origin_store_id,item.get("product_id"),item.get("quantity"),"layaway_cancelled",Some(p.layaway_id),envelope.auth.as_ref().map(|a|a.actor_id)).await?;
+                }
+            }
+            Ok(())
         }
         SyncEvent::LayawayOpened(p) => project_layaway_opened(tx, p).await,
         SyncEvent::LayawayPaymentRecorded(p) => {
@@ -354,6 +450,10 @@ async fn project_product_upserted(
     tx: &mut Transaction<'_, Postgres>,
     p: &ProductUpsertPayload,
 ) -> Result<(), sqlx::Error> {
+    let department=if let (Some(id),Some(name))=(p.department_id,p.department_name.as_deref()){
+        sqlx::query("INSERT INTO departments(id,name,updated_at) VALUES($1,$2,now()) ON CONFLICT DO NOTHING").bind(id).bind(name).execute(&mut **tx).await?;
+        Some(sqlx::query_scalar("SELECT id FROM departments WHERE id=$1 OR name=$2 ORDER BY id=$1 DESC LIMIT 1").bind(id).bind(name).fetch_one(&mut **tx).await?)
+    }else{p.department_id};
     sqlx::query(
         "INSERT INTO products (
             id, barcode, sku, name, department_id, group_id, size, color,
@@ -384,7 +484,7 @@ async fn project_product_upserted(
     .bind(&p.barcode)
     .bind(&p.sku)
     .bind(&p.name)
-    .bind(p.department_id)
+    .bind(department)
     .bind(p.group_id)
     .bind(&p.size)
     .bind(&p.color)
@@ -846,7 +946,7 @@ async fn project_layaway_payment(
 
     if p.delete_client {
         if let Some(client_id) = p.client_id {
-            sqlx::query("DELETE FROM clients WHERE id = $1")
+            sqlx::query("DELETE FROM clients WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM layaways WHERE client_id=$1 AND status='open')")
                 .bind(client_id)
                 .execute(&mut **tx)
                 .await?;

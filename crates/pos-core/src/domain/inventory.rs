@@ -38,37 +38,19 @@ pub struct InventoryDelta {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AuthorityError {
-    #[error("satellite store cannot emit manual inventory adjustments")]
-    SatelliteCannotAdjustInventory,
     #[error("no-receipt exchange missing supervisor authorization: {0}")]
     UnauthorizedExchange(String),
 }
 
-/// TEMPORARY OVERRIDE (Item 10): Allows satellite stores to add positive stock
-/// exclusively when scanning a 0-stock item during a POS sale.
-/// Delete this flag and its branch in `validate_event_authority` once inventory counts stabilize.
 pub const TEMP_ALLOW_ZERO_STOCK_QUICK_ADD: bool = true;
 pub const TEMP_ZERO_STOCK_REASON: &str = "temp_zero_stock_pos_add";
 
-/// Validates whether `origin_store_role` is permitted to emit `event`.
-///
-/// Called identically on the client UI guard and the Master server ingestion API.
+/// Structural validations independent of the actor's server-checked grants.
 pub fn validate_event_authority(
-    origin_store_role: StoreRole,
+    _origin_store_role: StoreRole,
     event: &SyncEvent,
 ) -> Result<(), AuthorityError> {
     match event {
-        SyncEvent::InventoryAdjusted(payload) if origin_store_role == StoreRole::Satellite => {
-            if TEMP_ALLOW_ZERO_STOCK_QUICK_ADD
-                && payload.reason == TEMP_ZERO_STOCK_REASON
-                && payload.delta > 0
-            {
-                Ok(())
-            } else {
-                tracing::warn!("Rejected InventoryAdjusted event from Satellite store");
-                Err(AuthorityError::SatelliteCannotAdjustInventory)
-            }
-        }
         SyncEvent::ExchangeCompleted(payload) => {
             validate_exchange_authorization(
                 payload.no_receipt,
@@ -121,69 +103,7 @@ mod tests {
     use super::*;
     use crate::domain::exchange::ExchangeSettlementType;
     use crate::money::Money;
-    use crate::sync::protocol::{ExchangeCompletedPayload, InventoryAdjustedPayload};
-
-    #[test]
-    fn satellite_cannot_adjust_inventory_master_can() {
-        let adj = SyncEvent::InventoryAdjusted(InventoryAdjustedPayload {
-            store_id: Uuid::new_v4(),
-            product_id: Uuid::new_v4(),
-            delta: 5,
-            reason: "Conteo físico".to_string(),
-            cashier_id: None,
-        });
-
-        assert_eq!(
-            validate_event_authority(StoreRole::Satellite, &adj),
-            Err(AuthorityError::SatelliteCannotAdjustInventory)
-        );
-        assert!(validate_event_authority(StoreRole::Master, &adj).is_ok());
-
-        let master_reason_adj = SyncEvent::InventoryAdjusted(InventoryAdjustedPayload {
-            store_id: Uuid::new_v4(),
-            product_id: Uuid::new_v4(),
-            delta: 3,
-            reason: "master_adjustment".to_string(),
-            cashier_id: None,
-        });
-        assert_eq!(
-            validate_event_authority(StoreRole::Satellite, &master_reason_adj),
-            Err(AuthorityError::SatelliteCannotAdjustInventory)
-        );
-
-        let zero_delta_adj = SyncEvent::InventoryAdjusted(InventoryAdjustedPayload {
-            store_id: Uuid::new_v4(),
-            product_id: Uuid::new_v4(),
-            delta: 0,
-            reason: TEMP_ZERO_STOCK_REASON.to_string(),
-            cashier_id: None,
-        });
-        assert_eq!(
-            validate_event_authority(StoreRole::Satellite, &zero_delta_adj),
-            Err(AuthorityError::SatelliteCannotAdjustInventory)
-        );
-
-        let negative_delta_adj = SyncEvent::InventoryAdjusted(InventoryAdjustedPayload {
-            store_id: Uuid::new_v4(),
-            product_id: Uuid::new_v4(),
-            delta: -2,
-            reason: TEMP_ZERO_STOCK_REASON.to_string(),
-            cashier_id: None,
-        });
-        assert_eq!(
-            validate_event_authority(StoreRole::Satellite, &negative_delta_adj),
-            Err(AuthorityError::SatelliteCannotAdjustInventory)
-        );
-
-        let temp_quick_add = SyncEvent::InventoryAdjusted(InventoryAdjustedPayload {
-            store_id: Uuid::new_v4(),
-            product_id: Uuid::new_v4(),
-            delta: 4,
-            reason: TEMP_ZERO_STOCK_REASON.to_string(),
-            cashier_id: None,
-        });
-        assert!(validate_event_authority(StoreRole::Satellite, &temp_quick_add).is_ok());
-    }
+    use crate::sync::protocol::{ExchangeCompletedPayload};
 
     #[test]
     fn delta_convergence_deduplicates_replayed_events() {

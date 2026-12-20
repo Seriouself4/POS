@@ -225,19 +225,29 @@ pub fn close_corte_headless(
 }
 
 #[tauri::command]
-pub fn get_corte_summary(
+pub async fn get_corte_summary(
     state: tauri::State<'_, AppState>,
     date_iso: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<CorteSummaryDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "corte").await?;
     get_corte_summary_headless(&state, date_iso)
 }
 
 #[tauri::command]
-pub fn close_corte(
+pub async fn close_corte(
     state: tauri::State<'_, AppState>,
     counted_cash_cents: i64,
     notes: Option<String>,
     cashier_name: String,
+    cashier_nonce: Option<String>,
 ) -> Result<CorteClosedDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "corte").await?;
     close_corte_headless(&state, counted_cash_cents, notes, cashier_name)
 }

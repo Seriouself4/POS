@@ -20,7 +20,7 @@ use pos_core::reports::{
 use pos_core::sync::protocol::{
     MixedPaymentPayload, PriceUpdatePayload, ProductUpsertPayload, PullEventsResponse,
     PushEventStatus, PushEventsRequest, PushEventsResponse, SaleCompletedPayload, SaleLinePayload,
-    SyncEnvelope, SyncEvent,
+    SyncEnvelope, SyncEvent, SYNC_PROTOCOL_VERSION,
 };
 use reqwest::StatusCode;
 use rusqlite::{params, Connection};
@@ -431,6 +431,8 @@ async fn bidirectional_price_sync_and_sqlite_projection() {
     let sqlite_sat2 = init_sqlite_store();
     let sqlite_sat3 = init_sqlite_store();
 
+    let admin = enroll(&db.pool, &server.base_url, master_tok).await;
+    let satellite = enroll(&db.pool, &server.base_url, sat2_tok).await;
     let product_id = Uuid::new_v4();
     let t0 = Utc::now() - Duration::minutes(10);
     let t1 = Utc::now() - Duration::minutes(2);
@@ -438,18 +440,21 @@ async fn bidirectional_price_sync_and_sqlite_projection() {
 
     // Master creates product
     let push_product = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
         store_id: master_id,
         events: vec![SyncEnvelope {
+                auth: None,
             event_id: Uuid::new_v4(),
             origin_store_id: master_id,
             origin_role: StoreRole::Master,
-            occurred_at: t0,
+            occurred_at: Utc::now(),
             event: SyncEvent::ProductUpserted(ProductUpsertPayload {
                 product_id,
                 barcode: "750100000001".to_string(),
                 sku: Some("BLUSA-01".to_string()),
                 name: "Blusa Floral".to_string(),
                 department_id: None,
+                department_name: None,
                 group_id: None,
                 size: Some("M".to_string()),
                 color: Some("Azul".to_string()),
@@ -468,7 +473,7 @@ async fn bidirectional_price_sync_and_sqlite_projection() {
     let resp = client
         .post(format!("{}/api/v1/sync/push", server.base_url))
         .bearer_auth(master_tok)
-        .json(&push_product)
+        .json(&signed(&admin, &push_product))
         .send()
         .await
         .expect("push product");
@@ -490,12 +495,14 @@ async fn bidirectional_price_sync_and_sqlite_projection() {
     apply_pull_events_to_sqlite(&sqlite_sat2, &sat2_pull.events);
 
     let price_push = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
         store_id: sat2_id,
         events: vec![SyncEnvelope {
+                auth: None,
             event_id: Uuid::new_v4(),
             origin_store_id: sat2_id,
             origin_role: StoreRole::Satellite,
-            occurred_at: t1,
+            occurred_at: Utc::now(),
             event: SyncEvent::PriceUpdated(PriceUpdatePayload {
                 product_id,
                 old_price_cents: Money(10_000),
@@ -511,7 +518,7 @@ async fn bidirectional_price_sync_and_sqlite_projection() {
     let resp = client
         .post(format!("{}/api/v1/sync/push", server.base_url))
         .bearer_auth(sat2_tok)
-        .json(&price_push)
+        .json(&signed(&satellite, &price_push))
         .send()
         .await
         .unwrap();
@@ -519,12 +526,14 @@ async fn bidirectional_price_sync_and_sqlite_projection() {
 
     // Also push an older stale price change from Master to verify LWW keeps 12_500
     let stale_push = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
         store_id: master_id,
         events: vec![SyncEnvelope {
+                auth: None,
             event_id: Uuid::new_v4(),
             origin_store_id: master_id,
             origin_role: StoreRole::Master,
-            occurred_at: t_stale,
+            occurred_at: Utc::now(),
             event: SyncEvent::PriceUpdated(PriceUpdatePayload {
                 product_id,
                 old_price_cents: Money(10_000),
@@ -540,7 +549,7 @@ async fn bidirectional_price_sync_and_sqlite_projection() {
     let stale_resp = client
         .post(format!("{}/api/v1/sync/push", server.base_url))
         .bearer_auth(master_tok)
-        .json(&stale_push)
+        .json(&signed(&admin, &stale_push))
         .send()
         .await
         .unwrap();
@@ -598,7 +607,7 @@ async fn bidirectional_price_sync_and_sqlite_projection() {
 }
 
 #[tokio::test]
-async fn master_only_inventory_authority_and_convergence() {
+async fn cashier_inventory_authority_and_convergence() {
     let db = TestDb::create().await;
     let admin_token = "admin-secret-token";
     let server = spawn_server(AppState::new(db.pool.clone()).with_admin_token(admin_token)).await;
@@ -632,11 +641,15 @@ async fn master_only_inventory_authority_and_convergence() {
     )
     .await;
 
+    let admin = enroll(&db.pool, &server.base_url, master_tok).await;
+    let satellite = enroll(&db.pool, &server.base_url, sat2_tok).await;
     let product_id = Uuid::new_v4();
     let now = Utc::now();
     let prod_req = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
         store_id: master_id,
         events: vec![SyncEnvelope {
+                auth: None,
             event_id: Uuid::new_v4(),
             origin_store_id: master_id,
             origin_role: StoreRole::Master,
@@ -647,6 +660,7 @@ async fn master_only_inventory_authority_and_convergence() {
                 sku: None,
                 name: "Pantalon Mezclilla".to_string(),
                 department_id: None,
+                department_name: None,
                 group_id: None,
                 size: None,
                 color: None,
@@ -665,16 +679,18 @@ async fn master_only_inventory_authority_and_convergence() {
     let prod_res = client
         .post(format!("{}/api/v1/sync/push", server.base_url))
         .bearer_auth(master_tok)
-        .json(&prod_req)
+        .json(&signed(&admin, &prod_req))
         .send()
         .await
         .unwrap();
     assert_eq!(prod_res.status(), StatusCode::OK);
 
-    // 1. Satellite attempting InventoryAdjusted via /api/v1/sync/push -> 403 Forbidden
+    // 1. Unsigned adjustments are quarantined
     let illegal_push = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
         store_id: sat2_id,
         events: vec![SyncEnvelope {
+                auth: None,
             event_id: Uuid::new_v4(),
             origin_store_id: sat2_id,
             origin_role: StoreRole::Satellite,
@@ -695,12 +711,14 @@ async fn master_only_inventory_authority_and_convergence() {
         .send()
         .await
         .unwrap();
-    assert_eq!(forbidden_sync.status(), StatusCode::FORBIDDEN);
+    assert_eq!(forbidden_sync.json::<PushEventsResponse>().await.unwrap().results[0].status, PushEventStatus::Quarantined);
 
-    // 1b. Satellite attempting InventoryAdjusted with TEMP_ZERO_STOCK_REASON and delta <= 0 -> 403 Forbidden
+    // 1b. Unsigned quick additions are also quarantined
     let bad_zero_stock_push = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
         store_id: sat2_id,
         events: vec![SyncEnvelope {
+                auth: None,
             event_id: Uuid::new_v4(),
             origin_store_id: sat2_id,
             origin_role: StoreRole::Satellite,
@@ -721,14 +739,16 @@ async fn master_only_inventory_authority_and_convergence() {
         .send()
         .await
         .unwrap();
-    assert_eq!(bad_zero_stock_res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(bad_zero_stock_res.json::<PushEventsResponse>().await.unwrap().results[0].status, PushEventStatus::Quarantined);
 
     // 1c. Satellite attempting InventoryAdjusted with TEMP_ZERO_STOCK_REASON and +delta -> 200 OK
     // and visible to Master (cross-store inventory_adjusted pull)
     let temp_quick_add_event_id = Uuid::new_v4();
     let temp_quick_add_push = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
         store_id: sat2_id,
         events: vec![SyncEnvelope {
+                auth: None,
             event_id: temp_quick_add_event_id,
             origin_store_id: sat2_id,
             origin_role: StoreRole::Satellite,
@@ -745,7 +765,7 @@ async fn master_only_inventory_authority_and_convergence() {
     let temp_quick_add_res = client
         .post(format!("{}/api/v1/sync/push", server.base_url))
         .bearer_auth(sat2_tok)
-        .json(&temp_quick_add_push)
+        .json(&signed(&satellite, &temp_quick_add_push))
         .send()
         .await
         .unwrap();
@@ -788,7 +808,7 @@ async fn master_only_inventory_authority_and_convergence() {
     // 3. Master adjusts Sat2 inventory (+20) -> 200 OK
     let adjust_resp = client
         .post(format!("{}/api/v1/admin/inventory/adjust", server.base_url))
-        .bearer_auth(master_tok)
+        .bearer_auth(master_tok).header("x-cashier-session",&admin.token)
         .json(&serde_json::json!({
             "target_store_id": sat2_id,
             "product_id": product_id,
@@ -805,7 +825,7 @@ async fn master_only_inventory_authority_and_convergence() {
     // Check both /api/v1/admin/inventory/{store_id} and /api/v1/admin/inventory?store_id=...
     let inv_by_path: Vec<StoreInventoryRow> = client
         .get(format!("{}/api/v1/admin/inventory/{sat2_id}", server.base_url))
-        .bearer_auth(admin_token)
+        .bearer_auth(master_tok).header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap()
@@ -817,7 +837,7 @@ async fn master_only_inventory_authority_and_convergence() {
 
     let inv_by_query: Vec<StoreInventoryRow> = client
         .get(format!("{}/api/v1/admin/inventory?store_id={sat2_id}", server.base_url))
-        .bearer_auth(admin_token)
+        .bearer_auth(master_tok).header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap()
@@ -830,9 +850,11 @@ async fn master_only_inventory_authority_and_convergence() {
     let sale1_id = Uuid::new_v4();
     let sale2_id = Uuid::new_v4();
     let offline_sales = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
         store_id: sat2_id,
         events: vec![
             SyncEnvelope {
+                auth: None,
                 event_id: sale1_id,
                 origin_store_id: sat2_id,
                 origin_role: StoreRole::Satellite,
@@ -866,6 +888,7 @@ async fn master_only_inventory_authority_and_convergence() {
                 }),
             },
             SyncEnvelope {
+                auth: None,
                 event_id: sale2_id,
                 origin_store_id: sat2_id,
                 origin_role: StoreRole::Satellite,
@@ -903,7 +926,7 @@ async fn master_only_inventory_authority_and_convergence() {
     let sales_res = client
         .post(format!("{}/api/v1/sync/push", server.base_url))
         .bearer_auth(sat2_tok)
-        .json(&offline_sales)
+        .json(&signed(&satellite, &offline_sales))
         .send()
         .await
         .unwrap();
@@ -977,7 +1000,7 @@ async fn master_only_inventory_authority_and_convergence() {
 
     let master_inv: Vec<StoreInventoryRow> = client
         .get(format!("{}/api/v1/admin/inventory/{sat2_id}", server.base_url))
-        .bearer_auth(admin_token)
+        .bearer_auth(master_tok).header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap()
@@ -1129,14 +1152,17 @@ async fn encrypted_backup_verify_rotate_and_restore() {
     )
     .await;
 
+    let admin = enroll(&db.pool, &server.base_url, "tok-m").await;
     let product_id = Uuid::new_v4();
     let now = Utc::now();
     client
         .post(format!("{}/api/v1/sync/push", server.base_url))
         .bearer_auth("tok-m")
-        .json(&PushEventsRequest {
+        .json(&signed(&admin, &PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
             store_id: master_id,
             events: vec![SyncEnvelope {
+                auth: None,
                 event_id: Uuid::new_v4(),
                 origin_store_id: master_id,
                 origin_role: StoreRole::Master,
@@ -1147,6 +1173,7 @@ async fn encrypted_backup_verify_rotate_and_restore() {
                     sku: Some("VEST-03".to_string()),
                     name: "Vestido Largo".to_string(),
                     department_id: None,
+                department_name: None,
                     group_id: None,
                     size: None,
                     color: None,
@@ -1161,14 +1188,14 @@ async fn encrypted_backup_verify_rotate_and_restore() {
                     is_active: true,
                 }),
             }],
-        })
+        }))
         .send()
         .await
         .unwrap();
 
     client
         .post(format!("{}/api/v1/admin/inventory/adjust", server.base_url))
-        .bearer_auth(admin_token)
+        .bearer_auth("tok-m").header("x-cashier-session",&admin.token)
         .json(&serde_json::json!({
             "target_store_id": sat2_id,
             "product_id": product_id,
@@ -1752,13 +1779,14 @@ async fn test_admin_sales_report_periods_net_math_and_groupings() {
     .await
     .unwrap();
 
+    let admin = enroll(&db.pool, &server.base_url, "mtr-token").await;
     // Validation checks: 400 on end_utc <= start_utc, 404 on unknown store_id
     let bad_range = client
         .get(format!(
             "{}/api/v1/admin/reports/sales?start_utc=2026-12-15T00:00:00Z&end_utc=2026-12-15T00:00:00Z&group_by=category",
             server.base_url
         ))
-        .bearer_auth(admin_token)
+        .bearer_auth("mtr-token").header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap();
@@ -1770,7 +1798,7 @@ async fn test_admin_sales_report_periods_net_math_and_groupings() {
             server.base_url,
             Uuid::new_v4()
         ))
-        .bearer_auth(admin_token)
+        .bearer_auth("mtr-token").header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap();
@@ -1782,7 +1810,7 @@ async fn test_admin_sales_report_periods_net_math_and_groupings() {
             "{}/api/v1/admin/reports/sales?start_utc=2025-04-01T00:00:00Z&end_utc=2025-05-01T00:00:00Z&group_by=category",
             server.base_url
         ))
-        .bearer_auth(admin_token)
+        .bearer_auth("mtr-token").header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap()
@@ -1803,7 +1831,7 @@ async fn test_admin_sales_report_periods_net_math_and_groupings() {
             "{}/api/v1/admin/reports/sales?start_utc=2026-12-15T00:00:00Z&end_utc=2026-12-16T00:00:00Z&group_by=sku_detail",
             server.base_url
         ))
-        .bearer_auth(admin_token)
+        .bearer_auth("mtr-token").header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap()
@@ -1827,7 +1855,7 @@ async fn test_admin_sales_report_periods_net_math_and_groupings() {
             "{}/api/v1/admin/reports/sales?start_utc=2026-12-14T00:00:00Z&end_utc=2026-12-21T00:00:00Z&group_by=category",
             server.base_url
         ))
-        .bearer_auth(admin_token)
+        .bearer_auth("mtr-token").header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap()
@@ -1850,7 +1878,7 @@ async fn test_admin_sales_report_periods_net_math_and_groupings() {
             "{}/api/v1/admin/reports/sales?start_utc=2026-12-01T00:00:00Z&end_utc=2027-01-01T00:00:00Z&group_by=product_color",
             server.base_url
         ))
-        .bearer_auth(admin_token)
+        .bearer_auth("mtr-token").header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap()
@@ -1871,7 +1899,7 @@ async fn test_admin_sales_report_periods_net_math_and_groupings() {
             "{}/api/v1/admin/reports/sales?start_utc=2026-01-01T00:00:00Z&end_utc=2027-01-01T00:00:00Z&store_id={sat_id}&group_by=product_color_size",
             server.base_url
         ))
-        .bearer_auth(admin_token)
+        .bearer_auth("mtr-token").header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap()
@@ -2086,6 +2114,7 @@ async fn test_admin_restock_queue_deduction_and_cutoff_reset() {
     .execute(&db.pool)
     .await
     .unwrap();
+    let admin = enroll(&db.pool, &server.base_url, "suc3-token").await;
 
     let queue_resp: RestockQueueResponseDto = client
         .get(format!(
@@ -2093,7 +2122,7 @@ async fn test_admin_restock_queue_deduction_and_cutoff_reset() {
             server.base_url,
             today_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         ))
-        .bearer_auth(admin_token)
+        .bearer_auth("suc3-token").header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap()
@@ -2125,7 +2154,7 @@ async fn test_admin_restock_queue_deduction_and_cutoff_reset() {
             "{}/api/v1/admin/reports/restock-queue/reset",
             server.base_url
         ))
-        .bearer_auth(admin_token)
+        .bearer_auth("suc3-token").header("x-cashier-session",&admin.token)
         .json(&serde_json::json!({
             "storeId": store_id,
             "cutoffUtc": reset_cutoff,
@@ -2144,7 +2173,7 @@ async fn test_admin_restock_queue_deduction_and_cutoff_reset() {
             server.base_url,
             today_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         ))
-        .bearer_auth(admin_token)
+        .bearer_auth("suc3-token").header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap()
@@ -2174,7 +2203,7 @@ async fn test_admin_restock_queue_deduction_and_cutoff_reset() {
             server.base_url,
             today_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
         ))
-        .bearer_auth(admin_token)
+        .bearer_auth("suc3-token").header("x-cashier-session",&admin.token)
         .send()
         .await
         .unwrap()
@@ -2187,6 +2216,782 @@ async fn test_admin_restock_queue_deduction_and_cutoff_reset() {
     assert_eq!(post_reset_queue.items[0].net_sold_qty, 1);
     assert_eq!(post_reset_queue.items[0].master_restocked_qty, 0);
     assert_eq!(post_reset_queue.items[0].pending_qty, 1);
+
+    db.drop_db().await;
+}
+
+use pos_core::accounts::{Session, EventAuth};
+
+async fn enroll(pool:&PgPool, url:&str, device:&str)->Session {
+    master_server::routes::accounts::bootstrap(pool,"admin".into(),"test-only".into()).await.unwrap();
+    reqwest::Client::new().post(format!("{url}/api/v1/accounts/login")).bearer_auth(device)
+        .json(&serde_json::json!({"username":"admin","password":"test-only"}))
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap()
+}
+
+fn signed(session:&Session, req:&PushEventsRequest)->PushEventsRequest {
+    let mut req=req.clone();
+    for event in &mut req.events {
+        event.auth=Some(EventAuth::sign(session,event));
+    }
+    req
+}
+
+async fn login_account(url: &str, device_tok: &str, username: &str, password: &str) -> Session {
+    reqwest::Client::new()
+        .post(format!("{url}/api/v1/accounts/login"))
+        .bearer_auth(device_tok)
+        .json(&serde_json::json!({ "username": username, "password": password }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_step3_protocol_disputes_actor_dedup_layaway_cancel_and_account_parity() {
+    let db = TestDb::create().await;
+    let admin_token = "step3-admin-secret";
+    let server = spawn_server(AppState::new(db.pool.clone()).with_admin_token(admin_token)).await;
+    let client = reqwest::Client::new();
+
+    let master_id = Uuid::new_v4();
+    let sat_id = Uuid::new_v4();
+    let master_tok = "tok-s3-master";
+    let sat_tok = "tok-s3-sat";
+    register_store(
+        &client,
+        &server.base_url,
+        admin_token,
+        master_id,
+        "M3",
+        "Master 3",
+        StoreRole::Master,
+        master_tok,
+    )
+    .await;
+    register_store(
+        &client,
+        &server.base_url,
+        admin_token,
+        sat_id,
+        "S3",
+        "Satellite 3",
+        StoreRole::Satellite,
+        sat_tok,
+    )
+    .await;
+
+    let admin_master = enroll(&db.pool, &server.base_url, master_tok).await;
+    let admin_sat = login_account(&server.base_url, sat_tok, "admin", "test-only").await;
+
+    let now = Utc::now();
+    let product_id = Uuid::new_v4();
+    let prod_req = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
+        store_id: master_id,
+        events: vec![SyncEnvelope {
+            auth: None,
+            event_id: Uuid::new_v4(),
+            origin_store_id: master_id,
+            origin_role: StoreRole::Master,
+            occurred_at: now,
+            event: SyncEvent::ProductUpserted(ProductUpsertPayload {
+                product_id,
+                barcode: "750900000001".to_string(),
+                sku: Some("S3-01".to_string()),
+                name: "Camisa Step 3".to_string(),
+                department_id: None,
+                department_name: None,
+                group_id: None,
+                size: Some("M".to_string()),
+                color: Some("Blanco".to_string()),
+                cost_cents: Money(10_000),
+                price_cents: Money(20_000),
+                wholesale_cents: Money(18_000),
+                wholesale_min_qty: 3,
+                tracks_inventory: true,
+                min_stock: 1,
+                price_updated_at: now,
+                price_updated_by_store_id: master_id,
+                is_active: true,
+            }),
+        }],
+    };
+
+    // 1. Stale protocol v1 rejected (426) vs v2 accepted (200)
+    let mut v1_req = prod_req.clone();
+    v1_req.protocol_version = 1;
+    let v1_resp = client
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth(master_tok)
+        .json(&signed(&admin_master, &v1_req))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v1_resp.status(), StatusCode::UPGRADE_REQUIRED);
+
+    let v2_resp = client
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth(master_tok)
+        .json(&signed(&admin_master, &prod_req))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v2_resp.status(), StatusCode::OK);
+    let v2_body: PushEventsResponse = v2_resp.json().await.unwrap();
+    assert_eq!(v2_body.results[0].status, PushEventStatus::Accepted);
+
+    // Seed stock = 10 at satellite
+    let seed_resp = client
+        .post(format!("{}/api/v1/admin/inventory/adjust", server.base_url))
+        .bearer_auth(master_tok)
+        .header("x-cashier-session", &admin_master.token)
+        .json(&serde_json::json!({
+            "target_store_id": sat_id,
+            "product_id": product_id,
+            "delta": 10,
+            "reason": "Seed"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seed_resp.status(), StatusCode::OK);
+
+    // 2. Quarantined events: approve_apply replays exactly once & dismiss does not apply
+    let approve_event_id = Uuid::new_v4();
+    let dismiss_event_id = Uuid::new_v4();
+    let quarantined_req = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
+        store_id: sat_id,
+        events: vec![
+            SyncEnvelope {
+                auth: None,
+                event_id: approve_event_id,
+                origin_store_id: sat_id,
+                origin_role: StoreRole::Satellite,
+                occurred_at: Utc::now(),
+                event: SyncEvent::SaleCompleted(SaleCompletedPayload {
+                    ticket_id: Uuid::new_v4(),
+                    store_id: sat_id,
+                    ticket_number: "S3-Q-01".to_string(),
+                    cashier_id: None,
+                    subtotal_cents: Money(40_000),
+                    discount_cents: Money::ZERO,
+                    total_cents: Money(40_000),
+                    sold_at: Utc::now(),
+                    items: vec![SaleLinePayload {
+                        product_id,
+                        barcode_snapshot: "750900000001".to_string(),
+                        product_name_snapshot: "Camisa Step 3".to_string(),
+                        quantity: 2,
+                        unit_price_cents: Money(20_000),
+                        discount_cents: Money::ZERO,
+                        line_total_cents: Money(40_000),
+                        used_wholesale: false,
+                    }],
+                    payments: vec![MixedPaymentPayload {
+                        payment_method: "cash".to_string(),
+                        amount_cents: Money(40_000),
+                        tendered_cents: Money(40_000),
+                        change_cents: Money::ZERO,
+                        reference: None,
+                    }],
+                }),
+            },
+            SyncEnvelope {
+                auth: None,
+                event_id: dismiss_event_id,
+                origin_store_id: sat_id,
+                origin_role: StoreRole::Satellite,
+                occurred_at: Utc::now(),
+                event: SyncEvent::SaleCompleted(SaleCompletedPayload {
+                    ticket_id: Uuid::new_v4(),
+                    store_id: sat_id,
+                    ticket_number: "S3-Q-02".to_string(),
+                    cashier_id: None,
+                    subtotal_cents: Money(60_000),
+                    discount_cents: Money::ZERO,
+                    total_cents: Money(60_000),
+                    sold_at: Utc::now(),
+                    items: vec![SaleLinePayload {
+                        product_id,
+                        barcode_snapshot: "750900000001".to_string(),
+                        product_name_snapshot: "Camisa Step 3".to_string(),
+                        quantity: 3,
+                        unit_price_cents: Money(20_000),
+                        discount_cents: Money::ZERO,
+                        line_total_cents: Money(60_000),
+                        used_wholesale: false,
+                    }],
+                    payments: vec![MixedPaymentPayload {
+                        payment_method: "cash".to_string(),
+                        amount_cents: Money(60_000),
+                        tendered_cents: Money(60_000),
+                        change_cents: Money::ZERO,
+                        reference: None,
+                    }],
+                }),
+            },
+        ],
+    };
+    let q_resp: PushEventsResponse = client
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth(sat_tok)
+        .json(&quarantined_req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(q_resp.results[0].status, PushEventStatus::Quarantined);
+    assert_eq!(q_resp.results[1].status, PushEventStatus::Quarantined);
+
+    let dispute_rows: Vec<serde_json::Value> = client
+        .get(format!("{}/api/v1/accounts/disputes", server.base_url))
+        .bearer_auth(master_tok)
+        .header("x-cashier-session", &admin_master.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dispute_rows.len(), 2);
+
+    // approve_apply once -> succeeds and deducts 2 (10 -> 8)
+    let approve_resp = client
+        .post(format!("{}/api/v1/accounts/disputes", server.base_url))
+        .bearer_auth(master_tok)
+        .header("x-cashier-session", &admin_master.token)
+        .json(&serde_json::json!({
+            "event_id": approve_event_id,
+            "resolution": "Venta válida offline",
+            "action": "approve_apply"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_resp.status(), StatusCode::OK);
+    let approve_body: serde_json::Value = approve_resp.json().await.unwrap();
+    assert_eq!(approve_body["action"], "approve_apply");
+
+    // Re-approving must fail (already resolved) and NOT deduct again
+    let approve_again = client
+        .post(format!("{}/api/v1/accounts/disputes", server.base_url))
+        .bearer_auth(master_tok)
+        .header("x-cashier-session", &admin_master.token)
+        .json(&serde_json::json!({
+            "event_id": approve_event_id,
+            "resolution": "Reintento",
+            "action": "approve_apply"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approve_again.status(), StatusCode::BAD_REQUEST);
+
+    // dismiss -> does not apply and audits dismiss_dispute
+    let dismiss_resp = client
+        .post(format!("{}/api/v1/accounts/disputes", server.base_url))
+        .bearer_auth(master_tok)
+        .header("x-cashier-session", &admin_master.token)
+        .json(&serde_json::json!({
+            "event_id": dismiss_event_id,
+            "resolution": "Duplicado descartado",
+            "action": "dismiss"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dismiss_resp.status(), StatusCode::OK);
+    let dismiss_body: serde_json::Value = dismiss_resp.json().await.unwrap();
+    assert_eq!(dismiss_body["action"], "dismiss_dispute");
+
+    let sat_qty: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM store_inventory WHERE store_id = $1 AND product_id = $2",
+    )
+    .bind(sat_id)
+    .bind(product_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(sat_qty, 8);
+
+    let approve_audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM cashier_audit WHERE action = 'approve_apply' AND target_id = $1",
+    )
+    .bind(approve_event_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(approve_audit, 1);
+
+    let dismiss_audit: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM cashier_audit WHERE action = 'dismiss_dispute' AND target_id = $1",
+    )
+    .bind(dismiss_event_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(dismiss_audit, 1);
+
+    // 3. actor_id IS NOT DISTINCT FROM when actor_id is None vs Some
+    let null_actor_event_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO sync_events (event_id, origin_store_id, origin_role, event_type, payload_json, occurred_at, actor_id, grant_version)
+         VALUES ($1, $2, 'satellite', 'inventory_adjusted', '{}'::jsonb, now(), NULL, NULL)",
+    )
+    .bind(null_actor_event_id)
+    .bind(sat_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let null_dup_req = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
+        store_id: sat_id,
+        events: vec![SyncEnvelope {
+            auth: None,
+            event_id: null_actor_event_id,
+            origin_store_id: sat_id,
+            origin_role: StoreRole::Satellite,
+            occurred_at: Utc::now(),
+            event: SyncEvent::InventoryAdjusted(
+                pos_core::sync::protocol::InventoryAdjustedPayload {
+                    store_id: sat_id,
+                    product_id,
+                    delta: 1,
+                    reason: "null actor dup".to_string(),
+                    cashier_id: None,
+                },
+            ),
+        }],
+    };
+    let null_dup_res: PushEventsResponse = client
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth(sat_tok)
+        .json(&null_dup_req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(null_dup_res.results[0].status, PushEventStatus::Duplicate);
+
+    let some_actor_event_id = Uuid::new_v4();
+    let some_actor_req = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
+        store_id: sat_id,
+        events: vec![SyncEnvelope {
+            auth: None,
+            event_id: some_actor_event_id,
+            origin_store_id: sat_id,
+            origin_role: StoreRole::Satellite,
+            occurred_at: Utc::now(),
+            event: SyncEvent::InventoryAdjusted(
+                pos_core::sync::protocol::InventoryAdjustedPayload {
+                    store_id: sat_id,
+                    product_id,
+                    delta: 1,
+                    reason: "some actor".to_string(),
+                    cashier_id: None,
+                },
+            ),
+        }],
+    };
+    let some_signed = signed(&admin_sat, &some_actor_req);
+    let some_first: PushEventsResponse = client
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth(sat_tok)
+        .json(&some_signed)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(some_first.results[0].status, PushEventStatus::Accepted);
+
+    let some_second: PushEventsResponse = client
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth(sat_tok)
+        .json(&some_signed)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(some_second.results[0].status, PushEventStatus::Duplicate);
+
+    // 4. LayawayCancelled inventory movement reason is "layaway_cancelled"
+    let layaway_id = Uuid::new_v4();
+    let client_id = Uuid::new_v4();
+    let open_layaway_req = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
+        store_id: sat_id,
+        events: vec![SyncEnvelope {
+            auth: None,
+            event_id: Uuid::new_v4(),
+            origin_store_id: sat_id,
+            origin_role: StoreRole::Satellite,
+            occurred_at: Utc::now(),
+            event: SyncEvent::LayawayOpened(pos_core::sync::protocol::LayawayOpenedPayload {
+                layaway_id,
+                store_id: sat_id,
+                client_id,
+                client_name_snapshot: "Cliente Cancel".to_string(),
+                client_phone: None,
+                ticket_number: Some("AP-1".to_string()),
+                total_cents: Money(20_000),
+                initial_payment_cents: Money(5_000),
+                remaining_cents: Money(15_000),
+                cashier_id: None,
+                opened_at: Utc::now(),
+                items: vec![pos_core::sync::protocol::LayawayItemPayload {
+                    product_id,
+                    barcode_snapshot: "750900000001".to_string(),
+                    product_name_snapshot: "Camisa Step 3".to_string(),
+                    quantity: 1,
+                    unit_price_cents: Money(20_000),
+                    line_total_cents: Money(20_000),
+                }],
+            }),
+        }],
+    };
+    let open_res: PushEventsResponse = client
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth(sat_tok)
+        .json(&signed(&admin_sat, &open_layaway_req))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(open_res.results[0].status, PushEventStatus::Accepted);
+
+    sqlx::query("UPDATE layaways SET stock_already_deducted = TRUE WHERE id = $1")
+        .bind(layaway_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let cancel_req = PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
+        store_id: sat_id,
+        events: vec![SyncEnvelope {
+            auth: None,
+            event_id: Uuid::new_v4(),
+            origin_store_id: sat_id,
+            origin_role: StoreRole::Satellite,
+            occurred_at: Utc::now(),
+            event: SyncEvent::LayawayCancelled(
+                pos_core::sync::protocol::LayawayCancelledPayload {
+                    layaway_id,
+                    store_id: sat_id,
+                    cancelled_at: Utc::now(),
+                },
+            ),
+        }],
+    };
+    let cancel_res: PushEventsResponse = client
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth(sat_tok)
+        .json(&signed(&admin_sat, &cancel_req))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancel_res.results[0].status, PushEventStatus::Accepted);
+
+    let cancel_reason: String = sqlx::query_scalar(
+        "SELECT reason FROM inventory_movements WHERE reference_id = $1",
+    )
+    .bind(layaway_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(cancel_reason, "layaway_cancelled");
+
+    // 5. No-op account update does NOT bump version
+    let orig_version = admin_master.account.version;
+    let mut reversed_grants = admin_master.account.grants.clone();
+    reversed_grants.reverse();
+    let noop_res: pos_core::accounts::Account = client
+        .post(format!("{}/api/v1/accounts", server.base_url))
+        .bearer_auth(master_tok)
+        .header("x-cashier-session", &admin_master.token)
+        .json(&serde_json::json!({
+            "id": admin_master.account.id,
+            "username": "admin",
+            "password": "test-only",
+            "grants": reversed_grants,
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(noop_res.version, orig_version);
+
+    // 6. Last-admin disable/demote fails transactionally
+    let disable_res = client
+        .post(format!("{}/api/v1/accounts", server.base_url))
+        .bearer_auth(master_tok)
+        .header("x-cashier-session", &admin_master.token)
+        .json(&serde_json::json!({
+            "id": admin_master.account.id,
+            "username": "admin",
+            "password": null,
+            "grants": admin_master.account.grants,
+            "enabled": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disable_res.status(), StatusCode::BAD_REQUEST);
+
+    let demote_res = client
+        .post(format!("{}/api/v1/accounts", server.base_url))
+        .bearer_auth(master_tok)
+        .header("x-cashier-session", &admin_master.token)
+        .json(&serde_json::json!({
+            "id": admin_master.account.id,
+            "username": "admin",
+            "password": null,
+            "grants": ["checkout"],
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(demote_res.status(), StatusCode::BAD_REQUEST);
+
+    let still_enabled: bool = sqlx::query_scalar(
+        "SELECT enabled FROM cashier_accounts WHERE id = $1",
+    )
+    .bind(admin_master.account.id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(still_enabled);
+
+    // 7. Identical account allowed/denied identically across host & satellite
+    let limited_created = client
+        .post(format!("{}/api/v1/accounts", server.base_url))
+        .bearer_auth(master_tok)
+        .header("x-cashier-session", &admin_master.token)
+        .json(&serde_json::json!({
+            "id": null,
+            "username": "cajero_limitado",
+            "password": "password-123",
+            "grants": ["checkout"],
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(limited_created.status(), StatusCode::OK);
+
+    let lim_master = login_account(&server.base_url, master_tok, "cajero_limitado", "password-123").await;
+    let lim_sat = login_account(&server.base_url, sat_tok, "cajero_limitado", "password-123").await;
+
+    let report_qs = "start_utc=2026-01-01T00:00:00Z&end_utc=2027-01-01T00:00:00Z&group_by=category";
+    let restock_qs = format!("store_id={sat_id}&today_start_utc=2026-01-01T00:00:00Z");
+
+    for (dev_tok, store_id, role, adm_sess, lim_sess) in [
+        (master_tok, master_id, StoreRole::Master, &admin_master, &lim_master),
+        (sat_tok, sat_id, StoreRole::Satellite, &admin_sat, &lim_sat),
+    ] {
+        // Adjustments
+        assert_eq!(
+            client
+                .post(format!("{}/api/v1/admin/inventory/adjust", server.base_url))
+                .bearer_auth(dev_tok)
+                .header("x-cashier-session", &lim_sess.token)
+                .json(&serde_json::json!({
+                    "target_store_id": sat_id,
+                    "product_id": product_id,
+                    "delta": 1,
+                    "reason": "Denied"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .post(format!("{}/api/v1/admin/inventory/adjust", server.base_url))
+                .bearer_auth(dev_tok)
+                .header("x-cashier-session", &adm_sess.token)
+                .json(&serde_json::json!({
+                    "target_store_id": sat_id,
+                    "product_id": product_id,
+                    "delta": 1,
+                    "reason": "Allowed"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Reports
+        assert_eq!(
+            client
+                .get(format!("{}/api/v1/admin/reports/sales?{report_qs}", server.base_url))
+                .bearer_auth(dev_tok)
+                .header("x-cashier-session", &lim_sess.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{}/api/v1/admin/reports/sales?{report_qs}", server.base_url))
+                .bearer_auth(dev_tok)
+                .header("x-cashier-session", &adm_sess.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Restock
+        assert_eq!(
+            client
+                .get(format!("{}/api/v1/admin/reports/restock-queue?{restock_qs}", server.base_url))
+                .bearer_auth(dev_tok)
+                .header("x-cashier-session", &lim_sess.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{}/api/v1/admin/reports/restock-queue?{restock_qs}", server.base_url))
+                .bearer_auth(dev_tok)
+                .header("x-cashier-session", &adm_sess.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Accounts management
+        assert_eq!(
+            client
+                .get(format!("{}/api/v1/accounts", server.base_url))
+                .bearer_auth(dev_tok)
+                .header("x-cashier-session", &lim_sess.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{}/api/v1/accounts", server.base_url))
+                .bearer_auth(dev_tok)
+                .header("x-cashier-session", &adm_sess.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Price edits via sync push
+        let price_req = PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            store_id,
+            events: vec![SyncEnvelope {
+                auth: None,
+                event_id: Uuid::new_v4(),
+                origin_store_id: store_id,
+                origin_role: role,
+                occurred_at: Utc::now(),
+                event: SyncEvent::PriceUpdated(PriceUpdatePayload {
+                    product_id,
+                    old_price_cents: Money(20_000),
+                    new_price_cents: Money(21_000),
+                    old_wholesale_cents: Money(18_000),
+                    new_wholesale_cents: Money(19_000),
+                    changed_by_store_id: store_id,
+                    changed_by_cashier_id: None,
+                    changed_at: Utc::now(),
+                }),
+            }],
+        };
+        let lim_price: PushEventsResponse = client
+            .post(format!("{}/api/v1/sync/push", server.base_url))
+            .bearer_auth(dev_tok)
+            .json(&signed(lim_sess, &price_req))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(lim_price.results[0].status, PushEventStatus::Quarantined);
+
+        let adm_price_req = PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            store_id,
+            events: vec![SyncEnvelope {
+                auth: None,
+                event_id: Uuid::new_v4(),
+                origin_store_id: store_id,
+                origin_role: role,
+                occurred_at: Utc::now(),
+                event: SyncEvent::PriceUpdated(PriceUpdatePayload {
+                    product_id,
+                    old_price_cents: Money(20_000),
+                    new_price_cents: Money(22_000),
+                    old_wholesale_cents: Money(18_000),
+                    new_wholesale_cents: Money(19_500),
+                    changed_by_store_id: store_id,
+                    changed_by_cashier_id: None,
+                    changed_at: Utc::now(),
+                }),
+            }],
+        };
+        let adm_price: PushEventsResponse = client
+            .post(format!("{}/api/v1/sync/push", server.base_url))
+            .bearer_auth(dev_tok)
+            .json(&signed(adm_sess, &adm_price_req))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(adm_price.results[0].status, PushEventStatus::Accepted);
+    }
 
     db.drop_db().await;
 }

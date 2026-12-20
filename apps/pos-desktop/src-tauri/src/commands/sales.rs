@@ -538,37 +538,66 @@ pub fn open_cash_drawer_headless(state: &AppState) -> Result<DrawerOpenedDto, St
 }
 
 #[tauri::command]
-pub fn create_sale(
+pub async fn create_sale(
     state: tauri::State<'_, AppState>,
     input: CreateSaleInput,
+    cashier_nonce: Option<String>,
 ) -> Result<SaleReceiptDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "checkout").await?;
     create_sale_headless(&state, input)
 }
 
 #[tauri::command]
-pub fn list_sales_history(
+pub async fn list_sales_history(
     state: tauri::State<'_, AppState>,
     limit: Option<i64>,
     include_archive: Option<bool>,
     date_iso: Option<String>,
+    cashier_nonce: Option<String>,
 ) -> Result<Vec<SaleSummaryDto>, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "history").await?;
     list_sales_history_headless(&state, limit, include_archive, date_iso)
 }
 
 #[tauri::command]
-pub fn get_sale_detail(
+pub async fn get_sale_detail(
     state: tauri::State<'_, AppState>,
     ticket_id: String,
+    cashier_nonce: Option<String>,
 ) -> Result<SaleDetailDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "history").await?;
     get_sale_detail_headless(&state, ticket_id)
 }
 
 #[tauri::command]
-pub fn reprint_last_receipt(state: tauri::State<'_, AppState>) -> Result<ReprintDto, String> {
+pub async fn reprint_last_receipt(
+    state: tauri::State<'_, AppState>,
+    cashier_nonce: Option<String>,
+) -> Result<ReprintDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "history").await?;
     reprint_last_receipt_headless(&state)
 }
 
 #[tauri::command]
-pub fn open_cash_drawer(state: tauri::State<'_, AppState>) -> Result<DrawerOpenedDto, String> {
+pub async fn open_cash_drawer(
+    state: tauri::State<'_, AppState>,
+    cashier_nonce: Option<String>,
+) -> Result<DrawerOpenedDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "history").await?;
     open_cash_drawer_headless(&state)
 }

@@ -15,6 +15,7 @@ pub const DEFAULT_SUPERVISOR_NAME: &str = "Supervisor";
 
 #[derive(Clone)]
 pub struct AppState {
+    pub gate: Arc<tokio::sync::Mutex<()>>,
     pub db: Arc<Mutex<Connection>>,
     pub db_path: PathBuf,
     pub mock_printer: CapturingMockSink,
@@ -51,6 +52,7 @@ impl AppState {
 
         pos_core::db::sqlite::apply_migrations(&conn).map_err(|e| e.to_string())?;
         seed_defaults(&conn)?;
+        crate::cashier::init(&conn)?;
 
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(8))
@@ -59,6 +61,7 @@ impl AppState {
 
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
             db_path,
             mock_printer: CapturingMockSink::new(),
             last_receipt: Arc::new(Mutex::new(None)),
@@ -265,9 +268,78 @@ pub fn enqueue_outbox(
     operation: &str,
     payload: &serde_json::Value,
 ) -> Result<String, String> {
+    let auth = crate::cashier::actor_context(tx)?;
+    enqueue_outbox_with_auth(
+        tx,
+        store_id,
+        entity_type,
+        entity_id,
+        operation,
+        payload,
+        auth.as_ref(),
+    )
+}
+
+pub fn enqueue_outbox_with_auth(
+    tx: &Transaction<'_>,
+    store_id: &str,
+    entity_type: &str,
+    entity_id: &str,
+    operation: &str,
+    payload: &serde_json::Value,
+    auth: Option<&crate::cashier::ActorContext>,
+) -> Result<String, String> {
     let event_id = Uuid::new_v4().to_string();
     let event_type = format!("{entity_type}.{operation}");
     let now = Utc::now().to_rfc3339();
+    let actor_id = auth.and_then(|a| a.actor_id.as_deref());
+    let grant_version = auth.and_then(|a| a.grant_version);
+    let auth_json = auth.and_then(|a| {
+        let aid = a.actor_id.as_deref()?;
+        let ver = a.grant_version?;
+        let mut obj = serde_json::json!({
+            "actorId": aid,
+            "version": ver,
+        });
+        if !a.event_token.is_empty() {
+            if let Ok(actor_uuid) = Uuid::parse_str(aid) {
+                if let Ok(event_uuid) = Uuid::parse_str(&event_id) {
+                    let store_uuid = Uuid::parse_str(store_id).unwrap_or_else(|_| Uuid::nil());
+                    let role = if active_store_role(tx)
+                        .unwrap_or_default()
+                        .eq_ignore_ascii_case("satellite")
+                    {
+                        pos_core::domain::inventory::StoreRole::Satellite
+                    } else {
+                        pos_core::domain::inventory::StoreRole::Master
+                    };
+                    let mut mac_payload = payload.clone();
+                    if let Some(map) = mac_payload.as_object_mut() {
+                        map.entry("eventId".to_string())
+                            .or_insert_with(|| serde_json::Value::String(event_id.clone()));
+                        map.entry("storeId".to_string())
+                            .or_insert_with(|| serde_json::Value::String(store_id.to_string()));
+                    }
+                    let canonical = serde_json::json!({
+                        "actor_id": actor_uuid,
+                        "version": ver,
+                        "event_id": event_uuid,
+                        "origin_store_id": store_uuid,
+                        "origin_role": role,
+                        "entity_type": entity_type,
+                        "entity_id": entity_id,
+                        "operation": operation,
+                        "payload": mac_payload,
+                    });
+                    if let Ok(bytes) = serde_json::to_vec(&canonical) {
+                        let token = hmac_sha256_hex(a.event_token.as_bytes(), &bytes);
+                        obj["token"] = serde_json::Value::String(token);
+                    }
+                }
+            }
+        }
+        serde_json::to_string(&obj).ok()
+    });
     let envelope = serde_json::json!({
         "storeId": store_id,
         "entityType": entity_type,
@@ -277,9 +349,9 @@ pub fn enqueue_outbox(
     });
     let payload_json = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO sync_outbox (event_id, event_type, payload_json, created_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![event_id, event_type, payload_json, now],
+        "INSERT INTO sync_outbox (event_id, event_type, payload_json, created_at, actor_id, grant_version, auth_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![event_id, event_type, payload_json, now, actor_id, grant_version, auth_json],
     )
     .map_err(|e| e.to_string())?;
     Ok(event_id)
@@ -384,6 +456,32 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256_bytes(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    inner.extend_from_slice(&ipad);
+    inner.extend_from_slice(msg);
+    let inner_hash = sha256_bytes(&inner);
+
+    let mut outer = Vec::with_capacity(64 + 32);
+    outer.extend_from_slice(&opad);
+    outer.extend_from_slice(&inner_hash);
+    let mac = sha256_bytes(&outer);
+    mac.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn next_folio(conn: &Connection, prefix: &str, table: &str, col: &str) -> Result<String, String> {
@@ -539,6 +637,7 @@ pub struct ProductStockDto {
     pub cost_cents: i64,
     pub active: bool,
     pub stock_qty: i64,
+    pub stock_known: bool,
     pub apartados_qty: i64,
 }
 

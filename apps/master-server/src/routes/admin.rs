@@ -71,7 +71,6 @@ pub struct AdminInventoryAdjustRequest {
     pub product_id: Uuid,
     pub delta: i64,
     pub reason: String,
-    pub cashier_id: Option<Uuid>,
     pub event_id: Option<Uuid>,
 }
 
@@ -209,31 +208,21 @@ pub async fn adjust_inventory(
     State(state): State<AppState>,
     Json(req): Json<AdminInventoryAdjustRequest>,
 ) -> Result<Json<AdminInventoryAdjustResponse>, AdminError> {
-    let origin_store_id = match admin.store {
-        Some(s) => s.store_id,
-        None => sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM stores WHERE role = 'master' AND is_active = TRUE LIMIT 1",
-        )
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|e| AdminError {
-            status: StatusCode::BAD_REQUEST,
-            message: format!("no active master store configured: {e}"),
-        })?,
-    };
-
+    let store=admin.store.ok_or_else(||AdminError{status:StatusCode::FORBIDDEN,message:"Falta la tienda".into()})?;
+    let origin_store_id=store.store_id;
     let event_id = req.event_id.unwrap_or_else(Uuid::new_v4);
     let envelope = SyncEnvelope {
         event_id,
         origin_store_id,
-        origin_role: StoreRole::Master,
+        auth:None,
+        origin_role: store.role,
         occurred_at: Utc::now(),
         event: SyncEvent::InventoryAdjusted(InventoryAdjustedPayload {
             store_id: req.target_store_id,
             product_id: req.product_id,
             delta: req.delta,
             reason: req.reason,
-            cashier_id: req.cashier_id,
+            cashier_id: admin.actor,
         }),
     };
 
@@ -248,14 +237,17 @@ pub async fn adjust_inventory(
     })?;
 
     let server_seq: i64 = sqlx::query_scalar(
-        "INSERT INTO sync_events (event_id, origin_store_id, origin_role, event_type, payload_json, occurred_at)
-         VALUES ($1, $2, 'master', 'inventory_adjusted', $3, $4)
+        "INSERT INTO sync_events (event_id, origin_store_id, origin_role, event_type, payload_json, occurred_at, actor_id, grant_version)
+         VALUES ($1, $2, $5, 'inventory_adjusted', $3, $4, $6, $7)
          RETURNING server_seq",
     )
     .bind(envelope.event_id)
     .bind(envelope.origin_store_id)
     .bind(payload_json)
     .bind(envelope.occurred_at)
+    .bind(if store.role==StoreRole::Master {"master"}else{"satellite"})
+    .bind(admin.actor)
+    .bind(admin.grant_version)
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| AdminError {
@@ -269,6 +261,19 @@ pub async fn adjust_inventory(
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("apply inventory adjustment failed: {e}"),
         })?;
+
+    crate::routes::accounts::audit(
+        &mut tx,
+        admin.actor,
+        Some(origin_store_id),
+        "adjust_inventory",
+        Some(event_id),
+    )
+    .await
+    .map_err(|e| AdminError {
+        status: e.status,
+        message: e.message,
+    })?;
 
     tx.commit().await.map_err(|e| AdminError {
         status: StatusCode::INTERNAL_SERVER_ERROR,

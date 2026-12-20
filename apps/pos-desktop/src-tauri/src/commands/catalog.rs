@@ -4,8 +4,10 @@ use uuid::Uuid;
 
 use crate::db::{
     AppState, ProductStockDto, ProductStoreStockDto, ProductUpsertInput, StoreDto,
-    active_store_id, active_store_role, enqueue_outbox, ensure_default_department,
+    active_store_id, enqueue_outbox, ensure_default_department,
 };
+
+const DENIED: &str = "Sesión vencida o sin permiso. Inicia sesión de nuevo.";
 
 fn strip_leading_zeros_if_numeric(s: &str) -> Option<&str> {
     if s.is_empty() || !s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -50,13 +52,15 @@ const PRODUCT_STOCK_SELECT: &str = "SELECT
         WHERE li.product_id = p.id
           AND l.store_id = ?1
           AND l.status = 'open'
-    ), 0) AS apartados_qty
+    ), 0) AS apartados_qty,
+    CASE WHEN si.quantity IS NOT NULL THEN 1 ELSE 0 END AS stock_known
  FROM products p
  LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
  LEFT JOIN store_inventory si ON si.product_id = p.id AND si.store_id = ?1";
 
 fn map_product_stock_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProductStockDto> {
     let active_int: i64 = r.get(9)?;
+    let stock_known_int: i64 = r.get(12)?;
     Ok(ProductStockDto {
         id: r.get(0)?,
         sku: r.get(1)?,
@@ -70,6 +74,7 @@ fn map_product_stock_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProductStock
         active: active_int != 0,
         stock_qty: r.get(10)?,
         apartados_qty: r.get(11)?,
+        stock_known: stock_known_int != 0,
     })
 }
 
@@ -85,8 +90,7 @@ pub fn find_product_by_barcode(
 
     let exact_sql = format!(
         "{PRODUCT_STOCK_SELECT}
-         WHERE p.barcode = ?2
-         ORDER BY p.is_active DESC
+         WHERE p.is_active = 1 AND p.barcode = ?2
          LIMIT 1"
     );
     if let Some(found) = conn
@@ -100,14 +104,19 @@ pub fn find_product_by_barcode(
     if let Some(stripped) = numeric_canonical_barcode(trimmed) {
         let fallback_sql = format!(
             "{PRODUCT_STOCK_SELECT}
-             WHERE p.barcode = ?2 OR (p.barcode GLOB '[0-9]*' AND LTRIM(p.barcode, '0') = ?2)
-             ORDER BY p.is_active DESC
-             LIMIT 1"
+             WHERE p.is_active = 1
+               AND p.barcode GLOB '[0-9]*'
+               AND NOT p.barcode GLOB '*[^0-9]*'
+               AND LTRIM(p.barcode, '0') = ?2
+             LIMIT 2"
         );
-        return conn
-            .query_row(&fallback_sql, params![store_id, stripped], map_product_stock_row)
-            .optional()
-            .map_err(|e| e.to_string());
+        let mut stmt = conn.prepare(&fallback_sql).map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![store_id, stripped], map_product_stock_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        return Ok(if rows.len() == 1 { rows.pop() } else { None });
     }
 
     Ok(None)
@@ -121,7 +130,7 @@ pub fn query_product_stock(
     active_only: bool,
 ) -> Result<Vec<ProductStockDto>, String> {
     let trimmed = query.trim();
-    let like = format!("%{trimmed}%");
+    let like = format!("%{}%", trimmed.to_lowercase());
     let stripped_like = strip_leading_zeros_if_numeric(trimmed).map(|s| format!("%{s}%"));
     let active_clause = if active_only {
         "AND p.is_active = 1"
@@ -131,9 +140,9 @@ pub fn query_product_stock(
     let filter_clause = if trimmed.is_empty() {
         ""
     } else if stripped_like.is_some() {
-        "AND (COALESCE(p.sku, '') LIKE ?2 OR p.barcode LIKE ?2 OR p.barcode LIKE ?4 OR p.name LIKE ?2 OR COALESCE(d.name, '') LIKE ?2)"
+        "AND (COALESCE(p.sku, '') LIKE ?2 OR p.barcode LIKE ?2 OR p.barcode LIKE ?4 OR p.name LIKE ?2 OR COALESCE(d.name, '') LIKE ?2 OR LOWER(COALESCE(p.size, '')) LIKE ?2 OR LOWER(COALESCE(p.color, '')) LIKE ?2)"
     } else {
-        "AND (COALESCE(p.sku, '') LIKE ?2 OR p.barcode LIKE ?2 OR p.name LIKE ?2 OR COALESCE(d.name, '') LIKE ?2)"
+        "AND (COALESCE(p.sku, '') LIKE ?2 OR p.barcode LIKE ?2 OR p.name LIKE ?2 OR COALESCE(d.name, '') LIKE ?2 OR LOWER(COALESCE(p.size, '')) LIKE ?2 OR LOWER(COALESCE(p.color, '')) LIKE ?2)"
     };
 
     let sql = format!(
@@ -286,6 +295,7 @@ struct ExistingProductRow {
     category: String,
     size: String,
     color: String,
+    price_cents: i64,
     cost_cents: i64,
     active: bool,
 }
@@ -303,13 +313,14 @@ fn find_existing_product(
         COALESCE(d.name, 'General'),
         COALESCE(p.size, ''),
         COALESCE(p.color, ''),
+        p.price_cents,
         p.cost_cents,
         p.is_active
      FROM products p
      LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL";
 
     let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ExistingProductRow> {
-        let active_int: i64 = r.get(8)?;
+        let active_int: i64 = r.get(9)?;
         Ok(ExistingProductRow {
             id: r.get(0)?,
             sku: r.get(1)?,
@@ -318,7 +329,8 @@ fn find_existing_product(
             category: r.get(4)?,
             size: r.get(5)?,
             color: r.get(6)?,
-            cost_cents: r.get(7)?,
+            price_cents: r.get(7)?,
+            cost_cents: r.get(8)?,
             active: active_int != 0,
         })
     };
@@ -357,10 +369,20 @@ fn find_existing_product(
     }
 }
 
-pub fn upsert_product_headless(
-    state: &AppState,
-    input: ProductUpsertInput,
-) -> Result<ProductStockDto, String> {
+struct NormalizedProductInput {
+    clean_id: Option<String>,
+    sku: String,
+    barcode: String,
+    name: String,
+    category: String,
+    size: String,
+    color: String,
+    price_cents: i64,
+    cost_cents: i64,
+    active: bool,
+}
+
+fn normalize_product_input(input: ProductUpsertInput) -> Result<NormalizedProductInput, String> {
     let barcode = input.barcode.trim().to_string();
     let name = input.name.trim().to_string();
     if barcode.is_empty() || name.is_empty() {
@@ -369,7 +391,6 @@ pub fn upsert_product_headless(
     if input.price_cents < 0 || input.cost_cents < 0 {
         return Err("Price and cost must be non-negative".to_string());
     }
-
     let sku = input
         .sku
         .as_deref()
@@ -377,48 +398,103 @@ pub fn upsert_product_headless(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| barcode.clone());
-    let input_size = input.size.trim().to_string();
-    let input_color = input.color.trim().to_string();
-    let input_category = if input.category.trim().is_empty() {
+    let size = input.size.trim().to_string();
+    let color = input.color.trim().to_string();
+    let category = if input.category.trim().is_empty() {
         "General".to_string()
     } else {
         input.category.trim().to_string()
     };
-
-    let mut conn = state.conn()?;
-    let store_id = active_store_id(&conn)?;
-    let role = active_store_role(&conn)?;
-    let is_satellite = role.eq_ignore_ascii_case("satellite");
-    let now = Utc::now().to_rfc3339();
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-
     let clean_id = input
         .id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let existing = find_existing_product(&tx, clean_id, &barcode)?;
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(NormalizedProductInput {
+        clean_id,
+        sku,
+        barcode,
+        name,
+        category,
+        size,
+        color,
+        price_cents: input.price_cents,
+        cost_cents: input.cost_cents,
+        active: input.active,
+    })
+}
 
-    if is_satellite {
-        let existing = existing.ok_or_else(|| {
-            "Operation not allowed on satellite store: creating new products requires master role"
-                .to_string()
-        })?;
-        let metadata_changed = existing.sku.trim() != sku
-            || existing.barcode.trim() != barcode
-            || existing.name.trim() != name
-            || existing.category.trim() != input_category
-            || existing.size.trim() != input_size
-            || existing.color.trim() != input_color
-            || existing.cost_cents != input.cost_cents
-            || existing.active != input.active;
-        if metadata_changed {
-            return Err(
-                "Operation not allowed on satellite store: only price updates are permitted (master role required)"
-                    .to_string(),
-            );
-        }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpsertKind {
+    NoChange,
+    PriceOnly,
+    CatalogOnly,
+    NewOrBoth,
+}
 
+fn classify_upsert(
+    existing: Option<&ExistingProductRow>,
+    norm: &NormalizedProductInput,
+) -> UpsertKind {
+    let Some(existing) = existing else {
+        return UpsertKind::NewOrBoth;
+    };
+    let metadata_changed = existing.sku.trim() != norm.sku
+        || existing.barcode.trim() != norm.barcode
+        || existing.name.trim() != norm.name
+        || existing.category.trim() != norm.category
+        || existing.size.trim() != norm.size
+        || existing.color.trim() != norm.color
+        || existing.cost_cents != norm.cost_cents
+        || existing.active != norm.active;
+    let price_changed = existing.price_cents != norm.price_cents;
+    match (metadata_changed, price_changed) {
+        (false, false) => UpsertKind::NoChange,
+        (false, true) => UpsertKind::PriceOnly,
+        (true, false) => UpsertKind::CatalogOnly,
+        (true, true) => UpsertKind::NewOrBoth,
+    }
+}
+
+fn ensure_upsert_allowed(
+    kind: UpsertKind,
+    account: Option<&pos_core::accounts::Account>,
+) -> Result<(), String> {
+    let Some(account) = account else {
+        return Ok(());
+    };
+    let ok = match kind {
+        UpsertKind::NoChange => account.allows("catalog") || account.allows("prices"),
+        UpsertKind::PriceOnly => account.allows("prices"),
+        UpsertKind::CatalogOnly => account.allows("catalog"),
+        UpsertKind::NewOrBoth => account.allows("catalog") && account.allows("prices"),
+    };
+    if ok { Ok(()) } else { Err(DENIED.into()) }
+}
+
+fn upsert_product_with_account(
+    state: &AppState,
+    norm: NormalizedProductInput,
+    account: Option<&pos_core::accounts::Account>,
+) -> Result<ProductStockDto, String> {
+    let mut conn = state.conn()?;
+    let store_id = active_store_id(&conn)?;
+    let now = Utc::now().to_rfc3339();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    let existing = find_existing_product(&tx, norm.clean_id.as_deref(), &norm.barcode)?;
+    let kind = classify_upsert(existing.as_ref(), &norm);
+    ensure_upsert_allowed(kind, account)?;
+
+    if kind == UpsertKind::NoChange {
+        let existing_id = existing.expect("NoChange requires existing product").id;
+        tx.commit().map_err(|e| e.to_string())?;
+        return get_single_product_stock(&conn, &store_id, &existing_id);
+    }
+
+    if kind == UpsertKind::PriceOnly {
+        let existing = existing.expect("PriceOnly requires existing product");
         tx.execute(
             "UPDATE products
              SET price_cents = ?2,
@@ -426,14 +502,14 @@ pub fn upsert_product_headless(
                  price_updated_by_store_id = ?4,
                  updated_at = ?3
              WHERE id = ?1",
-            params![existing.id, input.price_cents, now, store_id],
+            params![existing.id, norm.price_cents, now, store_id],
         )
         .map_err(|e| e.to_string())?;
 
         let payload = serde_json::json!({
             "id": existing.id,
-            "barcode": barcode,
-            "priceCents": input.price_cents,
+            "barcode": norm.barcode,
+            "priceCents": norm.price_cents,
             "priceUpdatedAt": now,
             "priceUpdatedByStoreId": store_id,
         });
@@ -445,13 +521,14 @@ pub fn upsert_product_headless(
     let is_new = existing.is_none();
     let product_id = match existing {
         Some(row) => row.id,
-        None => clean_id
-            .map(str::to_string)
+        None => norm
+            .clean_id
+            .clone()
             .unwrap_or_else(|| format!("prod-{}", Uuid::new_v4())),
     };
 
-    let dept_id = ensure_default_department(&tx, &input_category)?;
-    let is_active_int: i64 = if input.active { 1 } else { 0 };
+    let dept_id = ensure_default_department(&tx, &norm.category)?;
+    let is_active_int: i64 = if norm.active { 1 } else { 0 };
     tx.execute(
         "INSERT INTO products (
             id, department_id, sku, barcode, name, size, color,
@@ -475,13 +552,13 @@ pub fn upsert_product_headless(
         params![
             product_id,
             dept_id,
-            sku,
-            barcode,
-            name,
-            input_size,
-            input_color,
-            input.price_cents,
-            input.cost_cents,
+            norm.sku,
+            norm.barcode,
+            norm.name,
+            norm.size,
+            norm.color,
+            norm.price_cents,
+            norm.cost_cents,
             now,
             store_id,
             is_active_int
@@ -506,17 +583,17 @@ pub fn upsert_product_headless(
 
     let payload = serde_json::json!({
         "id": product_id,
-        "sku": sku,
-        "barcode": barcode,
-        "name": name,
-        "category": input_category,
-        "size": input_size,
-        "color": input_color,
-        "priceCents": input.price_cents,
-        "costCents": input.cost_cents,
+        "sku": norm.sku,
+        "barcode": norm.barcode,
+        "name": norm.name,
+        "category": norm.category,
+        "size": norm.size,
+        "color": norm.color,
+        "priceCents": norm.price_cents,
+        "costCents": norm.cost_cents,
         "priceUpdatedAt": now,
         "priceUpdatedByStoreId": store_id,
-        "active": input.active,
+        "active": norm.active,
     });
     enqueue_outbox(&tx, &store_id, "product", &product_id, "upsert", &payload)?;
     tx.commit().map_err(|e| e.to_string())?;
@@ -524,34 +601,75 @@ pub fn upsert_product_headless(
     get_single_product_stock(&conn, &store_id, &product_id)
 }
 
+pub fn upsert_product_headless(
+    state: &AppState,
+    input: ProductUpsertInput,
+) -> Result<ProductStockDto, String> {
+    let norm = normalize_product_input(input)?;
+    upsert_product_with_account(state, norm, None)
+}
+
 #[tauri::command]
-pub fn list_stores(state: tauri::State<'_, AppState>) -> Result<Vec<StoreDto>, String> {
+pub async fn list_stores(
+    state: tauri::State<'_, AppState>,
+    cashier_nonce: Option<String>,
+) -> Result<Vec<StoreDto>, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "").await?;
     list_stores_headless(&state)
 }
 
 #[tauri::command]
-pub fn list_product_store_inventories(
+pub async fn list_product_store_inventories(
     state: tauri::State<'_, AppState>,
     product_id: String,
+    cashier_nonce: Option<String>,
 ) -> Result<Vec<ProductStoreStockDto>, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "").await?;
     list_product_store_inventories_headless(&state, product_id)
 }
 
 #[tauri::command]
-pub fn search_products(
+pub async fn search_products(
     state: tauri::State<'_, AppState>,
     query: String,
     limit: Option<i64>,
+    cashier_nonce: Option<String>,
 ) -> Result<Vec<ProductStockDto>, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "").await?;
     search_products_headless(&state, query, limit)
 }
 
 #[tauri::command]
-pub fn upsert_product(
+pub async fn upsert_product(
     state: tauri::State<'_, AppState>,
     input: ProductUpsertInput,
+    cashier_nonce: Option<String>,
 ) -> Result<ProductStockDto, String> {
-    upsert_product_headless(&state, input)
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    {
+        let _check = crate::cashier::authorize(&state, nonce, "").await?;
+    }
+    let norm = normalize_product_input(input)?;
+    let primary_grant = {
+        let conn = state.conn()?;
+        let existing = find_existing_product(&conn, norm.clean_id.as_deref(), &norm.barcode)?;
+        match classify_upsert(existing.as_ref(), &norm) {
+            UpsertKind::NoChange => "catalog|prices",
+            UpsertKind::PriceOnly => "prices",
+            UpsertKind::CatalogOnly | UpsertKind::NewOrBoth => "catalog",
+        }
+    };
+    let _lock = crate::cashier::authorize(&state, nonce, primary_grant).await?;
+    let account = {
+        let conn = state.conn()?;
+        crate::cashier::current(&conn)?
+            .map(|s| s.account)
+            .ok_or(DENIED)?
+    };
+    upsert_product_with_account(&state, norm, Some(&account))
 }
 
 #[cfg(test)]

@@ -24,6 +24,7 @@ export interface ProductStoreStockDto {
   storeName: string;
   role: string;
   stockQty: number;
+  stockKnown?: boolean;
   apartadosQty: number;
 }
 
@@ -60,6 +61,7 @@ export interface ProductStockDto {
   costCents: number;
   active: boolean;
   stockQty: number;
+  stockKnown?: boolean;
   apartadosQty: number;
 }
 
@@ -288,6 +290,7 @@ export interface RestockQueueItemDto {
   masterRestockedQty: number;
   pendingQty: number;
   currentStockQty: number;
+  stockKnown?: boolean;
 }
 
 export interface RestockQueueResponseDto {
@@ -316,4 +319,15 @@ export interface CsvExportResultDto {
   filename: string;
   savedPath: string;
   csvContent: string;
+}
+
+export type ConflictResolutionAction = 'approve_apply' | 'dismiss';
+
+export interface PendingConflictDto {
+  eventId: string;
+  reason: string;
+  storeId?: string | null;
+  actorId?: string | null;
+  eventType?: string | null;
+  occurredAt?: string | null;
 }

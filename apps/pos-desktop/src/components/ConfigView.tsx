@@ -10,6 +10,7 @@ import {
   updateSupervisorPin,
   updateSyncConfig,
 } from '../lib/ipc';
+import { useCan } from '../lib/session';
 import type { StoreStatusDto } from '../types/pos';
 
 interface ConfigViewProps {
@@ -56,6 +57,9 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
   onStatusUpdated,
   onNotify,
 }) => {
+  const can = useCan();
+  const canConfig = can('configuration');
+  const canHistory = can('history');
   const [verifyingKeyHex, setVerifyingKeyHex] = useState('');
   const [pastedJson, setPastedJson] = useState('');
   const [importing, setImporting] = useState(false);
@@ -196,6 +200,10 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
 
   async function handleUpdateSupervisorPin(e: React.FormEvent) {
     e.preventDefault();
+    if (!canConfig) {
+      onNotify('No tienes permiso para actualizar el PIN de supervisor.', true);
+      return;
+    }
     setSavingPin(true);
     try {
       const updated = await updateSupervisorPin({
@@ -261,6 +269,10 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
   }
 
   async function handleDrawerTest() {
+    if (!canHistory) {
+      onNotify('No tienes permiso para abrir el cajón de dinero.', true);
+      return;
+    }
     try {
       const res = await openCashDrawer();
       onNotify(res.opened ? 'Cajón de dinero abierto.' : 'Cajón no disponible.', !res.opened);
@@ -270,6 +282,10 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
   }
 
   async function handleReprintTest() {
+    if (!canHistory) {
+      onNotify('No tienes permiso para reimprimir tickets.', true);
+      return;
+    }
     try {
       const res = await reprintLastReceipt();
       onNotify(
@@ -478,6 +494,11 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
           <div className="panel-header">
             <h2>PIN de Supervisor (Cambios F9)</h2>
           </div>
+          {!canConfig && (
+            <div className="notice-readonly" style={{ marginBottom: 8 }}>
+              Requiere permiso de configuración para cambiar el PIN de supervisor.
+            </div>
+          )}
           <form
             onSubmit={handleUpdateSupervisorPin}
             style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
@@ -490,6 +511,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                 value={currentPin}
                 onChange={(e) => setCurrentPin(e.target.value)}
                 placeholder="PIN actual (inicial: 1234)"
+                disabled={!canConfig}
               />
             </div>
             <div className="field">
@@ -500,6 +522,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                 value={newPin}
                 onChange={(e) => setNewPin(e.target.value)}
                 placeholder="Nuevo PIN"
+                disabled={!canConfig}
               />
             </div>
             <div className="field">
@@ -510,12 +533,13 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                 value={supervisorName}
                 onChange={(e) => setSupervisorName(e.target.value)}
                 placeholder="Ej. Gerente Turno"
+                disabled={!canConfig}
               />
             </div>
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={savingPin || !currentPin || !newPin}
+              disabled={!canConfig || savingPin || !currentPin || !newPin}
             >
               {savingPin ? 'Actualizando...' : 'Actualizar PIN'}
             </button>
@@ -574,6 +598,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               <button
                 type="button"
                 className="btn"
+                disabled={!canHistory}
                 onClick={() => void handleDrawerTest()}
               >
                 F11 Abrir Cajón
@@ -581,11 +606,17 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               <button
                 type="button"
                 className="btn"
+                disabled={!canHistory}
                 onClick={() => void handleReprintTest()}
               >
                 Ctrl+P Reimprimir Ticket
               </button>
             </div>
+            {!canHistory && (
+              <div className="notice-readonly" style={{ fontSize: 12 }}>
+                Abrir cajón y reimprimir ticket requieren permiso de historial, reimpresión y cajón.
+              </div>
+            )}
           </form>
         </div>
       </div>

@@ -1,15 +1,20 @@
 use chrono::{Duration, Utc};
+use pos_core::accounts::{Account, Session};
 use pos_core::domain::inventory::StoreRole;
 use pos_core::escpos::{DrawerKickConfig, EscPosEncoding, PaperWidth};
 use pos_core::profile::{
     PrinterProfileConfig, ScannerMode, ScannerProfileConfig, SignedStoreProfile, StoreProfile,
     generate_signing_keypair,
 };
+use pos_core::sync::protocol::{
+    PushEventResult, PushEventStatus, PushEventsResponse, SYNC_PROTOCOL_VERSION,
+};
 use uuid::Uuid;
+use pos_desktop_lib::cashier;
 use pos_desktop_lib::commands::{
     catalog::{
-        list_product_store_inventories_headless, list_stores_headless, search_products_headless,
-        upsert_product_headless,
+        find_product_by_barcode, list_product_store_inventories_headless, list_stores_headless,
+        query_product_stock, search_products_headless, upsert_product_headless,
     },
     config::{
         decode_base64, get_store_status_headless, import_seed_database_headless,
@@ -40,12 +45,53 @@ use pos_desktop_lib::commands::{
 use pos_desktop_lib::db::{
     AppState, CompleteExchangeInput, CreateSaleInput, DEFAULT_STORE_ID, DEFAULT_SUPERVISOR_PIN,
     ExchangeItemInput, ExchangePreviewInput, OpenLayawayInput, PaymentInput, ProductUpsertInput,
-    SaleItemInput, get_setting, load_printer_config, set_setting,
+    SaleItemInput, active_store_id, get_setting, load_printer_config, set_setting,
 };
+use pos_desktop_lib::sync_worker;
 use pos_desktop_lib::{resolve_db_path_from_env, resolve_db_path_with};
 use rusqlite::{Connection, params};
 use std::path::PathBuf;
 use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+fn install_local_session(
+    state: &AppState,
+    grants: &[&str],
+    version: i64,
+    event_token: &str,
+) -> (String, String) {
+    let conn = state.conn().unwrap();
+    let store_id = active_store_id(&conn).unwrap();
+    let url = get_setting(&conn, "server_url")
+        .unwrap()
+        .unwrap_or_default()
+        .trim_end_matches('/')
+        .to_owned();
+    let key = get_setting(&conn, "sync_token").unwrap().unwrap_or_default();
+    let device_id = pos_core::crypto::sha256_hex(format!("{store_id}|{url}|{key}").as_bytes());
+    let account_id = Uuid::new_v4();
+    let nonce = Uuid::new_v4().to_string();
+    let session = Session {
+        account: Account {
+            id: account_id,
+            username: "tester".to_string(),
+            grants: grants.iter().map(|g| (*g).to_string()).collect(),
+            enabled: true,
+            version,
+        },
+        expires_at: chrono::DateTime::<Utc>::MAX_UTC,
+        token: String::new(),
+        event_token: event_token.to_string(),
+    };
+    conn.execute("DELETE FROM current_actor", []).unwrap();
+    conn.execute(
+        "INSERT INTO current_actor (session, nonce, offline, device) VALUES (?1, ?2, 0, ?3)",
+        params![serde_json::to_string(&session).unwrap(), nonce, device_id],
+    )
+    .unwrap();
+    (account_id.to_string(), nonce)
+}
 
 fn seed_product(state: &AppState, sku: &str, name: &str, price_cents: i64, stock: i64) -> String {
     let prod = upsert_product_headless(
@@ -337,22 +383,25 @@ fn import_satellite_profile(state: &AppState, code: &str, name: &str) -> String 
     status.store_id
 }
 
-#[test]
-fn test_satellite_rejects_master_inventory_and_catalog_mutations() {
+#[tokio::test]
+async fn test_satellite_rejects_master_inventory_and_catalog_mutations() {
     let state = AppState::open_in_memory().unwrap();
     let prod_id = seed_product(&state, "SKU-SAT", "Saco Beige", 80_000, 5);
     let sat_store_id = import_satellite_profile(&state, "SAT-02", "Sucursal Norte");
 
-    let adj_err = adjust_inventory_headless(&state, prod_id.clone(), 5, "Test".to_string(), None);
-    assert!(adj_err.is_err());
+    // Headless inventory/catalog mutations now succeed on Satellite (role parity)
+    let adjusted =
+        adjust_inventory_headless(&state, prod_id.clone(), 5, "Test".to_string(), None).unwrap();
+    // seed_product populated DEFAULT_STORE_ID before import_satellite_profile switched active_store_id to sat_store_id (starting at 0).
+    assert_eq!(adjusted.stock_qty, 5);
 
-    let upsert_err = upsert_product_headless(
+    let created = upsert_product_headless(
         &state,
         ProductUpsertInput {
             id: None,
-            sku: Some("SKU-BLOCKED".to_string()),
+            sku: Some("SKU-ALLOWED".to_string()),
             barcode: "123".to_string(),
-            name: "Blocked".to_string(),
+            name: "Allowed".to_string(),
             category: "General".to_string(),
             size: "S".to_string(),
             color: "Rojo".to_string(),
@@ -360,11 +409,31 @@ fn test_satellite_rejects_master_inventory_and_catalog_mutations() {
             cost_cents: 500,
             active: true,
         },
-    );
-    assert!(upsert_err.is_err());
+    )
+    .unwrap();
+    assert_eq!(created.barcode, "123");
 
-    // Satellite rejects non-price metadata edits on an existing product
-    let meta_edit_err = upsert_product_headless(
+    // Non-price metadata edits succeed on Satellite
+    let meta_edited = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: Some(prod_id.clone()),
+            sku: Some("SKU-SAT".to_string()),
+            barcode: "750SKU-SAT".to_string(),
+            name: "Saco Editado".to_string(),
+            category: "Vestidos".to_string(),
+            size: "M".to_string(),
+            color: "Azul".to_string(),
+            price_cents: 80_000,
+            cost_cents: 40_000,
+            active: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(meta_edited.name, "Saco Editado");
+
+    // Price updates succeed and stamp price_updated_by_store_id
+    let price_updated = upsert_product_headless(
         &state,
         ProductUpsertInput {
             id: Some(prod_id.clone()),
@@ -378,38 +447,52 @@ fn test_satellite_rejects_master_inventory_and_catalog_mutations() {
             cost_cents: 40_000,
             active: true,
         },
-    );
-    assert!(meta_edit_err.is_err());
-
-    // Satellite CAN update price_cents on an existing product
-    let price_updated = upsert_product_headless(
-        &state,
-        ProductUpsertInput {
-            id: Some(prod_id.clone()),
-            sku: Some("SKU-SAT".to_string()),
-            barcode: "750SKU-SAT".to_string(),
-            name: "Saco Beige".to_string(),
-            category: "Vestidos".to_string(),
-            size: "M".to_string(),
-            color: "Azul".to_string(),
-            price_cents: 85_000,
-            cost_cents: 40_000,
-            active: true,
-        },
     )
     .unwrap();
     assert_eq!(price_updated.price_cents, 85_000);
 
-    let conn = state.conn().unwrap();
-    let (updated_at, updated_by): (Option<String>, Option<String>) = conn
-        .query_row(
-            "SELECT price_updated_at, price_updated_by_store_id FROM products WHERE id = ?1",
-            params![prod_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert!(updated_at.as_deref().is_some_and(|s| !s.is_empty()));
-    assert_eq!(updated_by.as_deref(), Some(sat_store_id.as_str()));
+    {
+        let conn = state.conn().unwrap();
+        let (updated_at, updated_by): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT price_updated_at, price_updated_by_store_id FROM products WHERE id = ?1",
+                params![prod_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(updated_at.as_deref().is_some_and(|s| !s.is_empty()));
+        assert_eq!(updated_by.as_deref(), Some(sat_store_id.as_str()));
+    }
+
+    // Satellite with a configured remote server fails closed when refresh cannot succeed
+    let (_, remote_nonce) =
+        install_local_session(&state, &["catalog", "adjustments", "prices"], 1, "");
+    assert!(
+        cashier::authorize(&state, &remote_nonce, "catalog")
+            .await
+            .is_err()
+    );
+
+    // Clear server_url/sync_token so local (no-server) grant parity is exercised on both roles
+    {
+        let conn = state.conn().unwrap();
+        set_setting(&conn, "server_url", "").unwrap();
+        set_setting(&conn, "sync_token", "").unwrap();
+    }
+
+    // Host/satellite grant parity via cashier::authorize
+    let host_state = AppState::open_in_memory().unwrap();
+    for s in [&state, &host_state] {
+        let (_, unauth_nonce) = install_local_session(s, &["checkout"], 1, "");
+        assert!(cashier::authorize(s, &unauth_nonce, "catalog").await.is_err());
+        assert!(cashier::authorize(s, &unauth_nonce, "adjustments").await.is_err());
+        assert!(cashier::authorize(s, &unauth_nonce, "prices").await.is_err());
+
+        let (_, auth_nonce) = install_local_session(s, &["catalog", "adjustments", "prices"], 1, "");
+        assert!(cashier::authorize(s, &auth_nonce, "catalog").await.is_ok());
+        assert!(cashier::authorize(s, &auth_nonce, "adjustments").await.is_ok());
+        assert!(cashier::authorize(s, &auth_nonce, "prices").await.is_ok());
+    }
 }
 
 #[test]
@@ -862,17 +945,18 @@ fn test_quick_add_zero_stock_on_satellite() {
     let prod_id = seed_product(&state, "SKU-ZERO", "Gorra Negra", 15_000, 0);
     import_satellite_profile(&state, "SAT-04", "Sucursal Oeste");
 
-    // Standard adjust_inventory remains rejected on Satellite
-    let adj_err = adjust_inventory_headless(&state, prod_id.clone(), 3, "Manual".to_string(), None);
-    assert!(adj_err.is_err());
-
     // Quick-add succeeds on Satellite when stock is 0
     let added = quick_add_zero_stock_headless(&state, prod_id.clone(), 3).unwrap();
     assert_eq!(added.stock_qty, 3);
 
     // Quick-add is rejected once stock > 0
-    let non_zero_err = quick_add_zero_stock_headless(&state, prod_id, 2);
+    let non_zero_err = quick_add_zero_stock_headless(&state, prod_id.clone(), 2);
     assert!(non_zero_err.is_err());
+
+    // Standard adjust_inventory is no longer rejected by machine role on Satellite
+    let adjusted =
+        adjust_inventory_headless(&state, prod_id, 2, "Manual".to_string(), None).unwrap();
+    assert_eq!(adjusted.stock_qty, 5);
 }
 
 #[test]
@@ -1371,6 +1455,7 @@ async fn test_reports_satellite_rejection_all_commands() {
     let start = "2026-06-01T00:00:00Z".to_string();
     let end = "2026-06-02T00:00:00Z".to_string();
 
+    // Headless reports/restock commands now succeed on Satellite (host/satellite parity)
     assert!(
         get_sales_report_headless(
             &state,
@@ -1380,20 +1465,20 @@ async fn test_reports_satellite_rejection_all_commands() {
             pos_core::reports::SalesGroupBy::Category,
         )
         .await
-        .is_err()
+        .is_ok()
     );
     assert!(
         get_restock_queue_headless(&state, sat_store_id.clone(), start.clone())
             .await
-            .is_err()
+            .is_ok()
     );
     assert!(
         reset_restock_queue_headless(&state, sat_store_id.clone(), Some(end.clone()))
             .await
-            .is_err()
+            .is_ok()
     );
-    assert!(get_restock_preferences_headless(&state).is_err());
-    assert!(set_restock_pinned_store_headless(&state, Some(sat_store_id)).is_err());
+    assert!(get_restock_preferences_headless(&state).is_ok());
+    assert!(set_restock_pinned_store_headless(&state, Some(sat_store_id)).is_ok());
 
     let dummy_report = pos_core::reports::SalesReportResponseDto {
         start_utc: start,
@@ -1411,11 +1496,34 @@ async fn test_reports_satellite_rejection_all_commands() {
         export_sales_report_csv_headless(
             &state,
             dummy_report,
-            "sat_blocked".to_string(),
+            "sat_allowed".to_string(),
             Some(dir.path().to_string_lossy().into_owned()),
         )
-        .is_err()
+        .is_ok()
     );
+
+    // Grants are enforced identically on satellite and master
+    let host_state = AppState::open_in_memory().unwrap();
+    for s in [&state, &host_state] {
+        let (_, unauth_nonce) = install_local_session(s, &["checkout"], 1, "");
+        assert!(cashier::authorize(s, &unauth_nonce, "reports").await.is_err());
+        assert!(cashier::authorize(s, &unauth_nonce, "restock").await.is_err());
+        assert!(
+            cashier::authorize(s, &unauth_nonce, "restock_reset")
+                .await
+                .is_err()
+        );
+
+        let (_, auth_nonce) =
+            install_local_session(s, &["reports", "restock", "restock_reset"], 1, "");
+        assert!(cashier::authorize(s, &auth_nonce, "reports").await.is_ok());
+        assert!(cashier::authorize(s, &auth_nonce, "restock").await.is_ok());
+        assert!(
+            cashier::authorize(s, &auth_nonce, "restock_reset")
+                .await
+                .is_ok()
+        );
+    }
 }
 
 #[tokio::test]
@@ -1725,4 +1833,331 @@ async fn test_reports_pinned_store_and_offline_restock_queue() {
     // Clearing pinned store resets preference to None
     let cleared = set_restock_pinned_store_headless(&state, None).unwrap();
     assert_eq!(cleared.pinned_store_id, None);
+}
+
+#[test]
+fn test_barcode_lookup_exact_first_and_ambiguous_fallback() {
+    let state = AppState::open_in_memory().unwrap();
+    let conn = state.conn().unwrap();
+    let now = Utc::now().to_rfc3339();
+    // Insert directly via SQL because upsert_product_headless deduplicates leading-zero numeric barcodes.
+    for (sku, barcode) in [
+        ("EXACT-PAD", "02862004"),
+        ("EXACT-PLAIN", "2862004"),
+        ("SINGLE-PAD", "00771122"),
+        ("AMB-1", "0554433"),
+        ("AMB-2", "00554433"),
+    ] {
+        let id = format!("prod-{sku}");
+        let name = format!("Item {sku}");
+        conn.execute(
+            "INSERT INTO products (
+                id, barcode, sku, name, size, color,
+                cost_cents, price_cents, is_active,
+                price_updated_at, price_updated_by_store_id, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, 'M', 'Negro', 5000, 10000, 1, ?5, ?6, ?5, ?5)",
+            rusqlite::params![id, barcode, sku, name, now, DEFAULT_STORE_ID],
+        )
+        .unwrap();
+    }
+    // Exact match wins even when another row shares the numeric canonical form
+    let exact = find_product_by_barcode(&conn, DEFAULT_STORE_ID, "02862004")
+        .unwrap()
+        .expect("exact match for 02862004");
+    assert_eq!(exact.barcode, "02862004");
+
+    // Single zero-stripped numeric canonical match succeeds via LIMIT 2
+    let single = find_product_by_barcode(&conn, DEFAULT_STORE_ID, "771122")
+        .unwrap()
+        .expect("single canonical match for 771122");
+    assert_eq!(single.barcode, "00771122");
+
+    // Ambiguous 2-row canonical match returns None
+    assert!(
+        find_product_by_barcode(&conn, DEFAULT_STORE_ID, "554433")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn test_query_product_stock_size_color_and_stock_known() {
+    let state = AppState::open_in_memory().unwrap();
+    let unknown_prod = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("SKU-UNK".to_string()),
+            barcode: "900001".to_string(),
+            name: "Blusa Lino".to_string(),
+            category: "Blusas".to_string(),
+            size: "XXL".to_string(),
+            color: "Turquesa".to_string(),
+            price_cents: 25_000,
+            cost_cents: 10_000,
+            active: true,
+        },
+    )
+    .unwrap();
+    let zero_prod = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("SKU-ZRO".to_string()),
+            barcode: "900002".to_string(),
+            name: "Pantalón Mezclilla".to_string(),
+            category: "Pantalones".to_string(),
+            size: "CH".to_string(),
+            color: "Índigo".to_string(),
+            price_cents: 30_000,
+            cost_cents: 12_000,
+            active: true,
+        },
+    )
+    .unwrap();
+
+    let conn = state.conn().unwrap();
+    conn.execute(
+        "DELETE FROM store_inventory WHERE product_id = ?1",
+        params![unknown_prod.id],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO store_inventory (store_id, product_id, quantity, min_stock, updated_at)
+         VALUES (?1, ?2, 0, 0, ?3)",
+        params![DEFAULT_STORE_ID, zero_prod.id, Utc::now().to_rfc3339()],
+    )
+    .unwrap();
+
+    // Filter by size (case-insensitive) and confirm stock_known == false when no stock row
+    let by_size = query_product_stock(&conn, DEFAULT_STORE_ID, "xxl", 10, true).unwrap();
+    assert_eq!(by_size.len(), 1);
+    assert_eq!(by_size[0].id, unknown_prod.id);
+    assert_eq!(by_size[0].stock_qty, 0);
+    assert!(!by_size[0].stock_known);
+
+    // Filter by color (case-insensitive)
+    let by_color = query_product_stock(&conn, DEFAULT_STORE_ID, "turquesa", 10, true).unwrap();
+    assert_eq!(by_color.len(), 1);
+    assert_eq!(by_color[0].id, unknown_prod.id);
+
+    // Explicit 0 stock row reports stock_known == true
+    let zero_res = query_product_stock(&conn, DEFAULT_STORE_ID, "900002", 10, true).unwrap();
+    assert_eq!(zero_res.len(), 1);
+    assert_eq!(zero_res[0].id, zero_prod.id);
+    assert_eq!(zero_res[0].stock_qty, 0);
+    assert!(zero_res[0].stock_known);
+}
+
+#[test]
+fn test_outbox_persists_actor_grant_version_and_hmac_auth_json() {
+    let state = AppState::open_in_memory().unwrap();
+    let (actor_id, _nonce) = install_local_session(&state, &["catalog"], 3, "hmac-secret-key");
+
+    upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("SKU-AUTH".to_string()),
+            barcode: "750999888".to_string(),
+            name: "Chamarra Auth".to_string(),
+            category: "Abrigos".to_string(),
+            size: "G".to_string(),
+            color: "Negro".to_string(),
+            price_cents: 90_000,
+            cost_cents: 45_000,
+            active: true,
+        },
+    )
+    .unwrap();
+
+    let conn = state.conn().unwrap();
+    let (stored_actor, stored_ver, stored_auth): (Option<String>, Option<i64>, Option<String>) = conn
+        .query_row(
+            "SELECT actor_id, grant_version, auth_json FROM sync_outbox ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(stored_actor.as_deref(), Some(actor_id.as_str()));
+    assert_eq!(stored_ver, Some(3));
+    let auth_val: serde_json::Value =
+        serde_json::from_str(stored_auth.as_deref().expect("auth_json present")).unwrap();
+    assert_eq!(auth_val["actorId"].as_str(), Some(actor_id.as_str()));
+    assert_eq!(auth_val["version"].as_i64(), Some(3));
+    let token = auth_val["token"].as_str().expect("HMAC token in auth_json");
+    assert_eq!(token.len(), 64);
+    assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await.unwrap();
+        if n == 0 {
+            break buf.len();
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let content_len = headers
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        let n = stream.read(&mut chunk).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+    (headers, body)
+}
+
+#[tokio::test]
+async fn test_sync_once_v2_quarantined_and_426_upgrade_required() {
+    // 1) Quarantined item persisted to cashier_conflicts and acked from outbox
+    let state = AppState::open_in_memory().unwrap();
+    upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("SKU-Q".to_string()),
+            barcode: "750111222".to_string(),
+            name: "Gorra Quarantined".to_string(),
+            category: "Accesorios".to_string(),
+            size: "U".to_string(),
+            color: "Gris".to_string(),
+            price_cents: 12_000,
+            cost_cents: 5_000,
+            active: true,
+        },
+    )
+    .unwrap();
+    let event_id: String = {
+        let conn = state.conn().unwrap();
+        conn.query_row("SELECT event_id FROM sync_outbox LIMIT 1", [], |r| r.get(0))
+            .unwrap()
+    };
+    let event_uuid = Uuid::parse_str(&event_id).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut captured_protocol = None;
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_http_request(&mut stream).await;
+            let first_line = headers.lines().next().unwrap_or("");
+            let resp_body = if first_line.starts_with("POST /api/v1/sync/push") {
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                captured_protocol = parsed["protocol_version"].as_u64();
+                let reply = PushEventsResponse {
+                    results: vec![PushEventResult {
+                        event_id: event_uuid,
+                        status: PushEventStatus::Quarantined,
+                        server_seq: None,
+                        error: Some("Sin permiso de catálogo".to_string()),
+                    }],
+                    server_time: Utc::now(),
+                };
+                serde_json::to_string(&reply).unwrap()
+            } else {
+                r#"{"events":[],"nextSeq":0}"#.to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+        captured_protocol
+    });
+
+    {
+        let conn = state.conn().unwrap();
+        set_setting(&conn, "server_url", &format!("http://{addr}")).unwrap();
+        set_setting(&conn, "sync_token", "test-sync-token").unwrap();
+    }
+    let res = sync_worker::sync_once(&state).await.unwrap();
+    assert!(res.error.is_none());
+    assert_eq!(server.await.unwrap(), Some(SYNC_PROTOCOL_VERSION as u64));
+
+    {
+        let conn = state.conn().unwrap();
+        let reason: String = conn
+            .query_row(
+                "SELECT reason FROM cashier_conflicts WHERE event_id = ?1",
+                params![event_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "Sin permiso de catálogo");
+        let acked_at: Option<String> = conn
+            .query_row(
+                "SELECT acked_at FROM sync_outbox WHERE event_id = ?1",
+                params![event_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(acked_at.is_some());
+    }
+
+    // 2) HTTP 426 returns Spanish upgrade-required error without dropping outbox rows
+    let state_426 = AppState::open_in_memory().unwrap();
+    upsert_product_headless(
+        &state_426,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("SKU-426".to_string()),
+            barcode: "750333444".to_string(),
+            name: "Bufanda Upgrade".to_string(),
+            category: "Accesorios".to_string(),
+            size: "U".to_string(),
+            color: "Rojo".to_string(),
+            price_cents: 18_000,
+            cost_cents: 8_000,
+            active: true,
+        },
+    )
+    .unwrap();
+    let listener_426 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_426 = listener_426.local_addr().unwrap();
+    let server_426 = tokio::spawn(async move {
+        let (mut stream, _) = listener_426.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        let resp = "HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    });
+    {
+        let conn = state_426.conn().unwrap();
+        set_setting(&conn, "server_url", &format!("http://{addr_426}")).unwrap();
+        set_setting(&conn, "sync_token", "test-sync-token").unwrap();
+    }
+    let res_426 = sync_worker::sync_once(&state_426).await.unwrap();
+    server_426.await.unwrap();
+    assert_eq!(
+        res_426.error.as_deref(),
+        Some("Versión de sincronización desactualizada (protocolo v2 requerido).")
+    );
+    let pending: i64 = state_426
+        .conn()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM sync_outbox WHERE acked_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(pending >= 1);
 }

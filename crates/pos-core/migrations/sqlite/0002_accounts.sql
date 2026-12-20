@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS cashier_accounts(
+ id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL,
+ grants TEXT NOT NULL, enabled INTEGER NOT NULL, version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cashier_conflicts(event_id TEXT PRIMARY KEY, reason TEXT);

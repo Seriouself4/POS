@@ -357,6 +357,15 @@ if ([System.IO.Path]::GetFullPath($resolvedBinary) -ine [System.IO.Path]::GetFul
     $resolvedBinary = $persistentBinary
 }
 
+$previousDatabaseUrl = $env:DATABASE_URL
+try {
+    $env:DATABASE_URL = $DatabaseUrl
+    & $resolvedBinary --bootstrap-admin
+    if ($LASTEXITCODE -ne 0) { throw "No se pudo configurar la cuenta inicial." }
+} finally {
+    $env:DATABASE_URL = $previousDatabaseUrl
+}
+
 $installParams = @{
     ServiceName         = $ServiceName
     BinaryPath          = $resolvedBinary

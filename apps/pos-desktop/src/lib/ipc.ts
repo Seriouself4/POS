@@ -1,7 +1,8 @@
-import { invoke } from '@tauri-apps/api/core';
+import { protectedInvoke as invoke } from './session';
 import type {
   ClientDto,
   CompleteExchangeInput,
+  ConflictResolutionAction,
   CorteClosedDto,
   CorteSummaryDto,
   CreateSaleInput,
@@ -13,6 +14,7 @@ import type {
   LayawayDto,
   OpenLayawayInput,
   PaymentMethod,
+  PendingConflictDto,
   ProductStockDto,
   ProductStoreStockDto,
   ProductUpsertInput,
@@ -282,4 +284,17 @@ export function exportSalesReportCsv(args: {
   outputDir?: string | null;
 }): Promise<CsvExportResultDto> {
   return invoke<CsvExportResultDto>('export_sales_report_csv', args);
+}
+
+// 8. Accounts & Conflicts Reconciliation
+export function listPendingConflicts(): Promise<PendingConflictDto[]> {
+  return invoke<PendingConflictDto[]>('cashier_list_conflicts');
+}
+
+export function resolveConflict(args: {
+  eventId: string;
+  action: ConflictResolutionAction;
+  note?: string;
+}): Promise<void> {
+  return invoke<void>('cashier_resolve_conflict', args);
 }

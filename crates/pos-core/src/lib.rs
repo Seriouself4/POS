@@ -1,5 +1,6 @@
 //! Shared domain models, schemas/migrations, sync protocol, ESC/POS formatting, and store profiles.
 
+pub mod accounts;
 pub mod crypto;
 pub mod db;
 pub mod domain;
