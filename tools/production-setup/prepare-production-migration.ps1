@@ -18,6 +18,7 @@ param(
     [string]$ServerUrl,
     [string]$MigratorPath,
     [string]$InstallerPath,
+    [string]$CodigosPath,
     [switch]$Apply
 )
 
@@ -59,6 +60,84 @@ function Select-FileViaDialog {
         return $null
     }
     return $null
+}
+
+function Select-FolderViaDialog {
+    param(
+        [string]$Description,
+        [string]$InitialDirectory = "C:\"
+    )
+
+    if (-not [Environment]::UserInteractive) { return $null }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dialog.Description = $Description
+        $dialog.ShowNewFolderButton = $false
+        if (-not [string]::IsNullOrWhiteSpace($InitialDirectory) -and (Test-Path -LiteralPath $InitialDirectory)) {
+            $dialog.SelectedPath = $InitialDirectory
+        }
+        $owner = New-Object System.Windows.Forms.Form
+        $owner.TopMost = $true
+        $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+        $owner.Location = New-Object System.Drawing.Point(-32000, -32000)
+        $owner.Show() | Out-Null
+        $owner.Hide()
+        try {
+            if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
+                return $dialog.SelectedPath
+            }
+        } finally {
+            $owner.Dispose()
+            $dialog.Dispose()
+        }
+    } catch {
+        return $null
+    }
+    return $null
+}
+
+function Resolve-CodigosZip {
+    param(
+        [string]$ExplicitPath,
+        [string]$SnapshotZipPath,
+        [string]$InitialDirectory = "C:\"
+    )
+
+    $selected = $null
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        if (-not (Test-Path -LiteralPath $ExplicitPath)) {
+            throw "No se encontró la ruta de códigos indicada: '$ExplicitPath'"
+        }
+        $selected = (Resolve-Path -LiteralPath $ExplicitPath).Path
+    } elseif ([Environment]::UserInteractive) {
+        $selected = Select-FolderViaDialog `
+            -Description "Opcional: Seleccione la carpeta 'codigos' para reconciliar etiquetas (Cancelar para omitir). La carpeta original NO se modificará." `
+            -InitialDirectory $InitialDirectory
+    }
+
+    if ([string]::IsNullOrWhiteSpace($selected)) {
+        return $null
+    }
+
+    if (Test-Path -LiteralPath $selected -PathType Leaf) {
+        if ([System.IO.Path]::GetExtension($selected) -ine ".zip") {
+            throw "La ruta de códigos debe ser una carpeta o un archivo .zip: '$selected'"
+        }
+        return [PSCustomObject]@{ ZipPath = $selected; SourcePath = $selected; IsTemp = $false }
+    }
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    $snapDir = Split-Path -Parent $SnapshotZipPath
+    if (-not [string]::IsNullOrWhiteSpace($snapDir)) {
+        New-Item -ItemType Directory -Force -Path $snapDir | Out-Null
+    }
+    if (Test-Path -LiteralPath $SnapshotZipPath) {
+        Remove-Item -LiteralPath $SnapshotZipPath -Force
+    }
+    Write-Host "Creando copia temporal (solo lectura) de la carpeta de códigos: $selected" -ForegroundColor Cyan
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($selected, $SnapshotZipPath)
+    return [PSCustomObject]@{ ZipPath = $SnapshotZipPath; SourcePath = $selected; IsTemp = $true }
 }
 
 function Get-ProductionKitRoot {
@@ -407,12 +486,13 @@ $migRoot = Join-Path $WorkDir "migration"
 $rawDir = Join-Path $migRoot "raw"
 $planDir = Join-Path $migRoot "plan"
 $sqliteDir = Join-Path $migRoot "sqlite"
+$reconcileDir = Join-Path $migRoot "reconcile-labels"
 $logsDir = Join-Path $migRoot "logs"
 $fbembedDir = Join-Path $WorkDir "fbembed"
 $bundlesRoot = Join-Path $WorkDir "usb-bundles"
 $stores = @("master", "store2", "store3")
 
-foreach ($d in @($WorkDir, $migRoot, $rawDir, $planDir, $sqliteDir, $logsDir, $fbembedDir, $bundlesRoot)) {
+foreach ($d in @($WorkDir, $migRoot, $rawDir, $planDir, $sqliteDir, $reconcileDir, $logsDir, $fbembedDir, $bundlesRoot)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
 foreach ($s in $stores) {
@@ -522,6 +602,63 @@ try {
         --export-sqlite-dir "$sqliteDir"
     if ($LASTEXITCODE -ne 0) {
         throw "fdb-migrator apply falló con código de salida $LASTEXITCODE"
+    }
+
+    $snapshotZip = Join-Path $reconcileDir "codigos-snapshot.zip"
+    $codigosSource = Resolve-CodigosZip -ExplicitPath $CodigosPath -SnapshotZipPath $snapshotZip -InitialDirectory $WorkDir
+    if ($codigosSource) {
+        try {
+            Write-Host ""
+            Write-Host "Reconciliando carpeta de códigos (original intacta): $($codigosSource.SourcePath)" -ForegroundColor Cyan
+            & $migratorExe reconcile-labels `
+                --zip "$($codigosSource.ZipPath)" `
+                --postgres-url "$PostgresUrl" `
+                --out-dir "$reconcileDir" `
+                --apply
+            if ($LASTEXITCODE -ne 0) {
+                throw "fdb-migrator reconcile-labels (PostgreSQL) falló con código de salida $LASTEXITCODE"
+            }
+
+            $reconcileSummaryPath = Join-Path $reconcileDir "reconcile-summary.json"
+            if (Test-Path -LiteralPath $reconcileSummaryPath) {
+                $rsum = Get-Content -LiteralPath $reconcileSummaryPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                Write-Host ""
+                Write-Host "--- Resumen de Reconciliación de Etiquetas (reconcile-summary.json) ---" -ForegroundColor Green
+                Write-Host ("  Imágenes procesadas    : {0}" -f $rsum.total_images)
+                Write-Host ("  Exactas / Normalizadas : {0} / {1}" -f $rsum.matched_exact, $rsum.matched_normalized)
+                Write-Host ("  Ambiguas / Ilegibles   : {0} / {1}" -f $rsum.ambiguous, $rsum.unreadable)
+                Write-Host ("  Códigos sin producto   : {0}" -f $rsum.dead_code)
+                Write-Host ("  Etiquetas actualizadas : {0} (OCR: {1})" -f $rsum.updated_rows, $rsum.ocr_backend)
+                Write-Host "  Reportes guardados en  : $reconcileDir" -ForegroundColor Yellow
+            }
+
+            $matchedCsv = Join-Path $reconcileDir "reconcile-matched.csv"
+            if (Test-Path -LiteralPath $matchedCsv -PathType Leaf) {
+                foreach ($s in $stores) {
+                    $dbToUpdate = Join-Path $sqliteDir "pos-$s.db"
+                    if (Test-Path -LiteralPath $dbToUpdate -PathType Leaf) {
+                        $storeOutDir = Join-Path $reconcileDir $s
+                        New-Item -ItemType Directory -Force -Path $storeOutDir | Out-Null
+                        & $migratorExe reconcile-labels `
+                            --from-csv "$matchedCsv" `
+                            --sqlite "$dbToUpdate" `
+                            --out-dir "$storeOutDir" `
+                            --apply
+                        if ($LASTEXITCODE -ne 0) {
+                            throw "fdb-migrator reconcile-labels (SQLite '$s') falló con código de salida $LASTEXITCODE"
+                        }
+                    }
+                }
+                Write-Host "  Etiquetas aplicadas a pos-master.db, pos-store2.db y pos-store3.db." -ForegroundColor Green
+            }
+        } finally {
+            if ($codigosSource.IsTemp -and (Test-Path -LiteralPath $codigosSource.ZipPath)) {
+                Remove-Item -LiteralPath $codigosSource.ZipPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } else {
+        Write-Host ""
+        Write-Host "Reconciliación de carpeta 'codigos' omitida (puede ejecutarse después con fdb-migrator reconcile-labels)." -ForegroundColor Yellow
     }
 
     $resolvedInstaller = Resolve-DesktopInstaller -ExplicitPath $InstallerPath -BaseWorkDir $WorkDir
