@@ -501,11 +501,13 @@ foreach ($s in $stores) {
 
 $logFile = Join-Path $logsDir "prepare-production-migration.log"
 $transcriptStarted = $false
-try {
-    Start-Transcript -Path $logFile -Append | Out-Null
-    $transcriptStarted = $true
-} catch {
-    $transcriptStarted = $false
+if ([Environment]::UserInteractive -and -not [Console]::IsOutputRedirected) {
+    try {
+        Start-Transcript -Path $logFile -Append | Out-Null
+        $transcriptStarted = $true
+    } catch {
+        $transcriptStarted = $false
+    }
 }
 
 $prevPosFbWin32Dir = $env:POS_FB_WIN32_DIR
