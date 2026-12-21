@@ -35,6 +35,11 @@ vi.mock('../lib/ipc', () => ({
   updateLabelPrinterConfig: vi.fn(),
   printLabelCalibrationTest: vi.fn(),
   searchProducts: vi.fn(),
+  completeProducts: vi.fn(),
+  completeCatalogField: vi.fn(),
+  getCatalogParseVocab: vi.fn(),
+  completeClients: vi.fn(),
+  onCatalogUpdated: vi.fn(),
   upsertProduct: vi.fn(),
   listInventory: vi.fn(),
   listProductStoreInventories: vi.fn(),
@@ -50,10 +55,14 @@ vi.mock('../lib/ipc', () => ({
   listClients: vi.fn(),
   createClient: vi.fn(),
   listActiveLayaways: vi.fn(),
+  listLayaways: vi.fn(),
+  getLayawayDetail: vi.fn(),
   getOverdue60dLayaways: vi.fn(),
   openLayaway: vi.fn(),
   recordLayawayPayment: vi.fn(),
+  recordLayawayPayments: vi.fn(),
   cancelLayaway: vi.fn(),
+  returnExpiredLayaway: vi.fn(),
   getCorteSummary: vi.fn(),
   closeCorte: vi.fn(),
   getSalesReport: vi.fn(),
@@ -141,7 +150,7 @@ const OVERDUE_LAYAWAY: LayawayDto = {
   totalCents: 100000,
   paidCents: 40000,
   balanceCents: 60000,
-  status: 'active',
+  status: 'open',
   items: [
     {
       productId: 'prod-1',
@@ -173,6 +182,43 @@ function setupDefaultMocks(status: StoreStatusDto = MASTER_STATUS) {
   ]);
   mockedIpc.getOverdue60dLayaways.mockResolvedValue([]);
   mockedIpc.searchProducts.mockResolvedValue(SAMPLE_PRODUCTS);
+  mockedIpc.completeProducts.mockImplementation(async (query) => {
+    const q = query.trim().toLowerCase();
+    const matched = SAMPLE_PRODUCTS.filter(
+      (p) =>
+        !q ||
+        p.barcode.toLowerCase().includes(q) ||
+        p.name.toLowerCase().includes(q),
+    );
+    const exactBarcodeMatch =
+      SAMPLE_PRODUCTS.find((p) => p.barcode.toLowerCase() === q) ?? null;
+    return {
+      items: matched,
+      totalMatches: matched.length,
+      truncated: false,
+      exactBarcodeMatch,
+      commonPrefix: null,
+      uniqueProduct: matched.length === 1,
+    };
+  });
+  mockedIpc.completeCatalogField.mockResolvedValue({
+    items: [],
+    totalMatches: 0,
+    truncated: false,
+    commonPrefix: null,
+  });
+  mockedIpc.getCatalogParseVocab.mockResolvedValue({
+    colors: ['Azul', 'Negro'],
+    sizes: ['M', '32'],
+    models: ['Oxford', 'Chino'],
+  });
+  mockedIpc.completeClients.mockResolvedValue({
+    items: [{ id: 'cli-1', name: 'María López', phone: '5551234567', notes: null }],
+    totalMatches: 1,
+    truncated: false,
+    commonPrefix: null,
+  });
+  mockedIpc.onCatalogUpdated.mockResolvedValue(() => {});
   mockedIpc.listInventory.mockResolvedValue(SAMPLE_PRODUCTS);
   mockedIpc.listProductStoreInventories.mockResolvedValue([
     {
@@ -200,6 +246,7 @@ function setupDefaultMocks(status: StoreStatusDto = MASTER_STATUS) {
     { id: 'cli-1', name: 'María López', phone: '5551234567', notes: null },
   ]);
   mockedIpc.listActiveLayaways.mockResolvedValue([OVERDUE_LAYAWAY]);
+  mockedIpc.listLayaways.mockResolvedValue([OVERDUE_LAYAWAY]);
   mockedIpc.getCorteSummary.mockResolvedValue({
     date: '2026-12-14',
     salesCount: 4,
@@ -250,6 +297,8 @@ function setupDefaultMocks(status: StoreStatusDto = MASTER_STATUS) {
     ticketId: 't-1',
   });
   mockedIpc.getSalesReport.mockResolvedValue({
+    individualSales: [], totalSaleTransactions: 0, approxTimestampCount: 0,
+    missingTimestampCount: 0, resolvedTimezone: "UTC", heatmap: { cells: [] },
     startUtc: '2026-12-14T06:00:00Z',
     endUtc: '2026-12-15T06:00:00Z',
     storeId: null,
@@ -329,13 +378,13 @@ describe('POS Desktop App', () => {
     fireEvent.change(await screen.findByLabelText('Usuario'), {target:{value:'ana'}});
     fireEvent.change(screen.getByLabelText('Contraseña'), {target:{value:'clave'}});
     fireEvent.click(screen.getByText('Entrar'));
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
     expect(screen.queryByText('Cuentas')).toBeNull();
     fireEvent.keyDown(window, {key:'F11'});
     expect(invoke).not.toHaveBeenCalledWith('open_cash_drawer', expect.anything());
     fireEvent.click(screen.getByText('Salir / cambiar'));
     await screen.findByText('Entrar');
-    expect(screen.queryByText('Camisa Oxford Azul')).toBeNull();
+    expect(screen.queryByText('Ticket de Venta Actual')).toBeNull();
     expect(invoke).toHaveBeenCalledWith('cashier_logout', {cashierNonce:'session'});
   });
 
@@ -358,12 +407,16 @@ describe('POS Desktop App', () => {
   it('dispatches authorized contextual keys and ignores removed shortcuts', async () => {
     render(<App />);
 
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
+    await screen.findByText('Matriz Centro');
 
-    // Add item via INS (adds highlighted search result in SalesView? No, INS on window increments selected cart item; add via button first then INS/DEL)
-    const addButtons = screen.getAllByRole('button', { name: '+' });
-    fireEvent.click(addButtons[0]);
-    expect(screen.getByTestId('sales-total')).toHaveTextContent('$499.00');
+    // Add item via exact barcode scan/submit on #sales-barcode-input
+    const scanInput = document.querySelector('#sales-barcode-input') as HTMLInputElement;
+    fireEvent.change(scanInput, { target: { value: '7501001' } });
+    fireEvent.submit(scanInput.closest('form')!);
+    await waitFor(() => {
+      expect(screen.getByTestId('sales-total')).toHaveTextContent('$499.00');
+    });
 
     // INS increments selected cart line
     fireEvent.keyDown(window, { key: 'Insert' });
@@ -400,7 +453,7 @@ describe('POS Desktop App', () => {
 
     fireEvent.keyDown(window, { key: 'F3' });
     expect(
-      await screen.findByText(/\(F3 Productos\)/i),
+      await screen.findByText(/\/ Modificar producto/i),
     ).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: 'F4' });
@@ -454,16 +507,21 @@ describe('POS Desktop App', () => {
     render(<App />);
 
     // F1 Ventas
+    await screen.findByText('Ticket de Venta Actual');
+    await screen.findByText('Matriz Centro');
+    const salesInput = document.querySelector('#sales-barcode-input') as HTMLInputElement;
+    fireEvent.change(salesInput, { target: { value: '7501001' } });
+    fireEvent.submit(salesInput.closest('form')!);
     await screen.findByText('Camisa Oxford Azul');
     expect(screen.getAllByText('Existencia: 12').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Apartados: 3').length).toBeGreaterThan(0);
 
-    // F3 Productos (Existencias por Sucursal table after lookup)
+    // F3 Productos (Existencias por Sucursal table after selecting completion option)
     fireEvent.keyDown(window, { key: 'F3' });
-    await screen.findByText(/\(F3 Productos\)/i);
+    await screen.findByText(/\/ Modificar producto/i);
     const barcodeEl = document.querySelector('#prod-barcode') as HTMLInputElement;
     fireEvent.change(barcodeEl, { target: { value: '7501001' } });
-    fireEvent.blur(barcodeEl);
+    fireEvent.mouseDown(await screen.findByRole('option', { name: /Camisa Oxford Azul/i }));
     await screen.findByText('Existencias por Sucursal');
     const storeRow = screen.getByText('Matriz Centro', { selector: 'td' }).closest('tr')!;
     expect(within(storeRow).getByText('12')).toBeInTheDocument();
@@ -513,7 +571,7 @@ describe('POS Desktop App', () => {
 
     vi.mocked(invoke).mockResolvedValue(signedIn(routine));
     render(<App />);
-    await screen.findByText("Camisa Oxford Azul");
+    await screen.findByText('Ticket de Venta Actual');
     fireEvent.keyDown(window, { key: 'F9' });
 
     await screen.findByRole('dialog', { name: 'Cambio de Prenda' });
@@ -610,7 +668,7 @@ describe('POS Desktop App', () => {
 
   it('does not expose profile or seed replacement in configuration', async () => {
     render(<App />);
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
     fireEvent.keyDown(window, { key: 'F6' });
     expect(screen.queryByLabelText(/Seleccionar store-profile/i)).toBeNull();
     expect(document.querySelector('#cfg-seed-db-file')).toBeNull();
@@ -618,7 +676,7 @@ describe('POS Desktop App', () => {
 
   it('renders zero grocery terms anywhere in the UI', async () => {
     const { container } = render(<App />);
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
 
     const tabs: Array<string> = ['F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9'];
     const forbidden = /(b[aá]scula|granel|caducidad|recarga)/i;
@@ -637,7 +695,7 @@ describe('POS Desktop App', () => {
       ticketId: null,
     });
     render(<App />);
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
 
     vi.useFakeTimers();
     try {
@@ -692,14 +750,22 @@ describe('POS Desktop App', () => {
       id: 'lay-2',
       folio: 'AP-002',
     });
-    mockedIpc.recordLayawayPayment.mockResolvedValue({
+    mockedIpc.recordLayawayPayments.mockResolvedValue({
       ...OVERDUE_LAYAWAY,
       paidCents: 60000,
       balanceCents: 40000,
     });
+    mockedIpc.getLayawayDetail.mockResolvedValue({
+      layaway: OVERDUE_LAYAWAY,
+      payments: [],
+      stockAlreadyDeducted: false,
+      missingItemsHistory: false,
+      missingVariantSnapshots: false,
+      clientRecordDeleted: false,
+    });
 
     const { container } = render(<App />);
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
     fireEvent.keyDown(window, { key: 'F2' });
     await screen.findByText(/Clientes \(F2 Clientes\)/i);
 
@@ -724,7 +790,7 @@ describe('POS Desktop App', () => {
       });
     });
 
-    // Open layaway with voucher + reference
+    // Open layaway with voucher + reference via LayawayPaymentModal
     const selectButtons = await screen.findAllByRole('button', {
       name: 'Seleccionar',
     });
@@ -734,16 +800,18 @@ describe('POS Desktop App', () => {
     });
     fireEvent.click(addProductButtons[0]);
 
-    fireEvent.change(container.querySelector('#layaway-deposit')!, {
+    fireEvent.click(screen.getByRole('button', { name: 'Abrir Apartado' }));
+    const openDialog = await screen.findByRole('dialog');
+    fireEvent.change(openDialog.querySelector('#layaway-modal-intended')!, {
       target: { value: '100' },
     });
-    fireEvent.change(container.querySelector('#layaway-open-method')!, {
-      target: { value: 'voucher' },
-    });
-    fireEvent.change(container.querySelector('#layaway-open-reference')!, {
+    fireEvent.click(within(openDialog).getByRole('radio', { name: 'VALETODO' }));
+    fireEvent.change(openDialog.querySelector('#layaway-modal-reference')!, {
       target: { value: 'VALE-01' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Abrir Apartado' }));
+    fireEvent.click(
+      within(openDialog).getByRole('button', { name: 'Confirmar Anticipo' }),
+    );
 
     await waitFor(() => {
       expect(mockedIpc.openLayaway).toHaveBeenCalledWith({
@@ -756,38 +824,47 @@ describe('POS Desktop App', () => {
       });
     });
 
-    // Pay layaway (select card first so custom partial amount isn't overwritten by auto-fill)
+    // Pay layaway via LayawayPaymentModal
     const abonarButtons = await screen.findAllByRole('button', { name: 'Abonar' });
     fireEvent.click(abonarButtons[0]);
-    fireEvent.change(container.querySelector('#layaway-pay-method')!, {
-      target: { value: 'card' },
-    });
-    fireEvent.change(container.querySelector('#layaway-pay-amount')!, {
+    const payDialog = await screen.findByRole('dialog');
+    fireEvent.change(payDialog.querySelector('#layaway-modal-intended')!, {
       target: { value: '200' },
     });
-    fireEvent.change(container.querySelector('#layaway-pay-reference')!, {
+    fireEvent.click(within(payDialog).getByRole('radio', { name: 'Tarjeta' }));
+    fireEvent.change(payDialog.querySelector('#layaway-modal-reference')!, {
       target: { value: 'TARJ-12' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Confirmar Abono' }));
+    fireEvent.click(
+      within(payDialog).getByRole('button', { name: 'Confirmar Abono' }),
+    );
 
     await waitFor(() => {
-      expect(mockedIpc.recordLayawayPayment).toHaveBeenCalledWith(
+      expect(mockedIpc.recordLayawayPayments).toHaveBeenCalledWith(
         expect.objectContaining({
           layawayId: 'lay-1',
-          amountCents: 20000,
-          paymentMethod: 'card',
-          reference: 'TARJ-12',
+          mode: 'abono',
+          payments: [
+            expect.objectContaining({
+              method: 'card',
+              amountCents: 20000,
+              reference: 'TARJ-12',
+            }),
+          ],
         }),
       );
     });
 
-    // Cancel layaway via inline Confirmar
+    // Cancel layaway via modal confirmation
     const cancelButtons = await screen.findAllByRole('button', {
-      name: 'Cancelar',
+      name: 'Eliminar / Cancelar',
     });
     fireEvent.click(cancelButtons[0]);
     const confirmCancelBtn = await screen.findByRole('button', {
-      name: 'Confirmar',
+      name: 'Confirmar Cancelación',
+    });
+    await waitFor(() => {
+      expect(confirmCancelBtn).toBeEnabled();
     });
     fireEvent.click(confirmCancelBtn);
 
@@ -803,7 +880,7 @@ describe('POS Desktop App', () => {
     const expectedToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 
     render(<App />);
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
 
     fireEvent.click(within(screen.getByRole('main')).getByRole('button', { name: /Historial/i }));
     await screen.findByRole('dialog', { name: 'Historial de Ventas del Día' });
@@ -842,16 +919,21 @@ describe('POS Desktop App', () => {
     });
 
     const { container } = render(<App />);
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
+    await screen.findByText('Matriz Centro');
 
-    const addButtons = screen.getAllByRole('button', { name: '+' });
-    fireEvent.click(addButtons[0]);
+    const salesInput = container.querySelector('#sales-barcode-input') as HTMLInputElement;
+    fireEvent.change(salesInput, { target: { value: '7501001' } });
+    fireEvent.submit(salesInput.closest('form')!);
+    await waitFor(() => {
+      expect(screen.getByTestId('sales-total')).toHaveTextContent('$499.00');
+    });
 
     fireEvent.keyDown(window, { key: 'F12' });
     await screen.findByRole('dialog', { name: 'Cobrar Venta' });
 
-    const methodEl = container.querySelector('#checkout-method') as HTMLSelectElement;
-    fireEvent.change(methodEl, { target: { value: 'card' } });
+    const methodGroup = screen.getByRole('radiogroup', { name: 'Método de pago' });
+    fireEvent.click(within(methodGroup).getByRole('radio', { name: 'Tarjeta' }));
 
     const amountEl = container.querySelector('#checkout-amount') as HTMLInputElement;
     expect(Number(amountEl.value)).toBe(499);
@@ -862,7 +944,7 @@ describe('POS Desktop App', () => {
     fireEvent.change(refEl, { target: { value: 'CARD-1' } });
     fireEvent.click(screen.getByRole('button', { name: '+ Agregar pago parcial' }));
 
-    fireEvent.change(methodEl, { target: { value: 'voucher' } });
+    fireEvent.click(within(methodGroup).getByRole('radio', { name: 'VALETODO' }));
     expect(Number((container.querySelector('#checkout-amount') as HTMLInputElement).value)).toBe(299);
     fireEvent.change(container.querySelector('#checkout-reference')!, {
       target: { value: 'VALE-2' },
@@ -875,8 +957,8 @@ describe('POS Desktop App', () => {
         input: expect.objectContaining({
           printReceipt: true,
           payments: [
-            { method: 'card', amountCents: 20000, reference: 'CARD-1' },
-            { method: 'voucher', amountCents: 29900, reference: 'VALE-2' },
+            { method: 'card', amountCents: 20000, tenderedCents: 20000, reference: 'CARD-1' },
+            { method: 'voucher', amountCents: 29900, tenderedCents: 29900, reference: 'VALE-2' },
           ],
         }),
       });
@@ -893,15 +975,26 @@ describe('POS Desktop App', () => {
       apartadosQty: 0,
     };
     mockedIpc.searchProducts.mockResolvedValue([zeroProduct]);
+    mockedIpc.completeProducts.mockResolvedValue({
+      items: [zeroProduct],
+      totalMatches: 1,
+      truncated: false,
+      exactBarcodeMatch: zeroProduct,
+      commonPrefix: null,
+      uniqueProduct: true,
+    });
     mockedIpc.quickAddZeroStock.mockResolvedValue({
       ...zeroProduct,
       stockQty: 5,
     });
 
     const { container } = render(<App />);
-    await screen.findByText('Chamarra Agotada');
+    await screen.findByText('Ticket de Venta Actual');
+    await screen.findByText('Matriz Centro');
 
-    fireEvent.click(screen.getByRole('button', { name: '+' }));
+    const scanInput = container.querySelector('#sales-barcode-input') as HTMLInputElement;
+    fireEvent.change(scanInput, { target: { value: '7509999' } });
+    fireEvent.submit(scanInput.closest('form')!);
     await screen.findByRole('dialog', {
       name: 'Sin existencia — Alta rápida temporal',
     });
@@ -922,21 +1015,40 @@ describe('POS Desktop App', () => {
     expect(screen.getByTestId('sales-total')).toHaveTextContent('$499.00');
   });
 
-  it('Suite 6: CatalogView hides #prod-sku, loads store inventories on blur, and enforces catalog vs price permissions', async () => {
+  it('Suite 6: CatalogView hides #prod-sku, loads store inventories on selection (no blur auto-load), and enforces catalog vs price permissions', async () => {
     const { container, unmount } = render(<App />);
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
 
     fireEvent.keyDown(window, { key: 'F3' });
-    await screen.findByText(/\(F3 Productos\)/i);
+    await screen.findByText(/\/ Modificar producto/i);
 
     expect(container.querySelector('#prod-sku')).toBeNull();
+    expect(screen.getByLabelText('Código o nombre de producto')).toBeInTheDocument();
+    expect(
+      screen.getByText(/Nueva Prenda \/ Modificar producto/i),
+    ).toBeInTheDocument();
+    expect((container.querySelector('#prod-size') as HTMLInputElement).value).toBe('');
+    expect((container.querySelector('#prod-color') as HTMLInputElement).value).toBe('');
+    expect((container.querySelector('#prod-price') as HTMLInputElement).type).toBe('text');
+    expect((container.querySelector('#prod-cost') as HTMLInputElement).type).toBe('text');
     expect(
       screen.getByRole('button', { name: 'Guardar Prenda' }),
     ).toBeInTheDocument();
 
     const barcodeInput = container.querySelector('#prod-barcode') as HTMLInputElement;
     fireEvent.change(barcodeInput, { target: { value: '7501001' } });
+    // Blur must not auto-load existing product anymore
     fireEvent.blur(barcodeInput);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 180));
+    });
+    expect(mockedIpc.listProductStoreInventories).not.toHaveBeenCalled();
+
+    // Selecting from completion dropdown loads the product
+    fireEvent.focus(barcodeInput);
+    fireEvent.mouseDown(
+      await screen.findByRole('option', { name: /Camisa Oxford Azul/i }),
+    );
 
     await waitFor(() => {
       expect(mockedIpc.listProductStoreInventories).toHaveBeenCalledWith({
@@ -945,6 +1057,9 @@ describe('POS Desktop App', () => {
     });
     expect(
       await screen.findByRole('button', { name: 'Actualizar Prenda' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Actualizar Prenda \/ Modificar producto/i),
     ).toBeInTheDocument();
     expect(screen.getAllByText(/Prenda existente encontrada/i)).toHaveLength(1);
     expect(await screen.findByText('Existencias por Sucursal')).toBeInTheDocument();
@@ -968,11 +1083,13 @@ describe('POS Desktop App', () => {
     const satRender = render(<App />);
     await satRender.findByText('Sucursal Norte');
     fireEvent.keyDown(window, { key: 'F3' });
-    await satRender.findByText(/\(F3 Productos\)/i);
+    await satRender.findByText(/\/ Modificar producto/i);
 
     const nameInput = satRender.container.querySelector('#prod-name') as HTMLInputElement;
     fireEvent.change(nameInput, { target: { value: 'Camisa Oxford Azul' } });
-    fireEvent.blur(nameInput);
+    fireEvent.mouseDown(
+      await satRender.findByRole('option', { name: /Camisa Oxford Azul/i }),
+    );
 
     await waitFor(() => {
       expect(mockedIpc.listProductStoreInventories).toHaveBeenCalledWith({
@@ -981,6 +1098,9 @@ describe('POS Desktop App', () => {
     });
     expect(
       await satRender.findByRole('button', { name: 'Actualizar Precio' }),
+    ).toBeInTheDocument();
+    expect(
+      satRender.getByText(/Actualizar Precio \/ Modificar producto/i),
     ).toBeInTheDocument();
     expect(
       await satRender.findByText('Existencias por Sucursal'),
@@ -1003,10 +1123,10 @@ describe('POS Desktop App', () => {
     );
     const directBarcode = directRender.container.querySelector('#prod-barcode') as HTMLInputElement;
     fireEvent.change(directBarcode, { target: { value: '7501001' } });
-    const suggestionBtn = await directRender.findByRole('button', {
+    const suggestionOpt = await directRender.findByRole('option', {
       name: /Camisa Oxford Azul/i,
     });
-    fireEvent.mouseDown(suggestionBtn);
+    fireEvent.mouseDown(suggestionOpt);
     fireEvent.blur(directBarcode);
     await waitFor(() => {
       expect(onNotify).toHaveBeenCalledWith(
@@ -1026,7 +1146,7 @@ describe('POS Desktop App', () => {
     });
 
     const { container } = render(<App />);
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
 
     fireEvent.keyDown(window, { key: 'F4' });
     await screen.findByText(/Inventario de Sucursal \(F4 Inventario\)/i);
@@ -1065,21 +1185,24 @@ describe('POS Desktop App', () => {
     });
   });
 
-  it('Suite 8: CorteView renders VALETODO KPI with formatted voucherCents', async () => {
+  it('Suite 8: CorteView renders combined total and method cards including VALETODO', async () => {
     render(<App />);
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
 
     fireEvent.keyDown(window, { key: 'F5' });
     await screen.findByText(/Corte de Caja \(F5 Corte\)/i);
 
-    expect(await screen.findByText('VALETODO')).toBeInTheDocument();
-    expect(await screen.findByText('$150.00')).toBeInTheDocument();
+    expect(await screen.findByText('Total cobrado (Ventas + Apartados)')).toBeInTheDocument();
+    const methodRegion = screen.getByRole('region', { name: 'Cobros por método de pago' });
+    const voucherCard = within(methodRegion).getByTestId('corte-method-voucher');
+    expect(within(voucherCard).getByText('VALETODO')).toBeInTheDocument();
+    expect(within(voucherCard).getByText('$150.00')).toBeInTheDocument();
   });
 
   it('does not infer setup eligibility from an empty database', async () => {
     setupDefaultMocks({ ...MASTER_STATUS, hasSyncToken: false });
     render(<App />);
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
     expect(screen.queryByRole('region', { name: 'Configuración inicial' })).toBeNull();
   });
 
@@ -1294,7 +1417,7 @@ describe('POS Desktop App', () => {
 
   it('discards a foreign inventory response after an admin session is downgraded', async () => {
     render(<App />);
-    await screen.findByText('Camisa Oxford Azul');
+    await screen.findByText('Ticket de Venta Actual');
     fireEvent.keyDown(window, {key:'F4'});
     await screen.findByLabelText('Sucursal destino');
     let resolveForeign!: (items: ProductStockDto[]) => void;

@@ -1,5 +1,6 @@
 pub mod cashier;
 pub mod commands;
+pub mod completion;
 pub mod db;
 pub mod hardware;
 pub mod sync_worker;
@@ -52,7 +53,7 @@ pub fn run() {
                     }
                 }
             }
-            sync_worker::spawn_sync_worker(state.clone());
+            sync_worker::spawn_sync_worker(state.clone(), Some(app.handle().clone()));
             app.manage(state);
             Ok(())
         })
@@ -82,10 +83,15 @@ pub fn run() {
             commands::catalog::list_stores,
             commands::catalog::list_product_store_inventories,
             commands::catalog::search_products,
+            commands::catalog::complete_products,
+            commands::catalog::complete_catalog_field,
+            commands::catalog::get_catalog_parse_vocab,
             commands::catalog::upsert_product,
             commands::catalog::generate_product_barcode,
             commands::catalog::print_product_label,
             commands::inventory::list_inventory,
+            commands::inventory::get_inventory_summary,
+            commands::inventory::export_inventory_summary_csv,
             commands::inventory::adjust_inventory,
             commands::inventory::quick_add_zero_stock,
             commands::sales::create_sale,
@@ -96,12 +102,17 @@ pub fn run() {
             commands::exchanges::preview_exchange,
             commands::exchanges::complete_exchange,
             commands::layaways::list_clients,
+            commands::layaways::complete_clients,
             commands::layaways::create_client,
             commands::layaways::list_active_layaways,
+            commands::layaways::list_layaways,
+            commands::layaways::get_layaway_detail,
             commands::layaways::get_overdue_60d_layaways,
             commands::layaways::open_layaway,
+            commands::layaways::record_layaway_payments,
             commands::layaways::record_layaway_payment,
             commands::layaways::cancel_layaway,
+            commands::layaways::return_expired_layaway,
             commands::corte::get_corte_summary,
             commands::corte::close_corte,
             commands::reports::get_sales_report,

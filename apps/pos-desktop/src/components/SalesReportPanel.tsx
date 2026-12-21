@@ -1,7 +1,12 @@
 import { useCan } from '../lib/session';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { exportSalesReportCsv, getSalesReport } from '../lib/ipc';
+import { downloadCsv, exportSalesReportCsv, getSalesReport } from '../lib/ipc';
 import { formatCents, todayLocalIso } from '../lib/format';
+import { numericErrorMessage, parseUint } from '../lib/numeric';
+import { dateToIsoWeek, isoWeekToLocalRange, validateIsoWeek } from '../lib/isoWeek';
+import { SalesHeatmap } from './SalesHeatmap';
+import { IsoWeekSelector } from './IsoWeekSelector';
+import { NumericInput } from './NumericInput';
 import type {
   SalesGroupBy,
   SalesPeriodType,
@@ -30,19 +35,6 @@ const MONTH_NAMES = [
   'Noviembre',
   'Diciembre',
 ];
-
-function toIsoWeekString(date: Date): string {
-  const utc = new Date(
-    Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()),
-  );
-  const dayNum = utc.getUTCDay() || 7;
-  utc.setUTCDate(utc.getUTCDate() + 4 - dayNum);
-  const yearStart = new Date(Date.UTC(utc.getUTCFullYear(), 0, 1));
-  const weekNo = Math.ceil(
-    ((utc.getTime() - yearStart.getTime()) / 86_400_000 + 1) / 7,
-  );
-  return `${utc.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
-}
 
 export function computeLocalPeriodRange(params: {
   periodType: SalesPeriodType;
@@ -78,38 +70,13 @@ export function computeLocalPeriodRange(params: {
   }
 
   if (periodType === 'week') {
-    const m = /^(\d{4})-W(\d{2})$/.exec(weekValue.trim());
-    if (!m) return null;
-    const y = Number(m[1]);
-    const w = Number(m[2]);
-    if (w < 1 || w > 53) return null;
-    const jan4 = new Date(y, 0, 4, 0, 0, 0, 0);
-    const jan4IsoDay = jan4.getDay() === 0 ? 7 : jan4.getDay();
-    const week1Monday = new Date(y, 0, 4 - (jan4IsoDay - 1), 0, 0, 0, 0);
-    const start = new Date(
-      week1Monday.getFullYear(),
-      week1Monday.getMonth(),
-      week1Monday.getDate() + (w - 1) * 7,
-      0,
-      0,
-      0,
-      0,
-    );
-    const end = new Date(
-      start.getFullYear(),
-      start.getMonth(),
-      start.getDate() + 7,
-      0,
-      0,
-      0,
-      0,
-    );
-    return {
-      startUtc: start.toISOString(),
-      endUtc: end.toISOString(),
-      label: `Semana ${weekValue}`,
-      slug: weekValue,
-    };
+    const parts = /^(\d{4})-W(\d{1,2})$/.exec(weekValue);
+    if (!parts) return null;
+    const valid = validateIsoWeek(parts[1], parts[2]);
+    if (!valid.ok) return null;
+    const { startUtc, endUtc } = isoWeekToLocalRange(valid.year, valid.week);
+    const slug = `${valid.year}-W${String(valid.week).padStart(2, '0')}`;
+    return { startUtc, endUtc, label: `Semana ${slug}`, slug };
   }
 
   if (periodType === 'month') {
@@ -118,7 +85,8 @@ export function computeLocalPeriodRange(params: {
       monthValue < 1 ||
       monthValue > 12 ||
       !Number.isInteger(monthYearValue) ||
-      monthYearValue < 2000
+      monthYearValue < 2000 ||
+      monthYearValue > 2100
     ) {
       return null;
     }
@@ -133,7 +101,7 @@ export function computeLocalPeriodRange(params: {
     };
   }
 
-  if (!Number.isInteger(yearValue) || yearValue < 2000) {
+  if (!Number.isInteger(yearValue) || yearValue < 2000 || yearValue > 2100) {
     return null;
   }
   const start = new Date(yearValue, 0, 1, 0, 0, 0, 0);
@@ -157,15 +125,37 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
   const [storeId, setStoreId] = useState<string>('');
   const [periodType, setPeriodType] = useState<SalesPeriodType>('day');
   const [dayValue, setDayValue] = useState<string>(() => todayLocalIso());
-  const [weekValue, setWeekValue] = useState<string>(() => toIsoWeekString(now));
+  const [weekDraft, setWeekDraft] = useState(() => {
+    const current = dateToIsoWeek(now);
+    return { year: String(current.year), week: String(current.week).padStart(2, '0') };
+  });
+  const weekValue = `${weekDraft.year}-W${weekDraft.week}`;
   const [monthValue, setMonthValue] = useState<number>(() => now.getMonth() + 1);
-  const [monthYearValue, setMonthYearValue] = useState<number>(() =>
-    now.getFullYear(),
+  const [monthYearInput, setMonthYearInput] = useState<string>(() =>
+    String(now.getFullYear()),
   );
-  const [yearValue, setYearValue] = useState<number>(() => now.getFullYear());
+  const [yearInput, setYearInput] = useState<string>(() =>
+    String(now.getFullYear()),
+  );
   const [groupBy, setGroupBy] = useState<SalesGroupBy>('category');
 
-  const [report, setReport] = useState<SalesReportResponseDto | null>(null);
+  const monthYearParsed = useMemo(
+    () => parseUint(monthYearInput, { min: 2000, max: 2100 }),
+    [monthYearInput],
+  );
+  const yearParsed = useMemo(
+    () => parseUint(yearInput, { min: 2000, max: 2100 }),
+    [yearInput],
+  );
+  const yearInputError =
+    periodType === 'month' && !monthYearParsed.ok
+      ? numericErrorMessage(monthYearParsed.reason, 'Año', '2000–2100')
+      : periodType === 'year' && !yearParsed.ok
+        ? numericErrorMessage(yearParsed.reason, 'Año', '2000–2100')
+        : null;
+
+  const [includeApprox, setIncludeApprox] = useState(true);
+  const [metric, setMetric] = useState<'salesCount' | 'revenueCents' | 'unitsSold'>('salesCount');
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
 
@@ -176,65 +166,61 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
         dayValue,
         weekValue,
         monthValue,
-        monthYearValue,
-        yearValue,
+        monthYearValue: monthYearParsed.ok ? monthYearParsed.value : 0,
+        yearValue: yearParsed.ok ? yearParsed.value : 0,
       }),
-    [periodType, dayValue, weekValue, monthValue, monthYearValue, yearValue],
+    [periodType, dayValue, weekValue, monthValue, monthYearParsed, yearParsed],
   );
+
+  const [error, setError] = useState('');
+  const query = useMemo(() => periodRange && ({
+    startUtc: periodRange.startUtc,
+    endUtc: periodRange.endUtc,
+    storeId: multiStore ? storeId || undefined : storeStatus.storeId,
+    groupBy,
+    includeApprox,
+    tzName: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    tzOffsetMinutes: -new Date(periodRange.startUtc).getTimezoneOffset(),
+  }), [periodRange, multiStore, storeId, storeStatus.storeId, groupBy, includeApprox]);
+  const [result, setResult] = useState<{ query: typeof query; report: SalesReportResponseDto } | null>(null);
+  // Hide the previous scope synchronously, even before the request effect runs.
+  const report = result?.query === query ? result.report : null;
 
   const reportRequest = useRef(0);
   const loadReport = useCallback(async () => {
-    if (!periodRange) return;
     const request = ++reportRequest.current;
-    setReport(null);
-    setLoading(true);
+    setResult(null);
+    setError('');
+    setLoading(Boolean(query));
+    if (!query) return;
     try {
-      const res = await getSalesReport({
-        startUtc: periodRange.startUtc,
-        endUtc: periodRange.endUtc,
-        storeId: multiStore ? storeId || undefined : storeStatus.storeId,
-        groupBy,
-      });
-      if (request === reportRequest.current) setReport(res);
+      const res = await getSalesReport(query);
+      if (request === reportRequest.current) setResult({ query, report: res });
     } catch (err) {
-      onNotify(
-        err instanceof Error
-          ? err.message
-          : 'Error al consultar reporte de ventas',
-        true,
-      );
+      if (request !== reportRequest.current) return;
+      const message = typeof err === 'string' ? err : err instanceof Error ? err.message : 'Error al consultar reporte de ventas';
+      setError(message);
+      onNotify(message, true);
     } finally {
       if (request === reportRequest.current) setLoading(false);
     }
-  }, [periodRange, storeId, groupBy, onNotify, multiStore, storeStatus.storeId]);
+  }, [query, onNotify]);
 
   useEffect(() => {
     void loadReport();
+    return () => { ++reportRequest.current; };
   }, [loadReport]);
 
   async function handleExportCsv() {
-    if (!report || !periodRange) return;
+    if (!report || !periodRange || !query) return;
     setExporting(true);
     try {
-      const slug = periodRange?.slug ?? todayLocalIso();
-      const filenameHint = `ventas-${slug}-${groupBy}`;
       const result = await exportSalesReportCsv({
-        query: { startUtc: periodRange.startUtc, endUtc: periodRange.endUtc, storeId: multiStore ? storeId || undefined : storeStatus.storeId, groupBy },
-        filenameHint,
+        query,
+        expectedScope: { storeId: report.storeId, offlineFallback: report.offlineFallback },
+        filenameHint: `ventas-${periodRange.slug}-${groupBy}`,
       });
-      if (!result.savedPath && typeof URL.createObjectURL === 'function') {
-        const blob = new Blob([result.csvContent], {
-          type: 'text/csv;charset=utf-8;',
-        });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = result.filename;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        URL.revokeObjectURL(url);
-      }
+      downloadCsv(result);
       onNotify(
         result.savedPath
           ? `CSV exportado en ${result.savedPath}`
@@ -242,7 +228,7 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
       );
     } catch (err) {
       onNotify(
-        err instanceof Error ? err.message : 'Error al exportar CSV',
+        typeof err === 'string' ? err : err instanceof Error ? err.message : 'Error al exportar CSV',
         true,
       );
     } finally {
@@ -294,14 +280,14 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
               type="button"
               className="btn btn-primary"
               onClick={() => void handleExportCsv()}
-              disabled={!report || exporting}
+              disabled={!report || !query || exporting}
             >
               {exporting ? 'Exportando...' : 'Exportar CSV'}
             </button>
           </div>
         </div>
 
-        <div className="row" style={{ alignItems: 'flex-end', marginBottom: 10 }}>
+        <div className="row report-filters" style={{ alignItems: 'flex-end', marginBottom: 10 }}>
           {multiStore && <div className="field" style={{ minWidth: 200 }}>
             <label htmlFor="report-store-select">Sucursal</label>
             <select
@@ -355,15 +341,7 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
           )}
 
           {periodType === 'week' && (
-            <div className="field">
-              <label htmlFor="report-week-input">Semana</label>
-              <input
-                id="report-week-input"
-                type="week"
-                value={weekValue}
-                onChange={(e) => setWeekValue(e.target.value)}
-              />
-            </div>
+            <IsoWeekSelector {...weekDraft} onChange={(year, week) => setWeekDraft({ year, week })} />
           )}
 
           {periodType === 'month' && (
@@ -384,18 +362,12 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
               </div>
               <div className="field">
                 <label htmlFor="report-month-year-input">Año</label>
-                <input
+                <NumericInput
                   id="report-month-year-input"
-                  type="number"
-                  min={2000}
-                  max={2100}
-                  value={monthYearValue}
-                  onChange={(e) =>
-                    setMonthYearValue(
-                      Number.parseInt(e.target.value, 10) || now.getFullYear(),
-                    )
-                  }
-                  style={{ width: 90 }}
+                  kind="uint"
+                  value={monthYearInput}
+                  onValueChange={setMonthYearInput}
+                  style={{ width: '9ch' }}
                 />
               </div>
             </>
@@ -404,18 +376,12 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
           {periodType === 'year' && (
             <div className="field">
               <label htmlFor="report-year-input">Año</label>
-              <input
+              <NumericInput
                 id="report-year-input"
-                type="number"
-                min={2000}
-                max={2100}
-                value={yearValue}
-                onChange={(e) =>
-                  setYearValue(
-                    Number.parseInt(e.target.value, 10) || now.getFullYear(),
-                  )
-                }
-                style={{ width: 90 }}
+                kind="uint"
+                value={yearInput}
+                onValueChange={setYearInput}
+                style={{ width: '9ch' }}
               />
             </div>
           )}
@@ -427,6 +393,7 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
               value={groupBy}
               onChange={(e) => setGroupBy(e.target.value as SalesGroupBy)}
             >
+              <option value="by_sale">Por venta</option>
               <option value="category">Por categoría</option>
               <option value="product_color">Por producto y color</option>
               <option value="product_color_size">
@@ -437,6 +404,18 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
           </div>
         </div>
 
+        {yearInputError && (
+          <div className="notice-error" role="alert" style={{ marginBottom: 10 }}>
+            {yearInputError}
+          </div>
+        )}
+
+        {error && <div className="notice-error" role="alert">{error}
+          {!includeApprox && <button type="button" className="btn" onClick={() => setIncludeApprox(true)}>
+            Volver a incluir horas aproximadas
+          </button>}
+        </div>}
+        {report && <>
         <div className="kpi-strip" style={{ marginBottom: 10 }}>
           <div className="kpi-card">
             <div className="kpi-label">Piezas netas vendidas</div>
@@ -463,6 +442,14 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
           </div>
         </div>
 
+        <SalesHeatmap
+          report={report}
+          includeApprox={includeApprox}
+          onIncludeApproxChange={setIncludeApprox}
+          metric={metric}
+          onMetricChange={setMetric}
+        />
+        {activeGroupBy === 'by_sale' ? <IndividualSales report={report} /> :
         <div className="pos-table-wrap">
           <table className="pos-table">
             <thead>
@@ -567,8 +554,67 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
               )}
             </tbody>
           </table>
-        </div>
+        </div>}
+        </>}
       </div>
     </div>
   );
 };
+
+const sources = {
+  sale: 'Venta',
+  archive_sale: 'Venta histórica',
+  layaway_payoff: 'Liquidación de apartado',
+  exchange_adjustment: 'Ajuste por cambio',
+};
+const PAGE_SIZE = 100;
+
+function IndividualSales({ report }: { report: SalesReportResponseDto }) {
+  const [page, setPage] = useState(0);
+  const rows = report.individualSales;
+  const pages = Math.ceil(rows.length / PAGE_SIZE);
+  const start = page * PAGE_SIZE;
+  return <section aria-label="Transacciones individuales" className="individual-sales">
+    <div className="row">
+      <strong>{report.totalSaleTransactions} ventas · {rows.length} movimientos</strong>
+      <span>Hora local de esta caja ({report.resolvedTimezone})</span>
+      {pages > 1 && <nav aria-label="Páginas de ventas" className="row">
+        <button className="btn" disabled={!page} onClick={() => setPage(page - 1)}>Anterior</button>
+        <span aria-live="polite">Página {page + 1} de {pages}</span>
+        <button className="btn" disabled={page >= pages - 1} onClick={() => setPage(page + 1)}>Siguiente</button>
+        <span>El CSV incluye todas las páginas.</span>
+      </nav>}
+    </div>
+    <p>Los cambios ajustan las piezas y el importe netos sin sumar ventas.
+      Los apartados se cuentan al liquidarse.</p>
+    {report.approxTimestampCount > 0 && <p className="notice-warning">
+      {report.approxTimestampCount} movimientos con fecha u hora aproximada. En apartados históricos
+      la fecha puede corresponder a la migración.
+    </p>}
+    {report.missingTimestampCount > 0 && <p>Sin hora registrada ({report.missingTimestampCount})</p>}
+    {!rows.length ? <p role="status">Sin ventas ni ajustes en el periodo seleccionado.</p> :
+      <div className="pos-table-wrap" tabIndex={0} role="region" aria-label="Ventas y ajustes">
+        <table className="pos-table">
+          <thead><tr>
+            <th>Fecha y hora local</th><th>Sucursal</th><th>Tipo</th><th>Folio e ID</th>
+            <th className="num">Piezas netas</th><th className="num">Venta neta</th>
+          </tr></thead>
+          <tbody>{rows.slice(start, start + PAGE_SIZE).map(row =>
+            <tr key={row.txId}>
+              <td>
+                {row.occurredAtLocal ? <time dateTime={row.occurredAtLocal}>
+                  {row.occurredAtLocal.replace('T', ' ')}
+                </time> : 'Sin hora registrada'}
+                {row.timestampPrecision === 'archive_approx' && <strong> · Aprox.</strong>}
+              </td>
+              <td>{row.storeName}</td>
+              <td><span className="report-source">{sources[row.sourceType]}</span></td>
+              <td>{row.folio || 'Sin folio'}<span className="report-tx">{row.txId}</span></td>
+              <td className="num">{row.netQty}</td>
+              <td className="num">{formatCents(row.netRevenueCents)}</td>
+            </tr>
+          )}</tbody>
+        </table>
+      </div>}
+  </section>;
+}

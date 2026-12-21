@@ -94,6 +94,7 @@ pub fn build_router(state: AppState) -> Router {
             get(admin::list_stores).post(admin::upsert_store),
         )
         .route("/api/v1/admin/inventory", get(admin::get_inventory))
+        .route("/api/v1/admin/reports/inventory", get(admin::get_inventory_summary))
         .route(
             "/api/v1/admin/inventory/adjust",
             post(admin::adjust_inventory),

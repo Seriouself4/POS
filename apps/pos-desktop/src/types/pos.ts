@@ -26,6 +26,8 @@ export interface ProductStoreStockDto {
   stockQty: number;
   stockKnown?: boolean;
   apartadosQty: number;
+  reservedUnDeductedQty?: number;
+  availableQty?: number;
 }
 
 export interface LabelPrinterConfigDto {
@@ -88,6 +90,8 @@ export interface ProductStockDto {
   stockQty: number;
   stockKnown?: boolean;
   apartadosQty: number;
+  reservedUnDeductedQty?: number;
+  availableQty?: number;
 }
 
 export interface ProductUpsertInput {
@@ -114,6 +118,7 @@ export interface PaymentInput {
   method: PaymentMethod;
   amountCents: number;
   reference?: string | null;
+  tenderedCents?: number;
 }
 
 export interface CreateSaleInput {
@@ -216,6 +221,8 @@ export interface LayawayItemDto {
   barcode: string;
   qty: number;
   unitPriceCents: number;
+  sizeSnapshot?: string | null;
+  colorSnapshot?: string | null;
 }
 
 export interface LayawayDto {
@@ -231,6 +238,10 @@ export interface LayawayDto {
   paidCents: number;
   balanceCents: number;
   status: string;
+  closedReason?: string | null;
+  closedAt?: string | null;
+  closedByName?: string | null;
+  closedStockEffect?: string | null;
   items: LayawayItemDto[];
 }
 
@@ -241,6 +252,44 @@ export interface OpenLayawayInput {
   paymentMethod: PaymentMethod;
   cashierName: string;
   reference?: string | null;
+  payments?: PaymentInput[];
+}
+
+export interface LayawayPaymentRecordDto {
+  id: string;
+  layawayId: string;
+  batchId?: string | null;
+  method: string;
+  amountCents: number;
+  tenderedCents: number;
+  changeCents: number;
+  reference?: string | null;
+  cashierId?: string | null;
+  cashierName?: string | null;
+  paidAt: string;
+}
+
+export interface LayawayDetailDto {
+  layaway: LayawayDto;
+  stockAlreadyDeducted: boolean;
+  clientRecordDeleted: boolean;
+  missingItemsHistory: boolean;
+  missingVariantSnapshots: boolean;
+  payments: LayawayPaymentRecordDto[];
+}
+
+export interface ListLayawaysFilter {
+  statusFilter?: string;
+  query?: string;
+  dateFrom?: string;
+  dateTo?: string;
+}
+
+export interface RecordLayawayPaymentsInput {
+  layawayId: string;
+  mode: 'abono' | 'liquidation';
+  payments: PaymentInput[];
+  expectedBalanceCents?: number;
 }
 
 export interface CorteSummaryDto {
@@ -254,6 +303,15 @@ export interface CorteSummaryDto {
   layawayDepositsCents: number;
   exchangesNetCents: number;
   expectedDrawerCents: number;
+  combinedReceiptsCents?: number;
+  layawayCashCents?: number;
+  layawayCardCents?: number;
+  layawayTransferCents?: number;
+  layawayVoucherCents?: number;
+  totalCashCents?: number;
+  totalCardCents?: number;
+  totalTransferCents?: number;
+  totalVoucherCents?: number;
 }
 
 export interface CorteClosedDto {
@@ -271,6 +329,7 @@ export interface CartLine {
 }
 
 export type SalesGroupBy =
+  | 'by_sale'
   | 'category'
   | 'product_color'
   | 'product_color_size'
@@ -302,6 +361,84 @@ export interface SalesReportResponseDto {
   offlineFallback: boolean;
   offlineNotice: string | null;
   rows: SalesReportRowDto[];
+  individualSales: IndividualSaleRowDto[];
+  totalSaleTransactions: number;
+  approxTimestampCount: number;
+  missingTimestampCount: number;
+  resolvedTimezone: string;
+  heatmap: { cells: Array<{
+    weekday: number;
+    hour: number;
+    state: 'out_of_range' | 'zero' | 'active';
+    salesCount: number;
+    revenueCents: number;
+    unitsSold: number;
+    approxCount: number;
+  }> };
+}
+
+export interface IndividualSaleRowDto {
+  txId: string;
+  folio: string | null;
+  sourceType: 'sale' | 'archive_sale' | 'layaway_payoff' | 'exchange_adjustment';
+  storeId: string;
+  storeName: string;
+  occurredAtUtc: string | null;
+  occurredAtLocal: string | null;
+  localDate: string | null;
+  localTime: string | null;
+  localWeekday: number | null;
+  localHour: number | null;
+  timestampPrecision: 'exact' | 'archive_approx' | 'missing';
+  lineCount: number;
+  netQty: number;
+  netRevenueCents: number;
+}
+
+export type InventoryGroupBy = 'color_tela' | 'color' | 'estilo' | 'color_size' | 'estilo_color_size' | 'sku_detail';
+
+export interface InventorySummaryQuery {
+  storeId?: string;
+  groupBy: InventoryGroupBy;
+  colorTela?: string;
+  color?: string;
+  estilo?: string;
+  size?: string;
+  category?: string;
+  stockFilter?: 'all' | 'in_stock' | 'zero_stock' | 'low_stock';
+  search?: string;
+}
+
+export interface InventorySummaryTotals {
+  skuCount: number;
+  stockQty: number;
+  apartadosQty: number;
+  reservedUnDeductedQty: number;
+  availableQty: number;
+}
+
+export interface InventorySummaryItem extends Omit<InventorySummaryTotals, 'skuCount'> {
+  productId: string;
+  sku: string | null;
+  barcode: string;
+  name: string;
+  estilo: string;
+  category: string;
+  color: string;
+  colorTela: string;
+  size: string;
+  minStock: number;
+  storeId: string;
+  storeName: string;
+}
+
+export interface InventorySummaryDto {
+  storeId: string;
+  storeName: string;
+  offlineFallback: boolean;
+  groupBy: InventoryGroupBy;
+  totals: InventorySummaryTotals;
+  rows: Array<{ label: string; totals: InventorySummaryTotals; items: InventorySummaryItem[] }>;
 }
 
 export interface RestockQueueItemDto {
@@ -356,4 +493,38 @@ export interface PendingConflictDto {
   actorId?: string | null;
   eventType?: string | null;
   occurredAt?: string | null;
+}
+
+export type ProductCompletionMode =
+  | 'sale_search'
+  | 'barcode_or_name'
+  | 'description';
+
+export interface ProductCompletionResultDto {
+  items: ProductStockDto[];
+  totalMatches: number;
+  truncated: boolean;
+  exactBarcodeMatch: ProductStockDto | null;
+  commonPrefix: string | null;
+  uniqueProduct: boolean;
+}
+
+export interface FieldCompletionResultDto {
+  items: string[];
+  totalMatches: number;
+  truncated: boolean;
+  commonPrefix: string | null;
+}
+
+export interface CatalogParseVocabDto {
+  colors: string[];
+  sizes: string[];
+  models: string[];
+}
+
+export interface ClientCompletionResultDto {
+  items: ClientDto[];
+  totalMatches: number;
+  truncated: boolean;
+  commonPrefix: string | null;
 }

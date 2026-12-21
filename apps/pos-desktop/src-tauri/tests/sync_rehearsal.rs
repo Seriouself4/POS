@@ -110,6 +110,7 @@ async fn desktop_push_pull_ack_round_trip() {
                 method: "cash".into(),
                 amount_cents: 200,
                 reference: None,
+                tendered_cents: None,
             }],
             cashier_name: "fixture".into(),
             print_receipt: Some(false),
@@ -149,6 +150,7 @@ async fn desktop_push_pull_ack_round_trip() {
             payment_method: "card".into(),
             cashier_name: "fixture".into(),
             reference: Some("DEPOSIT".into()),
+            payments: None,
         },
     )
     .unwrap();
@@ -175,6 +177,7 @@ async fn desktop_push_pull_ack_round_trip() {
             payment_method: "card".into(),
             cashier_name: "fixture".into(),
             reference: Some("FULL".into()),
+            payments: None,
         },
     )
     .unwrap();
@@ -268,6 +271,7 @@ fn exchange_preview_and_completion_check_remaining_receipt_quantity() {
                 method: "cash".into(),
                 amount_cents: 200,
                 reference: None,
+                tendered_cents: None,
             }],
             cashier_name: "fixture".into(),
             print_receipt: Some(false),

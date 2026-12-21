@@ -90,6 +90,9 @@ pub struct StoreInventoryRow {
     pub store_id: Uuid,
     pub product_id: Uuid,
     pub quantity: i64,
+    pub apartados_qty: i64,
+    pub reserved_un_deducted_qty: i64,
+    pub available_qty: i64,
 }
 
 pub(super) fn restrict_stock(admin: &AdminPrincipal, target: Uuid) -> Result<(), AdminError> {
@@ -306,6 +309,26 @@ pub async fn adjust_inventory(
     }))
 }
 
+const INVENTORY_AVAILABILITY_SELECT: &str = "SELECT
+    si.store_id,
+    si.product_id,
+    si.quantity,
+    COALESCE(holds.apartados_qty, 0)::bigint AS apartados_qty,
+    COALESCE(holds.reserved_un_deducted_qty, 0)::bigint AS reserved_un_deducted_qty,
+    GREATEST(0, si.quantity - COALESCE(holds.reserved_un_deducted_qty, 0))::bigint AS available_qty
+FROM store_inventory si
+LEFT JOIN (
+    SELECT
+        l.store_id,
+        li.product_id,
+        SUM(li.quantity)::bigint AS apartados_qty,
+        SUM(CASE WHEN NOT l.stock_already_deducted THEN li.quantity ELSE 0 END)::bigint AS reserved_un_deducted_qty
+    FROM layaway_items li
+    JOIN layaways l ON l.id = li.layaway_id
+    WHERE l.status = 'open'
+    GROUP BY l.store_id, li.product_id
+) holds ON holds.store_id = si.store_id AND holds.product_id = si.product_id";
+
 pub async fn get_inventory(
     _admin: AdminPrincipal,
     State(state): State<AppState>,
@@ -322,17 +345,21 @@ pub async fn get_inventory(
         })
         .map(|s| s.store_id);
     let rows = match scope.or(query.store_id) {
-        Some(store_id) => sqlx::query(
-            "SELECT store_id, product_id, quantity FROM store_inventory WHERE store_id = $1 ORDER BY product_id ASC",
-        )
-        .bind(store_id)
-        .fetch_all(&state.pool)
-        .await,
-        None => sqlx::query(
-            "SELECT store_id, product_id, quantity FROM store_inventory ORDER BY store_id ASC, product_id ASC",
-        )
-        .fetch_all(&state.pool)
-        .await,
+        Some(store_id) => {
+            sqlx::query(&format!(
+                "{INVENTORY_AVAILABILITY_SELECT} WHERE si.store_id = $1 ORDER BY si.product_id ASC"
+            ))
+            .bind(store_id)
+            .fetch_all(&state.pool)
+            .await
+        }
+        None => {
+            sqlx::query(&format!(
+                "{INVENTORY_AVAILABILITY_SELECT} ORDER BY si.store_id ASC, si.product_id ASC"
+            ))
+            .fetch_all(&state.pool)
+            .await
+        }
     }
     .map_err(|e| AdminError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -348,9 +375,9 @@ pub async fn get_store_inventory(
     AxumPath(store_id): AxumPath<Uuid>,
 ) -> Result<Json<Vec<StoreInventoryRow>>, AdminError> {
     restrict_stock(&_admin, store_id)?;
-    let rows = sqlx::query(
-        "SELECT store_id, product_id, quantity FROM store_inventory WHERE store_id = $1 ORDER BY product_id ASC",
-    )
+    let rows = sqlx::query(&format!(
+        "{INVENTORY_AVAILABILITY_SELECT} WHERE si.store_id = $1 ORDER BY si.product_id ASC"
+    ))
     .bind(store_id)
     .fetch_all(&state.pool)
     .await
@@ -377,6 +404,20 @@ fn rows_to_inventory(
                 message: e.to_string(),
             })?,
             quantity: row.try_get("quantity").map_err(|e| AdminError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: e.to_string(),
+            })?,
+            apartados_qty: row.try_get("apartados_qty").map_err(|e| AdminError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: e.to_string(),
+            })?,
+            reserved_un_deducted_qty: row.try_get("reserved_un_deducted_qty").map_err(|e| {
+                AdminError {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message: e.to_string(),
+                }
+            })?,
+            available_qty: row.try_get("available_qty").map_err(|e| AdminError {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: e.to_string(),
             })?,
@@ -408,4 +449,102 @@ pub async fn trigger_backup(
         })?;
 
     Ok(Json(res))
+}
+
+pub async fn get_inventory_summary(
+    admin: AdminPrincipal,
+    State(state): State<AppState>,
+    Query(query): Query<pos_core::inventory_report::InventorySummaryQuery>,
+) -> Result<Json<pos_core::inventory_report::InventorySummaryResponse>, AdminError> {
+    use pos_core::inventory_report::{aggregate_inventory, InventoryItem};
+    let own = admin
+        .store
+        .as_ref()
+        .ok_or(AdminError {
+            status: StatusCode::FORBIDDEN,
+            message: "Sesión requerida".into(),
+        })?
+        .store_id;
+    let target = query
+        .store_id
+        .as_deref()
+        .map(str::parse::<Uuid>)
+        .transpose()
+        .map_err(|e| AdminError {
+            status: StatusCode::BAD_REQUEST,
+            message: e.to_string(),
+        })?
+        .unwrap_or(own);
+    restrict_stock(&admin, target)?;
+    let grant = if target == own {
+        "stock_local"
+    } else {
+        "stock_other"
+    };
+    if !admin.account.as_ref().is_some_and(|a| a.allows(grant)) {
+        return Err(AdminError {
+            status: StatusCode::FORBIDDEN,
+            message: "Sin acceso al inventario".into(),
+        });
+    }
+    let db_error = |e: sqlx::Error| AdminError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        message: e.to_string(),
+    };
+    let store_name: String = sqlx::query_scalar("SELECT name FROM stores WHERE id=$1")
+        .bind(target)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or(AdminError {
+            status: StatusCode::NOT_FOUND,
+            message: "Sucursal no encontrada".into(),
+        })?;
+    let rows = sqlx::query(
+        "SELECT p.id,p.sku,p.barcode,p.name,COALESCE(pg.name,'') estilo,COALESCE(d.name,'General') category,
+                COALESCE(p.color,'') color,COALESCE(p.size,'') size,COALESCE(si.quantity,0) stock_qty,
+                COALESCE(holds.apartados,0)::bigint apartados_qty,COALESCE(holds.reserved,0)::bigint reserved_qty,
+                COALESCE(si.min_stock,p.min_stock)::bigint min_stock
+         FROM products p
+         LEFT JOIN product_groups pg ON pg.id=p.group_id
+         LEFT JOIN departments d ON d.id=p.department_id AND d.deleted_at IS NULL
+         LEFT JOIN store_inventory si ON si.product_id=p.id AND si.store_id=$1
+         LEFT JOIN (
+             SELECT li.product_id,SUM(li.quantity) apartados,
+                    SUM(CASE WHEN NOT l.stock_already_deducted THEN li.quantity ELSE 0 END) reserved
+             FROM layaway_items li JOIN layaways l ON l.id=li.layaway_id
+             WHERE l.status='open' AND l.store_id=$1 GROUP BY li.product_id
+         ) holds ON holds.product_id=p.id
+         WHERE p.is_active"
+    ).bind(target).fetch_all(&state.pool).await.map_err(db_error)?;
+    let items = rows
+        .iter()
+        .map(|r| {
+            Ok(InventoryItem {
+                product_id: r.try_get::<Uuid, _>("id")?.to_string(),
+                sku: r.try_get("sku")?,
+                barcode: r.try_get("barcode")?,
+                name: r.try_get("name")?,
+                estilo: r.try_get("estilo")?,
+                category: r.try_get("category")?,
+                color: r.try_get("color")?,
+                size: r.try_get("size")?,
+                stock_qty: r.try_get("stock_qty")?,
+                apartados_qty: r.try_get("apartados_qty")?,
+                reserved_un_deducted_qty: r.try_get("reserved_qty")?,
+                min_stock: r.try_get("min_stock")?,
+                store_id: target.to_string(),
+                store_name: store_name.clone(),
+                ..Default::default()
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()
+        .map_err(db_error)?;
+    Ok(Json(aggregate_inventory(
+        items,
+        &query,
+        target.to_string(),
+        store_name,
+        false,
+    )))
 }

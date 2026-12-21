@@ -2,6 +2,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
+use crate::commands::{MAX_MONEY_CENTS, MAX_QTY};
 use crate::db::{
     active_store_id, enqueue_outbox, ensure_default_cashier, next_folio, verify_supervisor_pin_db,
     AppState, CompleteExchangeInput, ExchangeItemInput, ExchangePinVerifyDto, ExchangePreviewDto,
@@ -27,8 +28,10 @@ fn price_items(
 ) -> Result<Vec<(String, i64, i64)>, String> {
     let mut quantities = std::collections::BTreeMap::<String, i64>::new();
     for item in items {
-        if item.qty <= 0 {
-            return Err("Exchange item quantity must be positive".into());
+        if item.qty <= 0 || item.qty > MAX_QTY {
+            return Err(format!(
+                "Exchange item quantity must be between 1 and {MAX_QTY}"
+            ));
         }
         let qty = quantities.entry(item.product_id.clone()).or_default();
         *qty = qty.checked_add(item.qty).ok_or("Invalid quantity")?;
@@ -59,6 +62,11 @@ fn price_items(
                 .map_err(|e| e.to_string())?;
             for row in rows {
                 let (price, remaining) = row.map_err(|e| e.to_string())?;
+                if !(0..=MAX_MONEY_CENTS).contains(&price) {
+                    return Err(format!(
+                        "Unit price must be between 0 and {MAX_MONEY_CENTS} cents"
+                    ));
+                }
                 let take = qty.min(remaining.max(0));
                 if take > 0 {
                     priced.push((product_id.clone(), take, price));
@@ -69,13 +77,18 @@ fn price_items(
                 return Err("Returned quantity exceeds remaining quantity on the ticket".into());
             }
         } else {
-            let unit_price = conn
+            let unit_price: i64 = conn
                 .query_row(
                     "SELECT price_cents FROM products WHERE id=?1",
                     params![product_id],
                     |r| r.get(0),
                 )
                 .map_err(|_| format!("Product '{}' not found", product_id))?;
+            if !(0..=MAX_MONEY_CENTS).contains(&unit_price) {
+                return Err(format!(
+                    "Unit price must be between 0 and {MAX_MONEY_CENTS} cents"
+                ));
+            }
             priced.push((product_id, qty, unit_price));
         }
     }
@@ -187,7 +200,17 @@ pub fn complete_exchange_headless(
     )?)?;
     let net_due_cents = (replacement_total_cents - return_credit_cents).max(0);
 
-    let extra_paid: i64 = input.extra_payments.iter().map(|p| p.amount_cents).sum();
+    let mut extra_paid: i64 = 0;
+    for p in &input.extra_payments {
+        if !(1..=MAX_MONEY_CENTS).contains(&p.amount_cents) {
+            return Err(format!(
+                "Extra payment amount must be between 1 and {MAX_MONEY_CENTS} cents"
+            ));
+        }
+        extra_paid = extra_paid
+            .checked_add(p.amount_cents)
+            .ok_or_else(|| "Extra payment total overflow".to_string())?;
+    }
     if extra_paid < net_due_cents {
         return Err(format!(
             "Insufficient extra payment: paid {extra_paid} < net_due {net_due_cents}"
@@ -215,6 +238,33 @@ pub fn complete_exchange_headless(
     let cashier_id = ensure_default_cashier(&tx, cashier_name, &store_id)?;
 
     if !input.replacement_items.is_empty() {
+        let mut requested_by_product = std::collections::BTreeMap::<String, i64>::new();
+        for item in &input.replacement_items {
+            let acc = requested_by_product
+                .entry(item.product_id.clone())
+                .or_default();
+            *acc = acc
+                .checked_add(item.qty)
+                .ok_or_else(|| "Replacement item quantity overflow".to_string())?;
+        }
+        for (product_id, needed_qty) in &requested_by_product {
+            let product_name: String = tx
+                .query_row(
+                    "SELECT name FROM products WHERE id = ?1",
+                    params![product_id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| format!("Product '{product_id}' not found"))?;
+            let available_qty =
+                crate::commands::catalog::query_available_qty(&tx, &store_id, product_id)?;
+            if available_qty < *needed_qty {
+                return Err(format!(
+                    "Insufficient replacement stock for '{}': available={available_qty}, requested={needed_qty}",
+                    product_name
+                ));
+            }
+        }
+
         let new_tid = format!("sale-{}", Uuid::new_v4());
         let new_folio = next_folio(&tx, "CMB", "sales_tickets", "ticket_number")?;
         tx.execute(
@@ -268,6 +318,9 @@ pub fn complete_exchange_headless(
             )
             .map_err(|e| e.to_string())?;
 
+            let line_total_cents = unit_price
+                .checked_mul(item.qty)
+                .ok_or_else(|| "Exchange replacement line total overflow".to_string())?;
             let line_id = format!("sitem-{}", Uuid::new_v4());
             tx.execute(
                 "INSERT INTO sales_ticket_items (
@@ -282,7 +335,7 @@ pub fn complete_exchange_headless(
                     product_name,
                     item.qty,
                     unit_price,
-                    unit_price * item.qty
+                    line_total_cents
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -321,9 +374,6 @@ pub fn complete_exchange_headless(
             }
         }
         for p in &input.extra_payments {
-            if p.amount_cents <= 0 {
-                continue;
-            }
             let method = normalize_payment_method(&p.method)?;
             let ref_trimmed = p
                 .reference
@@ -391,7 +441,9 @@ pub fn complete_exchange_headless(
             )
             .map_err(|_| format!("Product '{}' not found", product_id))?;
 
-        let line_total_cents = unit_price * qty;
+        let line_total_cents = unit_price
+            .checked_mul(qty)
+            .ok_or_else(|| "Exchange returned line total overflow".to_string())?;
         let ret_id = format!("exret-{}", Uuid::new_v4());
         tx.execute(
             "INSERT INTO exchange_returned_items (

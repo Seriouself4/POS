@@ -1,4 +1,5 @@
 import type { PaymentMethod } from '../types/pos';
+import { isAllowedNumericDraft, parseMoneyCents } from './numeric';
 
 export function formatCents(cents: number): string {
   const negative = cents < 0;
@@ -7,6 +8,43 @@ export function formatCents(cents: number): string {
   const rem = abs % 100;
   const formattedPesos = pesos.toLocaleString('es-MX');
   return `${negative ? '-' : ''}$${formattedPesos}.${String(rem).padStart(2, '0')}`;
+}
+
+export function parseStrictPesosToCents(raw: string): number | null {
+  const res = parseMoneyCents(raw);
+  if (!res.ok || !Number.isFinite(res.value)) {
+    return null;
+  }
+  return res.value;
+}
+
+export function validateMoneyInputChange(nextRaw: string): boolean {
+  return isAllowedNumericDraft(nextRaw, 'money');
+}
+
+export function handleMoneyPasteOrDrop(
+  event: {
+    clipboardData?: { getData: (format: string) => string } | null;
+    dataTransfer?: { getData: (format: string) => string } | null;
+    preventDefault: () => void;
+  },
+  currentValue: string,
+  selectionStart: number | null,
+  selectionEnd: number | null,
+): string | null {
+  const inserted =
+    event.clipboardData?.getData('text') ??
+    event.dataTransfer?.getData('text') ??
+    '';
+  const start = selectionStart ?? currentValue.length;
+  const end = selectionEnd ?? start;
+  const candidate =
+    currentValue.slice(0, start) + inserted + currentValue.slice(end);
+  if (!isAllowedNumericDraft(candidate, 'money')) {
+    event.preventDefault();
+    return null;
+  }
+  return candidate;
 }
 
 export function parsePesosToCents(raw: string): number {

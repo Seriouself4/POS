@@ -1,28 +1,51 @@
-import { actions } from '../lib/actions';
 import { useCan } from '../lib/session';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   adjustInventory,
+  completeCatalogField,
+  completeProducts,
   generateProductBarcode,
+  getCatalogParseVocab,
   listProductStoreInventories,
+  onCatalogUpdated,
   printProductLabel,
-  searchProducts,
   upsertProduct,
 } from '../lib/ipc';
 import { MAX_LABEL_TEXT_CHARS } from '../lib/barcodeSvg';
-import { formatCents, parsePesosToCents } from '../lib/format';
+import { parseProductDescription } from '../lib/descriptionParser';
+import { formatCents } from '../lib/format';
+import {
+  MAX_DELTA,
+  MAX_MONEY_CENTS,
+  numericErrorMessage,
+  parseMoneyCents,
+  parseSint,
+  parseUint,
+} from '../lib/numeric';
+import { useTabCompletion } from '../hooks/useTabCompletion';
 import { BarcodeLabelPreview } from './BarcodeLabelPreview';
+import { CompletionList, completionOptionId } from './CompletionList';
+import { NumericInput } from './NumericInput';
 import type {
+  CatalogParseVocabDto,
   ProductStockDto,
   ProductStoreStockDto,
   ProductUpsertInput,
   StoreStatusDto,
 } from '../types/pos';
 
+type FieldProvenance = 'default' | 'inferred' | 'manual' | 'loaded';
+
 interface CatalogViewProps {
   storeStatus: StoreStatusDto | null;
   onNotify: (text: string, isError?: boolean) => void;
 }
+
+const EMPTY_VOCAB: CatalogParseVocabDto = {
+  colors: [],
+  sizes: [],
+  models: [],
+};
 
 const EMPTY_FORM: {
   id: string | null;
@@ -41,8 +64,8 @@ const EMPTY_FORM: {
   name: '',
   labelText: '',
   category: 'Ropa',
-  size: 'M',
-  color: 'Negro',
+  size: '',
+  color: '',
   pricePesos: '0.00',
   costPesos: '0.00',
   active: true,
@@ -55,8 +78,6 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [form, setForm] = useState(EMPTY_FORM);
   const [loadedProduct, setLoadedProduct] = useState<ProductStockDto | null>(null);
   const [storeInventories, setStoreInventories] = useState<ProductStoreStockDto[]>([]);
-  const [barcodeSuggestions, setBarcodeSuggestions] = useState<ProductStockDto[]>([]);
-  const [nameSuggestions, setNameSuggestions] = useState<ProductStockDto[]>([]);
   const [saving, setSaving] = useState(false);
   const [storeDeltas, setStoreDeltas] = useState<Record<string, string>>({});
   const [adjustingStoreId, setAdjustingStoreId] = useState<string | null>(null);
@@ -68,10 +89,113 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     isError: boolean;
   } | null>(null);
 
-  const lookupSeqRef = useRef(0);
   const loadedProductIdRef = useRef<string | null>(null);
-  const selectingSuggestionRef = useRef(false);
+  const parseVocabRef = useRef<CatalogParseVocabDto>(EMPTY_VOCAB);
+  const vocabSeqRef = useRef(0);
+  const sizeProvRef = useRef<FieldProvenance>('default');
+  const colorProvRef = useRef<FieldProvenance>('default');
+  const formNameRef = useRef('');
+  const formIdRef = useRef<string | null>(null);
+  formNameRef.current = form.name;
+  formIdRef.current = form.id;
+
   const canEdit = can('catalog');
+
+  const applyParsedDescription = useCallback(
+    (description: string, vocab: CatalogParseVocabDto) => {
+      if (!canEdit || formIdRef.current) return;
+      const parsed = parseProductDescription(description, vocab);
+      setForm((prev) => {
+        let nextSize = prev.size;
+        let nextColor = prev.color;
+
+        if (sizeProvRef.current === 'default' || sizeProvRef.current === 'inferred') {
+          if (parsed.size !== null) {
+            nextSize = parsed.size;
+            sizeProvRef.current = 'inferred';
+          } else if (sizeProvRef.current === 'inferred') {
+            nextSize = '';
+            sizeProvRef.current = 'default';
+          }
+        }
+
+        if (colorProvRef.current === 'default' || colorProvRef.current === 'inferred') {
+          if (parsed.color !== null) {
+            nextColor = parsed.color;
+            colorProvRef.current = 'inferred';
+          } else if (colorProvRef.current === 'inferred') {
+            nextColor = '';
+            colorProvRef.current = 'default';
+          }
+        }
+
+        if (nextSize === prev.size && nextColor === prev.color) {
+          return prev;
+        }
+        return { ...prev, size: nextSize, color: nextColor };
+      });
+    },
+    [canEdit],
+  );
+
+  const refreshParseVocab = useCallback(async () => {
+    const seq = ++vocabSeqRef.current;
+    try {
+      const vocab = await getCatalogParseVocab();
+      if (seq !== vocabSeqRef.current) return;
+      parseVocabRef.current = vocab;
+      if (formNameRef.current.trim() && !formIdRef.current) {
+        applyParsedDescription(formNameRef.current, vocab);
+      }
+    } catch {
+      // Ignore vocabulary refresh errors (e.g., offline/restricted permissions)
+    }
+  }, [applyParsedDescription]);
+
+  // Refresh vocab on mount and window focus
+  useEffect(() => {
+    void refreshParseVocab();
+    const handleWindowFocus = () => {
+      void refreshParseVocab();
+    };
+    window.addEventListener('focus', handleWindowFocus);
+    return () => {
+      window.removeEventListener('focus', handleWindowFocus);
+    };
+  }, [refreshParseVocab]);
+
+  // Refresh vocab on manual sync updates
+  const lastSyncAt = storeStatus?.lastSyncAt ?? null;
+  const prevSyncAtRef = useRef<string | null>(lastSyncAt);
+  useEffect(() => {
+    if (lastSyncAt && lastSyncAt !== prevSyncAtRef.current) {
+      prevSyncAtRef.current = lastSyncAt;
+      void refreshParseVocab();
+    } else {
+      prevSyncAtRef.current = lastSyncAt;
+    }
+  }, [lastSyncAt, refreshParseVocab]);
+
+  // Refresh vocab on catalog:updated events from sync worker
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void onCatalogUpdated(() => {
+      if (!cancelled) {
+        void refreshParseVocab();
+      }
+    }).then((fn) => {
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [refreshParseVocab]);
 
   async function loadStoreStocks(productId: string) {
     if (!can("stock_local") && !can("stock_other")) return;
@@ -92,6 +216,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   async function selectExistingProduct(p: ProductStockDto) {
     if (loadedProductIdRef.current === p.id) return;
     loadedProductIdRef.current = p.id;
+    sizeProvRef.current = 'loaded';
+    colorProvRef.current = 'loaded';
     setStoreInventories([]);
     setLoadedProduct(p);
     setForm({
@@ -106,93 +232,90 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       costPesos: (p.costCents / 100).toFixed(2),
       active: p.active,
     });
-    setBarcodeSuggestions([]);
-    setNameSuggestions([]);
     setLabelFeedback(null);
     onNotify('Prenda existente encontrada — modo actualización');
     await loadStoreStocks(p.id);
   }
 
   function handleReset() {
-    lookupSeqRef.current += 1;
     loadedProductIdRef.current = null;
-    selectingSuggestionRef.current = false;
+    sizeProvRef.current = 'default';
+    colorProvRef.current = 'default';
     setForm(EMPTY_FORM);
     setLoadedProduct(null);
     setStoreInventories([]);
-    setBarcodeSuggestions([]);
-    setNameSuggestions([]);
     setStoreDeltas({});
     setCopiesInput('1');
     setLabelFeedback(null);
   }
 
-  async function runSuggestions(
-    query: string,
-    target: 'barcode' | 'name',
-  ) {
-    const trimmed = query.trim();
-    if (!trimmed || form.id) {
-      if (target === 'barcode') setBarcodeSuggestions([]);
-      else setNameSuggestions([]);
-      return;
-    }
-    const seq = ++lookupSeqRef.current;
-    try {
-      const matches = await searchProducts({ query: trimmed, limit: 8 });
-      if (seq !== lookupSeqRef.current) return;
-      if (target === 'barcode') setBarcodeSuggestions(matches);
-      else setNameSuggestions(matches);
-    } catch {
-      // ignore live suggestion errors
-    }
-  }
+  const nonPriceDisabled = !canEdit && Boolean(form.id);
+  const metadataDisabled = !canEdit;
 
-  async function handleBarcodeBlur() {
-    setTimeout(() => setBarcodeSuggestions([]), 150);
-    if (
-      selectingSuggestionRef.current ||
-      loadedProductIdRef.current ||
-      form.id ||
-      !form.barcode.trim()
-    ) {
-      return;
-    }
-    const code = form.barcode.trim();
-    try {
-      const matches = await searchProducts({ query: form.barcode.trim(), limit: 10 });
-      if (selectingSuggestionRef.current || loadedProductIdRef.current) return;
-      const exact = matches.find((p) => p.barcode === code);
-      if (exact) {
-        await selectExistingProduct(exact);
-      }
-    } catch {
-      // ignore blur lookup failure
-    }
-  }
+  const barcodeCompletion = useTabCompletion<ProductStockDto>({
+    query: form.barcode,
+    enabled: !nonPriceDisabled && !form.id,
+    isBarcodeField: true,
+    fetchSuggestions: (query) => completeProducts(query, 'barcode_or_name'),
+    getCanonicalText: (item) => item.barcode,
+    onFillText: (text) => setForm((prev) => ({ ...prev, barcode: text })),
+    onSelect: (item) => {
+      void selectExistingProduct(item);
+    },
+  });
 
-  async function handleNameBlur() {
-    setTimeout(() => setNameSuggestions([]), 150);
-    if (
-      selectingSuggestionRef.current ||
-      loadedProductIdRef.current ||
-      form.id ||
-      !form.name.trim()
-    ) {
-      return;
-    }
-    const nameLower = form.name.trim().toLowerCase();
-    try {
-      const matches = await searchProducts({ query: form.name.trim(), limit: 10 });
-      if (selectingSuggestionRef.current || loadedProductIdRef.current) return;
-      const exact = matches.find((p) => p.name.toLowerCase() === nameLower);
-      if (exact) {
-        await selectExistingProduct(exact);
-      }
-    } catch {
-      // ignore blur lookup failure
-    }
-  }
+  const nameCompletion = useTabCompletion<ProductStockDto>({
+    query: form.name,
+    enabled: !nonPriceDisabled && !form.id,
+    fetchSuggestions: (query) => completeProducts(query, 'description'),
+    getCanonicalText: (item) => item.name,
+    onFillText: (text) => {
+      setForm((prev) => ({ ...prev, name: text }));
+      applyParsedDescription(text, parseVocabRef.current);
+    },
+    onSelect: (item) => {
+      void selectExistingProduct(item);
+    },
+  });
+
+  const categoryCompletion = useTabCompletion<string>({
+    query: form.category,
+    enabled: !metadataDisabled,
+    fetchSuggestions: (query) => completeCatalogField('category', query),
+    getCanonicalText: (item) => item,
+    onFillText: (text) => setForm((prev) => ({ ...prev, category: text })),
+    onSelect: (item) => setForm((prev) => ({ ...prev, category: item })),
+  });
+
+  const sizeCompletion = useTabCompletion<string>({
+    query: form.size,
+    enabled: !metadataDisabled,
+    fetchSuggestions: (query) => completeCatalogField('size', query),
+    getCanonicalText: (item) => item,
+    onFillText: (text) => {
+      sizeProvRef.current = 'manual';
+      setForm((prev) => ({ ...prev, size: text }));
+    },
+    onSelect: (item) => {
+      sizeProvRef.current = 'manual';
+      setForm((prev) => ({ ...prev, size: item }));
+    },
+  });
+
+  const colorCompletion = useTabCompletion<string>({
+    query: form.color,
+    enabled: !metadataDisabled,
+    fetchSuggestions: (query) => completeCatalogField('color', query),
+    getCanonicalText: (item) => item,
+    onFillText: (text) => {
+      colorProvRef.current = 'manual';
+      setForm((prev) => ({ ...prev, color: text }));
+    },
+    onSelect: (item) => {
+      colorProvRef.current = 'manual';
+      setForm((prev) => ({ ...prev, color: item }));
+    },
+  });
 
   useEffect(() => {
     if (loadedProduct?.id) {
@@ -214,6 +337,38 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       onNotify('Código de barras y descripción son obligatorios.', true);
       return;
     }
+    const parsedPrice = parseMoneyCents(form.pricePesos, {
+      allowZero: true,
+      minCents: 0,
+      maxCents: MAX_MONEY_CENTS,
+    });
+    if (!parsedPrice.ok) {
+      onNotify(
+        numericErrorMessage(
+          parsedPrice.reason,
+          'Precio de venta',
+          '$0.00–$9,999,999.99',
+        ),
+        true,
+      );
+      return;
+    }
+    const parsedCost = parseMoneyCents(form.costPesos, {
+      allowZero: true,
+      minCents: 0,
+      maxCents: MAX_MONEY_CENTS,
+    });
+    if (!parsedCost.ok) {
+      onNotify(
+        numericErrorMessage(
+          parsedCost.reason,
+          'Costo',
+          '$0.00–$9,999,999.99',
+        ),
+        true,
+      );
+      return;
+    }
     setSaving(true);
     try {
       const input: ProductUpsertInput = {
@@ -225,12 +380,14 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         category: form.category.trim() || 'General',
         size: form.size.trim(),
         color: form.color.trim(),
-        priceCents: parsePesosToCents(form.pricePesos),
-        costCents: parsePesosToCents(form.costPesos),
+        priceCents: parsedPrice.value,
+        costCents: parsedCost.value,
         active: form.active,
       };
       const saved = await upsertProduct({ input });
       loadedProductIdRef.current = saved.id;
+      sizeProvRef.current = 'loaded';
+      colorProvRef.current = 'loaded';
       setLoadedProduct(saved);
       setForm({
         id: saved.id,
@@ -251,6 +408,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             : `Precio actualizado para "${saved.name}".`
           : `Prenda "${saved.name}" guardada.`,
       );
+      void refreshParseVocab();
       await loadStoreStocks(saved.id);
     } catch (err) {
       onNotify(
@@ -265,11 +423,23 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   async function handleStoreAdjust(storeStock: ProductStoreStockDto) {
     if (!can('adjustments') || !form.id) return;
     const raw = storeDeltas[storeStock.storeId] ?? '';
-    const parsedDelta = parseInt(raw, 10);
-    if (!Number.isFinite(parsedDelta) || parsedDelta === 0) {
-      onNotify('Ingresa una cantidad de ajuste distinta de 0.', true);
+    const parsedDeltaRes = parseSint(raw, {
+      allowZero: false,
+      min: -MAX_DELTA,
+      max: MAX_DELTA,
+    });
+    if (!parsedDeltaRes.ok) {
+      onNotify(
+        numericErrorMessage(
+          parsedDeltaRes.reason,
+          'Cantidad de ajuste',
+          `-${MAX_DELTA}–${MAX_DELTA}, ≠ 0`,
+        ),
+        true,
+      );
       return;
     }
+    const parsedDelta = parsedDeltaRes.value;
     setAdjustingStoreId(storeStock.storeId);
     try {
       await adjustInventory({
@@ -291,13 +461,6 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     } finally {
       setAdjustingStoreId(null);
     }
-  }
-
-  function clampCopies(raw: string): number {
-    const parsed = Math.round(Number(raw));
-    if (!Number.isFinite(parsed) || parsed < 1) return 1;
-    if (parsed > 100) return 100;
-    return parsed;
   }
 
   async function handleGenerateBarcode() {
@@ -329,8 +492,18 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       onNotify(msg, true);
       return;
     }
-    const copies = clampCopies(copiesInput);
-    setCopiesInput(String(copies));
+    const parsedCopies = parseUint(copiesInput, {
+      allowZero: false,
+      min: 1,
+      max: 100,
+    });
+    if (!parsedCopies.ok) {
+      const msg = numericErrorMessage(parsedCopies.reason, 'Copias', '1–100');
+      setLabelFeedback({ text: msg, isError: true });
+      onNotify(msg, true);
+      return;
+    }
+    const copies = parsedCopies.value;
     setPrintingLabel(true);
     setLabelFeedback(null);
     try {
@@ -351,18 +524,25 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     }
   }
 
-  let previewPriceCents = 0;
-  try {
-    previewPriceCents = parsePesosToCents(form.pricePesos);
-  } catch {
-    previewPriceCents = 0;
-  }
+  const previewPriceParsed = parseMoneyCents(form.pricePesos, {
+    allowZero: true,
+    minCents: 0,
+    maxCents: MAX_MONEY_CENTS,
+  });
+  const previewPriceCents = previewPriceParsed.ok ? previewPriceParsed.value : 0;
 
   const labelPrinterName =
     storeStatus?.labelPrinter?.labelPrinterName?.trim() || '';
 
-  const nonPriceDisabled = !canEdit && Boolean(form.id);
-  const metadataDisabled = !canEdit;
+  const heading = form.id
+    ? canEdit
+      ? 'Actualizar Prenda / Modificar producto'
+      : can('prices')
+        ? 'Actualizar Precio / Modificar producto'
+        : 'Consultar Prenda / Modificar producto'
+    : !canEdit
+      ? 'Buscar Prenda / Modificar producto'
+      : 'Nueva Prenda / Modificar producto';
 
   const submitLabel = saving
     ? 'Guardando...'
@@ -383,13 +563,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       <div className="catalog-layout-grid">
       <div className="panel">
         <div className="panel-header">
-          <h2>
-            {form.id
-              ? canEdit
-                ? `Actualizar Prenda (${actions.F3})`
-                : `Actualizar Precio (${actions.F3})`
-              : !canEdit ? `Buscar Prenda (${actions.F3})` : `Nueva Prenda (${actions.F3})`}
-          </h2>
+          <h2>{heading}</h2>
           <button type="button" className="btn" onClick={handleReset}>
             {canEdit ? 'Limpiar / Nueva Prenda' : 'Buscar otra prenda'}
           </button>
@@ -399,186 +573,272 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           onSubmit={handleSave}
           style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
         >
-          <div className="grid-2">
-            <div className="field" style={{ position: 'relative' }}>
-              <label htmlFor="prod-barcode">Código de barras *</label>
+          <div className="field">
+            <label htmlFor="prod-barcode">Código o nombre de producto</label>
+            <div className="completion-anchor">
               <input
                 id="prod-barcode"
                 type="text"
+                role="combobox"
+                aria-expanded={barcodeCompletion.isOpen}
+                aria-controls="comp-prod-barcode"
+                aria-autocomplete="list"
+                aria-activedescendant={
+                  barcodeCompletion.isOpen && barcodeCompletion.highlightedIdx >= 0
+                    ? completionOptionId('comp-prod-barcode', barcodeCompletion.highlightedIdx)
+                    : undefined
+                }
                 value={form.barcode}
                 onChange={(e) => {
                   const val = e.target.value;
                   setForm((prev) => ({ ...prev, barcode: val }));
-                  void runSuggestions(val, 'barcode');
                 }}
-                onBlur={() => void handleBarcodeBlur()}
+                onKeyDown={barcodeCompletion.onKeyDown}
+                onFocus={() => void refreshParseVocab()}
+                onBlur={barcodeCompletion.onBlur}
                 disabled={nonPriceDisabled}
                 required
+                placeholder="Escanea código o escribe nombre (Tab completa)"
                 autoComplete="off"
+                style={{ width: '100%' }}
               />
-              {barcodeSuggestions.length > 0 && (
-                <div
-                  className="panel"
-                  style={{
-                    position: 'absolute',
-                    top: '100%',
-                    left: 0,
-                    right: 0,
-                    zIndex: 20,
-                    padding: 4,
-                    maxHeight: 200,
-                    overflowY: 'auto',
-                  }}
-                >
-                  {barcodeSuggestions.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      className="btn"
-                      style={{
-                        width: '100%',
-                        justifyContent: 'space-between',
-                        textAlign: 'left',
-                        marginBottom: 2,
-                      }}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        selectingSuggestionRef.current = true;
-                        void selectExistingProduct(p).finally(() => {
-                          selectingSuggestionRef.current = false;
-                        });
-                      }}
-                    >
-                      <span>
-                        <strong>{p.barcode}</strong> — {p.name}
-                      </span>
-                      <span>{formatCents(p.priceCents)}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
+              <CompletionList<ProductStockDto>
+                id="comp-prod-barcode"
+                ariaLabel="Sugerencias de código o producto"
+                items={barcodeCompletion.items}
+                totalMatches={barcodeCompletion.totalMatches}
+                truncated={barcodeCompletion.truncated}
+                isOpen={barcodeCompletion.isOpen}
+                highlightedIdx={barcodeCompletion.highlightedIdx}
+                onHighlight={barcodeCompletion.setHighlightedIdx}
+                onSelect={barcodeCompletion.selectItem}
+                getKey={(p) => p.id}
+                renderItem={(p) => (
+                  <>
+                    <span className="completion-main">
+                      {p.barcode} — {p.name}
+                    </span>
+                    <span className="completion-meta">
+                      {formatCents(p.priceCents)}
+                    </span>
+                  </>
+                )}
+              />
             </div>
+          </div>
 
-            <div className="field" style={{ position: 'relative' }}>
-              <label htmlFor="prod-name">Descripción de la prenda *</label>
+          <div className="field">
+            <label htmlFor="prod-name">Descripción de la prenda</label>
+            <div className="completion-anchor">
               <input
                 id="prod-name"
                 type="text"
+                role="combobox"
+                aria-expanded={nameCompletion.isOpen}
+                aria-controls="comp-prod-name"
+                aria-autocomplete="list"
+                aria-activedescendant={
+                  nameCompletion.isOpen && nameCompletion.highlightedIdx >= 0
+                    ? completionOptionId('comp-prod-name', nameCompletion.highlightedIdx)
+                    : undefined
+                }
                 value={form.name}
                 onChange={(e) => {
                   const val = e.target.value;
                   setForm((prev) => ({ ...prev, name: val }));
-                  void runSuggestions(val, 'name');
+                  applyParsedDescription(val, parseVocabRef.current);
                 }}
-                onBlur={() => void handleNameBlur()}
+                onKeyDown={nameCompletion.onKeyDown}
+                onFocus={() => void refreshParseVocab()}
+                onBlur={nameCompletion.onBlur}
                 disabled={nonPriceDisabled}
                 required
+                placeholder="Ej. Pantalón vaquero bleach 36"
                 autoComplete="off"
+                style={{ width: '100%' }}
               />
-              {nameSuggestions.length > 0 && (
-                <div
-                  className="panel"
-                  style={{
-                    position: 'absolute',
-                    top: '100%',
-                    left: 0,
-                    right: 0,
-                    zIndex: 20,
-                    padding: 4,
-                    maxHeight: 200,
-                    overflowY: 'auto',
-                  }}
-                >
-                  {nameSuggestions.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      className="btn"
-                      style={{
-                        width: '100%',
-                        justifyContent: 'space-between',
-                        textAlign: 'left',
-                        marginBottom: 2,
-                      }}
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        selectingSuggestionRef.current = true;
-                        void selectExistingProduct(p).finally(() => {
-                          selectingSuggestionRef.current = false;
-                        });
-                      }}
-                    >
-                      <span>
-                        <strong>{p.name}</strong> ({p.barcode})
-                      </span>
-                      <span>{formatCents(p.priceCents)}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
+              <CompletionList<ProductStockDto>
+                id="comp-prod-name"
+                ariaLabel="Sugerencias de descripción"
+                items={nameCompletion.items}
+                totalMatches={nameCompletion.totalMatches}
+                truncated={nameCompletion.truncated}
+                isOpen={nameCompletion.isOpen}
+                highlightedIdx={nameCompletion.highlightedIdx}
+                onHighlight={nameCompletion.setHighlightedIdx}
+                onSelect={nameCompletion.selectItem}
+                getKey={(p) => p.id}
+                renderItem={(p) => (
+                  <>
+                    <span className="completion-main">
+                      {p.name} ({p.barcode})
+                    </span>
+                    <span className="completion-meta">
+                      {formatCents(p.priceCents)}
+                    </span>
+                  </>
+                )}
+              />
             </div>
           </div>
 
-          <div className="grid-3">
-            <div className="field">
-              <label htmlFor="prod-category">Categoría</label>
+          <div className="field">
+            <label htmlFor="prod-category">Categoría</label>
+            <div className="completion-anchor">
               <input
                 id="prod-category"
                 type="text"
+                role="combobox"
+                aria-expanded={categoryCompletion.isOpen}
+                aria-controls="comp-prod-category"
+                aria-autocomplete="list"
+                aria-activedescendant={
+                  categoryCompletion.isOpen && categoryCompletion.highlightedIdx >= 0
+                    ? completionOptionId('comp-prod-category', categoryCompletion.highlightedIdx)
+                    : undefined
+                }
                 value={form.category}
                 onChange={(e) =>
                   setForm((prev) => ({ ...prev, category: e.target.value }))
                 }
+                onKeyDown={categoryCompletion.onKeyDown}
+                onBlur={categoryCompletion.onBlur}
                 disabled={metadataDisabled}
+                placeholder="Ej. Ropa, Pantalón, Camisa"
+                autoComplete="off"
+                style={{ width: '100%' }}
               />
-            </div>
-            <div className="field">
-              <label htmlFor="prod-size">Talla</label>
-              <input
-                id="prod-size"
-                type="text"
-                value={form.size}
-                onChange={(e) =>
-                  setForm((prev) => ({ ...prev, size: e.target.value }))
-                }
-                disabled={metadataDisabled}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="prod-color">Color</label>
-              <input
-                id="prod-color"
-                type="text"
-                value={form.color}
-                onChange={(e) =>
-                  setForm((prev) => ({ ...prev, color: e.target.value }))
-                }
-                disabled={metadataDisabled}
+              <CompletionList<string>
+                id="comp-prod-category"
+                ariaLabel="Sugerencias de categoría"
+                items={categoryCompletion.items}
+                totalMatches={categoryCompletion.totalMatches}
+                truncated={categoryCompletion.truncated}
+                isOpen={categoryCompletion.isOpen}
+                highlightedIdx={categoryCompletion.highlightedIdx}
+                onHighlight={categoryCompletion.setHighlightedIdx}
+                onSelect={categoryCompletion.selectItem}
+                getKey={(item) => item}
+                renderItem={(item) => (
+                  <span className="completion-main">{item}</span>
+                )}
               />
             </div>
           </div>
 
-          <div className="grid-2">
+          <div className="field">
+            <label htmlFor="prod-size">Talla</label>
+            <div className="completion-anchor">
+              <input
+                id="prod-size"
+                type="text"
+                role="combobox"
+                aria-expanded={sizeCompletion.isOpen}
+                aria-controls="comp-prod-size"
+                aria-autocomplete="list"
+                aria-activedescendant={
+                  sizeCompletion.isOpen && sizeCompletion.highlightedIdx >= 0
+                    ? completionOptionId('comp-prod-size', sizeCompletion.highlightedIdx)
+                    : undefined
+                }
+                value={form.size}
+                onChange={(e) => {
+                  sizeProvRef.current = 'manual';
+                  setForm((prev) => ({ ...prev, size: e.target.value }));
+                }}
+                onKeyDown={sizeCompletion.onKeyDown}
+                onBlur={sizeCompletion.onBlur}
+                disabled={metadataDisabled}
+                placeholder="Ej. 36, M, CH"
+                autoComplete="off"
+                style={{ width: '100%' }}
+              />
+              <CompletionList<string>
+                id="comp-prod-size"
+                ariaLabel="Sugerencias de talla"
+                items={sizeCompletion.items}
+                totalMatches={sizeCompletion.totalMatches}
+                truncated={sizeCompletion.truncated}
+                isOpen={sizeCompletion.isOpen}
+                highlightedIdx={sizeCompletion.highlightedIdx}
+                onHighlight={sizeCompletion.setHighlightedIdx}
+                onSelect={sizeCompletion.selectItem}
+                getKey={(item) => item}
+                renderItem={(item) => (
+                  <span className="completion-main">{item}</span>
+                )}
+              />
+            </div>
+          </div>
+
+          <div className="field">
+            <label htmlFor="prod-color">Color</label>
+            <div className="completion-anchor">
+              <input
+                id="prod-color"
+                type="text"
+                role="combobox"
+                aria-expanded={colorCompletion.isOpen}
+                aria-controls="comp-prod-color"
+                aria-autocomplete="list"
+                aria-activedescendant={
+                  colorCompletion.isOpen && colorCompletion.highlightedIdx >= 0
+                    ? completionOptionId('comp-prod-color', colorCompletion.highlightedIdx)
+                    : undefined
+                }
+                value={form.color}
+                onChange={(e) => {
+                  colorProvRef.current = 'manual';
+                  setForm((prev) => ({ ...prev, color: e.target.value }));
+                }}
+                onKeyDown={colorCompletion.onKeyDown}
+                onBlur={colorCompletion.onBlur}
+                disabled={metadataDisabled}
+                placeholder="Ej. Azul, Negro, Bleach"
+                autoComplete="off"
+                style={{ width: '100%' }}
+              />
+              <CompletionList<string>
+                id="comp-prod-color"
+                ariaLabel="Sugerencias de color"
+                items={colorCompletion.items}
+                totalMatches={colorCompletion.totalMatches}
+                truncated={colorCompletion.truncated}
+                isOpen={colorCompletion.isOpen}
+                highlightedIdx={colorCompletion.highlightedIdx}
+                onHighlight={colorCompletion.setHighlightedIdx}
+                onSelect={colorCompletion.selectItem}
+                getKey={(item) => item}
+                renderItem={(item) => (
+                  <span className="completion-main">{item}</span>
+                )}
+              />
+            </div>
+          </div>
+
+          <div className="catalog-money-row">
             <div className="field">
               <label htmlFor="prod-price">Precio Venta ($)</label>
-              <input
+              <NumericInput
                 id="prod-price"
                 disabled={!can('prices')}
-                type="text"
+                kind="money"
                 value={form.pricePesos}
-                onChange={(e) =>
-                  setForm((prev) => ({ ...prev, pricePesos: e.target.value }))
+                placeholder="0.00"
+                onValueChange={(v) =>
+                  setForm((prev) => ({ ...prev, pricePesos: v }))
                 }
               />
             </div>
             <div className="field">
               <label htmlFor="prod-cost">Costo ($)</label>
-              <input
+              <NumericInput
                 id="prod-cost"
-                type="text"
+                kind="money"
                 value={form.costPesos}
-                onChange={(e) =>
-                  setForm((prev) => ({ ...prev, costPesos: e.target.value }))
+                placeholder="0.00"
+                onValueChange={(v) =>
+                  setForm((prev) => ({ ...prev, costPesos: v }))
                 }
                 disabled={metadataDisabled}
               />
@@ -652,14 +912,11 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           <div className="label-actions-row">
             <div className="field" style={{ width: 92 }}>
               <label htmlFor="prod-label-copies">Copias</label>
-              <input
+              <NumericInput
                 id="prod-label-copies"
-                type="number"
-                min={1}
-                max={100}
+                kind="uint"
                 value={copiesInput}
-                onChange={(e) => setCopiesInput(e.target.value)}
-                onBlur={() => setCopiesInput(String(clampCopies(copiesInput)))}
+                onValueChange={setCopiesInput}
               />
             </div>
 
@@ -752,13 +1009,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                       {can('adjustments') && (
                         <td>
                           <div className="row" style={{ gap: 6 }}>
-                            <input
-                              type="number"
+                            <NumericInput
+                              kind="sint"
                               value={storeDeltas[s.storeId] ?? ''}
-                              onChange={(e) =>
+                              onValueChange={(v) =>
                                 setStoreDeltas((prev) => ({
                                   ...prev,
-                                  [s.storeId]: e.target.value,
+                                  [s.storeId]: v,
                                 }))
                               }
                               placeholder="+/-"

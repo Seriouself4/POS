@@ -2,6 +2,7 @@ import { actions } from '../lib/actions';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   completeExchange,
+  completeProducts,
   previewExchange,
   searchProducts,
   verifyExchangePin,
@@ -14,6 +15,8 @@ import type {
   PaymentMethod,
   ProductStockDto,
 } from '../types/pos';
+import { useTabCompletion } from '../hooks/useTabCompletion';
+import { CompletionList, completionOptionId } from './CompletionList';
 import { StockReadout } from './StockReadout';
 
 interface ExchangeModalProps {
@@ -74,6 +77,24 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
       setReplacementLines([]);
     }
   }, [open]);
+
+  const exchangeCompletion = useTabCompletion<ProductStockDto>({
+    query,
+    fetchSuggestions: (q) => completeProducts(q, 'sale_search', 20),
+    getCanonicalText: (p) => p.name,
+    onFillText: (text) => {
+      setQuery(text);
+      void searchProducts({ query: text.trim(), limit: 30 })
+        .then(setProducts)
+        .catch(() => {});
+    },
+    onSelect: (p) => {
+      setQuery(p.name);
+      setProducts([p]);
+    },
+    isBarcodeField: true,
+    enabled: open,
+  });
 
   if (!open) return null;
 
@@ -249,18 +270,61 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
             </div>
             <div className="field" style={{ flex: 1 }}>
               <label htmlFor="exchange-product-search">Buscar prenda</label>
-              <input
-                id="exchange-product-search"
-                type="text"
-                value={query}
-                onChange={(e) => {
-                  setQuery(e.target.value);
-                  void searchProducts({ query: e.target.value.trim(), limit: 30 }).then(
-                    setProducts,
-                  );
-                }}
-                placeholder="Nombre, código, talla o color..."
-              />
+              <div className="completion-anchor" style={{ position: 'relative' }}>
+                <input
+                  id="exchange-product-search"
+                  type="text"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded={exchangeCompletion.isOpen}
+                  aria-controls="exchange-product-completion"
+                  aria-activedescendant={
+                    exchangeCompletion.isOpen &&
+                    exchangeCompletion.highlightedIdx >= 0
+                      ? completionOptionId(
+                          'exchange-product-completion',
+                          exchangeCompletion.highlightedIdx,
+                        )
+                      : undefined
+                  }
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    void searchProducts({ query: e.target.value.trim(), limit: 30 })
+                      .then(setProducts)
+                      .catch(() => {});
+                  }}
+                  onKeyDown={exchangeCompletion.onKeyDown}
+                  onBlur={exchangeCompletion.onBlur}
+                  placeholder="Nombre, código, talla o color..."
+                  style={{ width: '100%' }}
+                />
+                <CompletionList<ProductStockDto>
+                  id="exchange-product-completion"
+                  items={exchangeCompletion.items}
+                  totalMatches={exchangeCompletion.totalMatches}
+                  truncated={exchangeCompletion.truncated}
+                  isOpen={exchangeCompletion.isOpen}
+                  highlightedIdx={exchangeCompletion.highlightedIdx}
+                  onHighlight={exchangeCompletion.setHighlightedIdx}
+                  onSelect={(prod) => exchangeCompletion.selectItem(prod)}
+                  getKey={(prod) => prod.id}
+                  ariaLabel="Sugerencias de prendas para cambio"
+                  renderItem={(prod) => (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, width: '100%' }}>
+                      <span>
+                        <strong>{prod.name}</strong>{' '}
+                        <span style={{ color: 'var(--text-muted)', fontSize: '0.9em' }}>
+                          {prod.barcode} · {prod.size} / {prod.color}
+                        </span>
+                      </span>
+                      <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+                        {formatCents(prod.priceCents)}
+                      </span>
+                    </div>
+                  )}
+                />
+              </div>
             </div>
           </div>
 

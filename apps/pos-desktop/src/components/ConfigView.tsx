@@ -1,5 +1,7 @@
 import { actions } from '../lib/actions';
+import { numericErrorMessage, parseSint, parseUint } from '../lib/numeric';
 import { getTextScale, setTextScale, textScales } from '../lib/textScale';
+import { NumericInput } from './NumericInput';
 import React, { useEffect, useState } from 'react';
 import {
   importStoreCredentials,
@@ -210,23 +212,81 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
   async function handleSaveLabelPrinter(e: React.FormEvent) {
     e.preventDefault();
     if (!canPrinter) return;
+
+    const width = parseUint(labelWidthDots, { min: 200, max: 832 });
+    if (!width.ok) {
+      onNotify(
+        numericErrorMessage(width.reason, 'Ancho de etiqueta', '200–832 dots'),
+        true,
+      );
+      return;
+    }
+    const height = parseUint(labelHeightDots, { min: 100, max: 800 });
+    if (!height.ok) {
+      onNotify(
+        numericErrorMessage(height.reason, 'Alto de etiqueta', '100–800 dots'),
+        true,
+      );
+      return;
+    }
+    const gap = parseUint(labelGapDots, { min: 0, max: 100 });
+    if (!gap.ok) {
+      onNotify(
+        numericErrorMessage(
+          gap.reason,
+          'Separación de etiqueta',
+          '0–100 dots',
+        ),
+        true,
+      );
+      return;
+    }
+    const xOffset = parseSint(labelXOffsetDots, { min: -100, max: 100 });
+    if (!xOffset.ok) {
+      onNotify(
+        numericErrorMessage(
+          xOffset.reason,
+          'Desplazamiento X',
+          '-100–100 dots',
+        ),
+        true,
+      );
+      return;
+    }
+    const yOffset = parseSint(labelYOffsetDots, { min: -100, max: 100 });
+    if (!yOffset.ok) {
+      onNotify(
+        numericErrorMessage(
+          yOffset.reason,
+          'Desplazamiento Y',
+          '-100–100 dots',
+        ),
+        true,
+      );
+      return;
+    }
+    const rotation = parseUint(labelRotation, { min: 0, max: 3 });
+    if (!rotation.ok) {
+      onNotify(numericErrorMessage(rotation.reason, 'Rotación', '0–3'), true);
+      return;
+    }
+    const darkness = parseUint(labelDarkness, { min: 0, max: 15 });
+    if (!darkness.ok) {
+      onNotify(numericErrorMessage(darkness.reason, 'Densidad', '0–15'), true);
+      return;
+    }
+
     setSavingLabelPrinter(true);
     try {
-      const toInt = (raw: string, fallback: number) => {
-        const parsed = parseInt(raw, 10);
-        return Number.isFinite(parsed) ? parsed : fallback;
-      };
-      const rotationVal = Math.min(3, Math.max(0, toInt(labelRotation, 0)));
-      const darknessVal = Math.min(15, Math.max(0, toInt(labelDarkness, 8)));
       const config: LabelPrinterConfigDto = {
         labelPrinterName: labelPrinterName.trim(),
-        widthDots: Math.max(1, toInt(labelWidthDots, 400)),
-        heightDots: Math.max(1, toInt(labelHeightDots, 200)),
-        gapDots: Math.max(0, toInt(labelGapDots, 24)),
-        xOffsetDots: toInt(labelXOffsetDots, 0),
-        yOffsetDots: toInt(labelYOffsetDots, 0),
-        rotation: rotationVal,
-        darkness: darknessVal,
+        widthDots: width.value,
+        heightDots: height.value,
+        gapDots: gap.value,
+        xOffsetDots: xOffset.value,
+        yOffsetDots: yOffset.value,
+        rotation: rotation.value,
+        darkness: darkness.value,
       };
       const updated = await updateLabelPrinterConfig({ config });
       onStatusUpdated(updated);
@@ -335,13 +395,25 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
           <div className="panel-header"><h2>Tamaño de texto</h2></div>
           <div className="field">
             <label htmlFor="cfg-text-scale">Tamaño de texto en este equipo</label>
-            <select id="cfg-text-scale" value={textScale} onChange={e => {
-              const value = Number(e.target.value);
-              setTextScale(value);
-              updateTextScale(value);
-            }}>
-              {textScales.map(scale => <option key={scale} value={scale}>{scale}%</option>)}
-            </select>
+            <div className="row">
+              <select id="cfg-text-scale" value={textScale} onChange={e => {
+                const value = Number(e.target.value);
+                setTextScale(value);
+                updateTextScale(value);
+              }}>
+                {textScales.map(scale => <option key={scale} value={scale}>{scale}%</option>)}
+              </select>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  setTextScale(100);
+                  updateTextScale(100);
+                }}
+              >
+                Restablecer (100%)
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -538,33 +610,30 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
 
             <div className="grid-3">
               <div className="field">
-                <label htmlFor="cfg-label-width-dots">Ancho (puntos)</label>
-                <input
+                <label htmlFor="cfg-label-width-dots">Ancho (200–832 puntos)</label>
+                <NumericInput
                   id="cfg-label-width-dots"
-                  type="number"
-                  min={1}
+                  kind="uint"
                   value={labelWidthDots}
-                  onChange={(e) => setLabelWidthDots(e.target.value)}
+                  onValueChange={setLabelWidthDots}
                 />
               </div>
               <div className="field">
-                <label htmlFor="cfg-label-height-dots">Alto (puntos)</label>
-                <input
+                <label htmlFor="cfg-label-height-dots">Alto (100–800 puntos)</label>
+                <NumericInput
                   id="cfg-label-height-dots"
-                  type="number"
-                  min={1}
+                  kind="uint"
                   value={labelHeightDots}
-                  onChange={(e) => setLabelHeightDots(e.target.value)}
+                  onValueChange={setLabelHeightDots}
                 />
               </div>
               <div className="field">
-                <label htmlFor="cfg-label-gap-dots">Separación (puntos)</label>
-                <input
+                <label htmlFor="cfg-label-gap-dots">Separación (0–100 puntos)</label>
+                <NumericInput
                   id="cfg-label-gap-dots"
-                  type="number"
-                  min={0}
+                  kind="uint"
                   value={labelGapDots}
-                  onChange={(e) => setLabelGapDots(e.target.value)}
+                  onValueChange={setLabelGapDots}
                 />
               </div>
             </div>
@@ -572,24 +641,24 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
             <div className="grid-2">
               <div className="field">
                 <label htmlFor="cfg-label-x-offset">
-                  Desplazamiento X (puntos)
+                  Desplazamiento X (-100–100 puntos)
                 </label>
-                <input
+                <NumericInput
                   id="cfg-label-x-offset"
-                  type="number"
+                  kind="sint"
                   value={labelXOffsetDots}
-                  onChange={(e) => setLabelXOffsetDots(e.target.value)}
+                  onValueChange={setLabelXOffsetDots}
                 />
               </div>
               <div className="field">
                 <label htmlFor="cfg-label-y-offset">
-                  Desplazamiento Y (puntos)
+                  Desplazamiento Y (-100–100 puntos)
                 </label>
-                <input
+                <NumericInput
                   id="cfg-label-y-offset"
-                  type="number"
+                  kind="sint"
                   value={labelYOffsetDots}
-                  onChange={(e) => setLabelYOffsetDots(e.target.value)}
+                  onValueChange={setLabelYOffsetDots}
                 />
               </div>
             </div>
@@ -610,13 +679,11 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               </div>
               <div className="field">
                 <label htmlFor="cfg-label-darkness">Densidad (0–15)</label>
-                <input
+                <NumericInput
                   id="cfg-label-darkness"
-                  type="number"
-                  min={0}
-                  max={15}
+                  kind="uint"
                   value={labelDarkness}
-                  onChange={(e) => setLabelDarkness(e.target.value)}
+                  onValueChange={setLabelDarkness}
                 />
               </div>
             </div>

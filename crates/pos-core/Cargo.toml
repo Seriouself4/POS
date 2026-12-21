@@ -16,6 +16,7 @@ argon2 = "0.5"
 hmac = "0.12"
 sha2 = "0.10"
 chrono.workspace = true
+chrono-tz = "0.10"
 ed25519-dalek.workspace = true
 rand.workspace = true
 rusqlite = { workspace = true, optional = true }

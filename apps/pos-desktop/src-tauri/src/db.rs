@@ -335,13 +335,55 @@ pub fn save_label_printer_config(
     } else {
         dto.label_printer_name.trim()
     };
-    let width_dots = dto.width_dots.clamp(200, 832);
-    let height_dots = dto.height_dots.clamp(100, 800);
-    let gap_dots = dto.gap_dots.clamp(0, 100);
-    let x_offset_dots = dto.x_offset_dots.clamp(-100, 100);
-    let y_offset_dots = dto.y_offset_dots.clamp(-100, 100);
-    let rotation = dto.rotation.clamp(0, 3);
-    let darkness = dto.darkness.clamp(0, 15);
+    if !(200..=832).contains(&dto.width_dots) {
+        return Err(format!(
+            "Ancho de etiqueta inválido ({}): debe estar entre 200 y 832 dots.",
+            dto.width_dots
+        ));
+    }
+    if !(100..=800).contains(&dto.height_dots) {
+        return Err(format!(
+            "Alto de etiqueta inválido ({}): debe estar entre 100 y 800 dots.",
+            dto.height_dots
+        ));
+    }
+    if !(0..=100).contains(&dto.gap_dots) {
+        return Err(format!(
+            "Separación de etiqueta inválida ({}): debe estar entre 0 y 100 dots.",
+            dto.gap_dots
+        ));
+    }
+    if !(-100..=100).contains(&dto.x_offset_dots) {
+        return Err(format!(
+            "Desplazamiento X inválido ({}): debe estar entre -100 y 100 dots.",
+            dto.x_offset_dots
+        ));
+    }
+    if !(-100..=100).contains(&dto.y_offset_dots) {
+        return Err(format!(
+            "Desplazamiento Y inválido ({}): debe estar entre -100 y 100 dots.",
+            dto.y_offset_dots
+        ));
+    }
+    if !(0..=3).contains(&dto.rotation) {
+        return Err(format!(
+            "Rotación de etiqueta inválida ({}): debe estar entre 0 y 3.",
+            dto.rotation
+        ));
+    }
+    if !(0..=15).contains(&dto.darkness) {
+        return Err(format!(
+            "Oscuridad de etiqueta inválida ({}): debe estar entre 0 y 15.",
+            dto.darkness
+        ));
+    }
+    let width_dots = dto.width_dots;
+    let height_dots = dto.height_dots;
+    let gap_dots = dto.gap_dots;
+    let x_offset_dots = dto.x_offset_dots;
+    let y_offset_dots = dto.y_offset_dots;
+    let rotation = dto.rotation;
+    let darkness = dto.darkness;
 
     set_setting(conn, "label_printer_name", clean_name)?;
     set_setting(conn, "label_width_dots", &width_dots.to_string())?;
@@ -738,6 +780,8 @@ pub struct ProductStockDto {
     pub stock_qty: i64,
     pub stock_known: bool,
     pub apartados_qty: i64,
+    pub reserved_un_deducted_qty: i64,
+    pub available_qty: i64,
     #[serde(default)]
     pub label_text: Option<String>,
 }
@@ -779,6 +823,8 @@ pub struct ProductStoreStockDto {
     pub role: String,
     pub stock_qty: i64,
     pub apartados_qty: i64,
+    pub reserved_un_deducted_qty: i64,
+    pub available_qty: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -796,6 +842,8 @@ pub struct PaymentInput {
     pub amount_cents: i64,
     #[serde(default)]
     pub reference: Option<String>,
+    #[serde(default)]
+    pub tendered_cents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -947,6 +995,8 @@ pub struct LayawayItemDto {
     pub barcode: String,
     pub qty: i64,
     pub unit_price_cents: i64,
+    pub size_snapshot: Option<String>,
+    pub color_snapshot: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -964,6 +1014,10 @@ pub struct LayawayDto {
     pub paid_cents: i64,
     pub balance_cents: i64,
     pub status: String,
+    pub closed_reason: Option<String>,
+    pub closed_at: Option<String>,
+    pub closed_by_name: Option<String>,
+    pub closed_stock_effect: Option<String>,
     pub items: Vec<LayawayItemDto>,
 }
 
@@ -977,6 +1031,58 @@ pub struct OpenLayawayInput {
     #[serde(default)]
     pub reference: Option<String>,
     pub cashier_name: String,
+    #[serde(default)]
+    pub payments: Option<Vec<PaymentInput>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayawayPaymentRecordDto {
+    pub id: String,
+    pub layaway_id: String,
+    pub batch_id: Option<String>,
+    pub method: String,
+    pub amount_cents: i64,
+    pub tendered_cents: i64,
+    pub change_cents: i64,
+    pub reference: Option<String>,
+    pub cashier_id: Option<String>,
+    pub cashier_name: Option<String>,
+    pub paid_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayawayDetailDto {
+    pub layaway: LayawayDto,
+    pub stock_already_deducted: bool,
+    pub client_record_deleted: bool,
+    pub missing_items_history: bool,
+    pub missing_variant_snapshots: bool,
+    pub payments: Vec<LayawayPaymentRecordDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListLayawaysFilter {
+    #[serde(default)]
+    pub status_filter: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub date_from: Option<String>,
+    #[serde(default)]
+    pub date_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordLayawayPaymentsInput {
+    pub layaway_id: String,
+    pub mode: String,
+    pub payments: Vec<PaymentInput>,
+    #[serde(default)]
+    pub expected_balance_cents: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -985,11 +1091,20 @@ pub struct CorteSummaryDto {
     pub date: String,
     pub sales_count: i64,
     pub sales_total_cents: i64,
+    pub combined_receipts_cents: i64,
     pub cash_cents: i64,
     pub card_cents: i64,
     pub transfer_cents: i64,
     pub voucher_cents: i64,
     pub layaway_deposits_cents: i64,
+    pub layaway_cash_cents: i64,
+    pub layaway_card_cents: i64,
+    pub layaway_transfer_cents: i64,
+    pub layaway_voucher_cents: i64,
+    pub total_cash_cents: i64,
+    pub total_card_cents: i64,
+    pub total_transfer_cents: i64,
+    pub total_voucher_cents: i64,
     pub exchanges_net_cents: i64,
     pub expected_drawer_cents: i64,
 }

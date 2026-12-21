@@ -15,7 +15,7 @@ import {
 } from '@testing-library/react';
 import { InventoryView } from '../components/InventoryView';
 import { RestockQueuePanel } from '../components/RestockQueuePanel';
-import { SalesReportPanel } from '../components/SalesReportPanel';
+import { SalesReportPanel, computeLocalPeriodRange } from '../components/SalesReportPanel';
 import { SalesView } from '../components/SalesView';
 import * as ipc from '../lib/ipc';
 import type {
@@ -58,18 +58,28 @@ vi.mock('../lib/ipc', () => ({
   listClients: vi.fn(),
   createClient: vi.fn(),
   listActiveLayaways: vi.fn(),
+  listLayaways: vi.fn(),
+  getLayawayDetail: vi.fn(),
   getOverdue60dLayaways: vi.fn(),
   openLayaway: vi.fn(),
   recordLayawayPayment: vi.fn(),
+  recordLayawayPayments: vi.fn(),
   cancelLayaway: vi.fn(),
+  returnExpiredLayaway: vi.fn(),
   getCorteSummary: vi.fn(),
   closeCorte: vi.fn(),
   getSalesReport: vi.fn(),
+  downloadCsv: vi.fn(),
   getRestockQueue: vi.fn(),
   resetRestockQueue: vi.fn(),
   getRestockPreferences: vi.fn(),
   setRestockPinnedStore: vi.fn(),
   exportSalesReportCsv: vi.fn(),
+  completeProducts: vi.fn(),
+  completeCatalogField: vi.fn(),
+  getCatalogParseVocab: vi.fn(),
+  completeClients: vi.fn(),
+  onCatalogUpdated: vi.fn(),
 }));
 
 const mockedIpc = vi.mocked(ipc);
@@ -178,6 +188,12 @@ const SAMPLE_QUEUE: RestockQueueResponseDto = {
 };
 
 const SAMPLE_REPORT: SalesReportResponseDto = {
+  resolvedTimezone: 'America/Monterrey',
+  heatmap: { cells: [] },
+  individualSales: [],
+  totalSaleTransactions: 0,
+  approxTimestampCount: 0,
+  missingTimestampCount: 0,
   startUtc: '2026-12-14T06:00:00Z',
   endUtc: '2026-12-15T06:00:00Z',
   storeId: null,
@@ -236,6 +252,35 @@ function setupMocks() {
     savedPath: '/tmp/ventas_2026-12-14.csv',
     csvContent: 'Categoria,Piezas\nCamisas,5\n',
   });
+  mockedIpc.completeProducts.mockImplementation(async (query) => {
+    const exact = PRODUCTS.find((p) => p.barcode === query) ?? null;
+    return {
+      items: exact ? [exact] : PRODUCTS,
+      totalMatches: exact ? 1 : PRODUCTS.length,
+      truncated: false,
+      exactBarcodeMatch: exact,
+      commonPrefix: null,
+      uniqueProduct: Boolean(exact),
+    };
+  });
+  mockedIpc.completeCatalogField.mockResolvedValue({
+    items: [],
+    totalMatches: 0,
+    truncated: false,
+    commonPrefix: null,
+  });
+  mockedIpc.getCatalogParseVocab.mockResolvedValue({
+    colors: [],
+    sizes: [],
+    models: [],
+  });
+  mockedIpc.completeClients.mockResolvedValue({
+    items: [],
+    totalMatches: 0,
+    truncated: false,
+    commonPrefix: null,
+  });
+  mockedIpc.onCatalogUpdated.mockResolvedValue(() => {});
 }
 
 describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
@@ -475,6 +520,114 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     });
   });
 
+  it('accepts direct ISO entry, clears stale rows and ignores late replies on incomplete or invalid weeks', async () => {
+    const onNotify = vi.fn();
+    render(<Grants.Provider value={admin}><SalesReportPanel
+      storeStatus={MASTER_STATUS} stores={STORES} onNotify={onNotify}
+    /></Grants.Provider>);
+    await screen.findByText('Camisas');
+    fireEvent.click(screen.getByRole('button', { name: 'Semana' }));
+    const year = screen.getByLabelText('Año ISO');
+    const week = screen.getByLabelText('Semana');
+    expect(week).toHaveAttribute('type', 'text');
+    const change = (field: HTMLElement, value: string) => fireEvent.change(field, { target: { value } });
+    change(year, '2020');
+    change(week, '53');
+    await screen.findByText('Camisas');
+    expect(mockedIpc.getSalesReport).toHaveBeenLastCalledWith(expect.objectContaining({
+      startUtc: new Date(2020,11,28).toISOString(), endUtc: new Date(2021,0,4).toISOString(),
+    }));
+    let resolve!: (data: SalesReportResponseDto) => void;
+    mockedIpc.getSalesReport.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+    change(screen.getByLabelText('Sucursal'), STORES[1].id);
+    const count = mockedIpc.getSalesReport.mock.calls.length;
+    change(year, '2021');
+    expect(screen.getByRole('alert')).toHaveTextContent('52 semanas');
+    expect(screen.getByRole('button', { name: 'Exportar CSV' })).toBeDisabled();
+    await act(async () => resolve(SAMPLE_REPORT));
+    expect(screen.queryByTestId('report-total-qty')).toBeNull();
+    change(year, '202');
+    change(week, '');
+    expect(mockedIpc.getSalesReport).toHaveBeenCalledTimes(count);
+    change(screen.getByLabelText('Elegir fecha en calendario'), '2024-12-31');
+    expect(year).toHaveValue('2025');
+    expect(week).toHaveValue('01');
+    await screen.findByText('Camisas');
+    expect(mockedIpc.getSalesReport).toHaveBeenLastCalledWith(expect.objectContaining({
+      startUtc: new Date(2024,11,30).toISOString(), endUtc: new Date(2025,0,6).toISOString(),
+      storeId: STORES[1].id, tzName: expect.any(String), tzOffsetMinutes: expect.any(Number),
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'Semana anterior' }));
+    expect(year).toHaveValue('2024');
+    expect(week).toHaveValue('52');
+    await screen.findByText('Camisas');
+  });
+
+  it('paginates by transaction ID and exports the entire scoped period including adjustments', async () => {
+    const rows: SalesReportResponseDto['individualSales'] = Array.from({length: 101}, (_, i) => ({
+      txId: 'tx-' + i, folio: 'A01', storeName: 'Sucursal Norte', storeId: SATELLITE_STATUS.storeId,
+      sourceType: i === 100 ? 'exchange_adjustment' : 'sale', lineCount: 2,
+      occurredAtUtc: '2025-01-06T04:00:00Z', occurredAtLocal: '2025-01-05T22:00:00-06:00',
+      localDate: '2025-01-05', localTime: '22:00:00', localWeekday: 7, localHour: 22,
+      timestampPrecision: 'exact', netQty: i === 100 ? -1 : 2, netRevenueCents: i === 100 ? -500 : 1000,
+    }));
+    mockedIpc.getSalesReport.mockImplementation(async args => ({
+      ...SAMPLE_REPORT, storeId: SATELLITE_STATUS.storeId, groupBy: args.groupBy, rows: [], individualSales: rows,
+      totalNetQty: 199, totalNetRevenueCents: 99500, totalSaleTransactions: 100,
+    }));
+    render(<Grants.Provider value={['reports_local']}><SalesReportPanel
+      storeStatus={SATELLITE_STATUS} stores={STORES} onNotify={vi.fn()}
+    /></Grants.Provider>);
+    fireEvent.change(screen.getByLabelText('Agrupar por'), {target: {value:'by_sale'}});
+    await screen.findByText('tx-0');
+    expect(screen.queryByText('tx-100')).toBeNull();
+    expect(screen.getByTestId('report-total-qty')).toHaveTextContent('199');
+    expect(screen.getByTestId('report-total-revenue')).toHaveTextContent('$995.00');
+    fireEvent.click(screen.getByRole('button', {name: 'Siguiente'}));
+    expect(screen.getByText('tx-100')).toBeVisible();
+    expect(screen.getByText('Ajuste por cambio')).toBeVisible();
+    expect(screen.getByText('2025-01-05 22:00:00-06:00')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', {name: 'Exportar CSV'}));
+    await waitFor(() => expect(mockedIpc.exportSalesReportCsv).toHaveBeenCalledWith({
+      expectedScope: { storeId: SATELLITE_STATUS.storeId, offlineFallback: false },
+      query: mockedIpc.getSalesReport.mock.calls.at(-1)?.[0], filenameHint: expect.stringContaining('by_sale'),
+    }));
+  });
+
+  it('uses local calendar months and full years for the selected heatmap metric and export', async () => {
+    mockedIpc.getSalesReport.mockImplementation(async query => ({
+      ...SAMPLE_REPORT, startUtc: query.startUtc, endUtc: query.endUtc,
+      storeId: SATELLITE_STATUS.storeId, storeName: SATELLITE_STATUS.storeName,
+      individualSales: [], rows: [], groupBy: query.groupBy,
+      totalNetQty: 0, totalNetRevenueCents: 0,
+    }));
+    render(<Grants.Provider value={['reports_local']}>
+      <SalesReportPanel storeStatus={SATELLITE_STATUS} stores={STORES} onNotify={vi.fn()} />
+    </Grants.Provider>);
+    fireEvent.click(await screen.findByRole('button', { name: /^Ingresos/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mes' }));
+    fireEvent.change(screen.getByLabelText('Mes'), { target: { value: '2' } });
+    fireEvent.change(screen.getByLabelText('Año'), { target: { value: '2024' } });
+    expect(await screen.findByRole('button', { name: /^Ingresos/ })).toHaveAttribute('aria-pressed', 'true');
+    expect(mockedIpc.getSalesReport).toHaveBeenLastCalledWith(expect.objectContaining({
+      startUtc: new Date(2024, 1, 1).toISOString(), endUtc: new Date(2024, 2, 1).toISOString(),
+      storeId: SATELLITE_STATUS.storeId, includeApprox: true,
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'Año' }));
+    fireEvent.change(screen.getByLabelText('Año'), { target: { value: '2025' } });
+    fireEvent.click(await screen.findByRole('checkbox', { name: /hora aproximada/ }));
+    expect(await screen.findByRole('button', { name: /^Ingresos/ })).toHaveAttribute('aria-pressed', 'true');
+    const year = expect.objectContaining({
+      startUtc: new Date(2025, 0, 1).toISOString(), endUtc: new Date(2026, 0, 1).toISOString(),
+      storeId: SATELLITE_STATUS.storeId, includeApprox: false,
+    });
+    expect(mockedIpc.getSalesReport).toHaveBeenLastCalledWith(year);
+    fireEvent.click(screen.getByRole('button', { name: 'Exportar CSV' }));
+    await waitFor(() => expect(mockedIpc.exportSalesReportCsv).toHaveBeenCalledWith(
+      expect.objectContaining({query: year, filenameHint: 'ventas-2025-category'}),
+    ));
+  });
+
   it('queries and exports only the local store for a local report grant', async () => {
     const onNotify = vi.fn();
     render(<Grants.Provider value={['reports_local']}>
@@ -523,9 +676,9 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
       /></Grants.Provider>,
     );
 
-    await waitFor(() => {
-      expect(mockedIpc.searchProducts).toHaveBeenCalled();
-    });
+    // SalesView does not preload products on mount
+    expect(mockedIpc.searchProducts).not.toHaveBeenCalled();
+    expect(mockedIpc.completeProducts).not.toHaveBeenCalled();
 
     // sales-total-qty inside .sales-total-box and checkout-total-qty inside modal
     const totalBox = document.querySelector('.sales-total-box') as HTMLElement;
@@ -538,71 +691,62 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
       within(dialog).getByTestId('checkout-total-qty'),
     ).toHaveTextContent('3 artículos');
 
-    const methodSelect = screen.getByLabelText(
-      'Método de pago',
-    ) as HTMLSelectElement;
+    const methodGroup = screen.getByRole('radiogroup', { name: 'Método de pago' });
+    const cashRadio = within(methodGroup).getByRole('radio', { name: 'Efectivo' });
+    const cardRadio = within(methodGroup).getByRole('radio', { name: 'Tarjeta' });
+    const transferRadio = within(methodGroup).getByRole('radio', { name: 'Transferencia' });
+    const voucherRadio = within(methodGroup).getByRole('radio', { name: 'VALETODO' });
     const amountInput = screen.getByLabelText(
       'Monto recibido ($)',
     ) as HTMLInputElement;
 
     // Initial method is cash, #checkout-amount is auto-focused
-    expect(methodSelect.value).toBe('cash');
+    expect(cashRadio).toHaveAttribute('aria-checked', 'true');
     expect(document.activeElement).toBe(amountInput);
 
     // Mid-string caret inside #checkout-amount must NOT cycle payment method
     amountInput.setSelectionRange(2, 2);
     fireEvent.keyDown(window, { key: 'ArrowRight' });
-    expect(methodSelect.value).toBe('cash');
+    expect(cashRadio).toHaveAttribute('aria-checked', 'true');
 
-    // Select all (simulating auto-selected) -> ArrowRight cycles cash -> card & focuses #checkout-reference
+    // Select all (simulating auto-selected) -> ArrowRight cycles cash -> card
     amountInput.setSelectionRange(0, amountInput.value.length);
     fireEvent.keyDown(window, { key: 'ArrowRight' });
-    expect(methodSelect.value).toBe('card');
-    const refInputCard = screen.getByLabelText(
-      'Referencia / Confirmación',
-    ) as HTMLInputElement;
-    expect(document.activeElement).toBe(refInputCard);
+    expect(cardRadio).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByLabelText(/Referencia \/ Confirmación/)).toBeInTheDocument();
 
-    // ArrowRight: card -> transfer & focuses #checkout-amount
+    // ArrowRight: card -> transfer
     fireEvent.keyDown(window, { key: 'ArrowRight' });
-    expect(methodSelect.value).toBe('transfer');
-    expect(document.activeElement).toBe(amountInput);
+    expect(transferRadio).toHaveAttribute('aria-checked', 'true');
 
-    // ArrowRight: transfer -> voucher & focuses #checkout-reference
+    // ArrowRight: transfer -> voucher
     fireEvent.keyDown(window, { key: 'ArrowRight' });
-    expect(methodSelect.value).toBe('voucher');
-    const refInputVoucher = screen.getByLabelText(
-      'Referencia / Confirmación',
-    ) as HTMLInputElement;
-    expect(document.activeElement).toBe(refInputVoucher);
+    expect(voucherRadio).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByLabelText(/Referencia \/ Confirmación/)).toBeInTheDocument();
 
-    // ArrowRight wraps voucher -> cash & focuses #checkout-amount
+    // ArrowRight wraps voucher -> cash
     fireEvent.keyDown(window, { key: 'ArrowRight' });
-    expect(methodSelect.value).toBe('cash');
-    expect(document.activeElement).toBe(amountInput);
+    expect(cashRadio).toHaveAttribute('aria-checked', 'true');
 
-    // ArrowLeft wraps backward cash -> voucher & focuses #checkout-reference
+    // ArrowLeft wraps backward cash -> voucher
     fireEvent.keyDown(window, { key: 'ArrowLeft' });
-    expect(methodSelect.value).toBe('voucher');
-    expect(document.activeElement).toBe(
-      screen.getByLabelText('Referencia / Confirmación'),
-    );
+    expect(voucherRadio).toHaveAttribute('aria-checked', 'true');
 
     // ArrowLeft back to cash via transfer -> card -> cash
     fireEvent.keyDown(window, { key: 'ArrowLeft' });
-    expect(methodSelect.value).toBe('transfer');
+    expect(transferRadio).toHaveAttribute('aria-checked', 'true');
     fireEvent.keyDown(window, { key: 'ArrowLeft' });
-    expect(methodSelect.value).toBe('card');
+    expect(cardRadio).toHaveAttribute('aria-checked', 'true');
     fireEvent.keyDown(window, { key: 'ArrowLeft' });
-    expect(methodSelect.value).toBe('cash');
+    expect(cashRadio).toHaveAttribute('aria-checked', 'true');
 
-    // Numeric auto-routing on cash when focus is on select (non-input)
-    methodSelect.focus();
+    // Numeric auto-routing on cash when focus is on radio (non-input)
+    cashRadio.focus();
     fireEvent.keyDown(window, { key: '5' });
     expect(document.activeElement).toBe(amountInput);
     expect(amountInput.value).toBe('5');
 
-    methodSelect.focus();
+    cashRadio.focus();
     fireEvent.keyDown(window, { key: '.' });
     expect(document.activeElement).toBe(amountInput);
     expect(amountInput.value).toBe('5.');
@@ -611,11 +755,11 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
 
     // Switch to card and test numeric auto-routing -> #checkout-reference
     fireEvent.keyDown(window, { key: 'ArrowRight' });
-    expect(methodSelect.value).toBe('card');
-    methodSelect.focus();
+    expect(cardRadio).toHaveAttribute('aria-checked', 'true');
+    cardRadio.focus();
     fireEvent.keyDown(window, { key: '7' });
     const refInput = screen.getByLabelText(
-      'Referencia / Confirmación',
+      /Referencia \/ Confirmación/,
     ) as HTMLInputElement;
     expect(document.activeElement).toBe(refInput);
     expect(refInput.value).toBe('7');
@@ -624,6 +768,13 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     fireEvent.change(refInput, { target: { value: '1234' } });
     refInput.setSelectionRange(2, 2);
     fireEvent.keyDown(window, { key: 'ArrowLeft' });
-    expect(methodSelect.value).toBe('card');
+    expect(cardRadio).toHaveAttribute('aria-checked', 'true');
   });
+});
+
+it('rejects ISO week 53 in a 52-week year instead of returning the next year', () => {
+  expect(computeLocalPeriodRange({
+    periodType: 'week', weekValue: '2021-W53', dayValue: '',
+    monthValue: 1, monthYearValue: 2021, yearValue: 2021,
+  })).toBeNull();
 });

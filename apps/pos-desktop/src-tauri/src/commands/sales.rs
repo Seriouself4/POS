@@ -4,6 +4,7 @@ use pos_core::Money;
 use rusqlite::{params, OptionalExtension};
 use uuid::Uuid;
 
+use crate::commands::{MAX_MONEY_CENTS, MAX_QTY};
 use crate::db::{
     active_store_id, enqueue_outbox, ensure_default_cashier, get_setting, load_printer_config,
     next_folio, AppState, CreateSaleInput, PaymentInput, ReprintDto, SaleDetailDto,
@@ -20,6 +21,181 @@ fn normalize_payment_method(raw: &str) -> Result<&'static str, String> {
         "credit_applied" | "credito" => Ok("credit_applied"),
         other => Err(format!("Unsupported payment method: {other}")),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AllocatedPaymentLeg {
+    pub method: String,
+    pub applied_cents: i64,
+    pub tendered_cents: i64,
+    pub change_cents: i64,
+    pub reference: Option<String>,
+}
+
+pub(crate) fn validate_and_allocate_payment_legs(
+    payments: &[PaymentInput],
+    expected_total: i64,
+    allow_credit_applied: bool,
+) -> Result<Vec<AllocatedPaymentLeg>, String> {
+    if payments.is_empty() {
+        return Err("Payment must contain at least one leg".to_string());
+    }
+    if !(0..=MAX_MONEY_CENTS).contains(&expected_total) {
+        return Err(format!(
+            "Expected total must be between 0 and {MAX_MONEY_CENTS} cents"
+        ));
+    }
+
+    struct RawLeg {
+        method: &'static str,
+        amount_cents: i64,
+        tendered_cents: Option<i64>,
+        reference: Option<String>,
+    }
+
+    let mut raw_legs = Vec::with_capacity(payments.len());
+    let mut has_explicit_cash_tendered = false;
+    let mut non_cash_sum: i64 = 0;
+    let mut gross_sum: i64 = 0;
+
+    for p in payments {
+        let method = normalize_payment_method(&p.method)?;
+        if method == "credit_applied" && !allow_credit_applied {
+            return Err("Unsupported payment method: credit_applied".to_string());
+        }
+        if p.amount_cents <= 0 || p.amount_cents > MAX_MONEY_CENTS {
+            return Err(format!(
+                "Payment amount must be between 1 and {MAX_MONEY_CENTS} cents"
+            ));
+        }
+        if let Some(t) = p.tendered_cents {
+            if !(0..=MAX_MONEY_CENTS).contains(&t) {
+                return Err(format!(
+                    "Tendered amount must be between 0 and {MAX_MONEY_CENTS} cents"
+                ));
+            }
+        }
+        let reference = p
+            .reference
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if method == "cash" {
+            if p.tendered_cents.is_some() {
+                has_explicit_cash_tendered = true;
+            }
+        } else {
+            if let Some(t) = p.tendered_cents {
+                if t != p.amount_cents {
+                    return Err(format!(
+                        "Non-cash payment '{method}' tendered ({t}) must equal amount ({})",
+                        p.amount_cents
+                    ));
+                }
+            }
+            non_cash_sum = non_cash_sum
+                .checked_add(p.amount_cents)
+                .ok_or_else(|| "Payment total overflow".to_string())?;
+        }
+        gross_sum = gross_sum
+            .checked_add(p.amount_cents)
+            .ok_or_else(|| "Payment total overflow".to_string())?;
+
+        raw_legs.push(RawLeg {
+            method,
+            amount_cents: p.amount_cents,
+            tendered_cents: p.tendered_cents,
+            reference,
+        });
+    }
+
+    if non_cash_sum > expected_total {
+        return Err(format!(
+            "Non-cash payments ({non_cash_sum}) exceed expected total ({expected_total})"
+        ));
+    }
+
+    let mut out = Vec::with_capacity(raw_legs.len());
+    if has_explicit_cash_tendered {
+        let mut applied_sum: i64 = 0;
+        for leg in raw_legs {
+            let (applied_cents, tendered_cents, change_cents) = if leg.method == "cash" {
+                let tendered = leg.tendered_cents.unwrap_or(leg.amount_cents);
+                if tendered < leg.amount_cents {
+                    return Err(format!(
+                        "Cash tendered ({tendered}) is less than amount ({})",
+                        leg.amount_cents
+                    ));
+                }
+                let change = tendered
+                    .checked_sub(leg.amount_cents)
+                    .ok_or_else(|| "Change calculation overflow".to_string())?;
+                (leg.amount_cents, tendered, change)
+            } else {
+                (leg.amount_cents, leg.amount_cents, 0)
+            };
+            applied_sum = applied_sum
+                .checked_add(applied_cents)
+                .ok_or_else(|| "Payment total overflow".to_string())?;
+            out.push(AllocatedPaymentLeg {
+                method: leg.method.to_string(),
+                applied_cents,
+                tendered_cents,
+                change_cents,
+                reference: leg.reference,
+            });
+        }
+        if applied_sum != expected_total {
+            return Err(format!(
+                "Applied payment total ({applied_sum}) must equal expected total ({expected_total})"
+            ));
+        }
+    } else {
+        if gross_sum < expected_total {
+            return Err(format!(
+                "Insufficient payment: paid {gross_sum} cents < total {expected_total} cents"
+            ));
+        }
+        let mut remaining_cash_needed = expected_total
+            .checked_sub(non_cash_sum)
+            .ok_or_else(|| "Payment calculation overflow".to_string())?;
+        for leg in raw_legs {
+            let (applied_cents, tendered_cents, change_cents) = if leg.method == "cash" {
+                let applied = leg.amount_cents.min(remaining_cash_needed);
+                if applied <= 0 {
+                    return Err(
+                        "Monto en efectivo excede el total en una línea innecesaria".to_string(),
+                    );
+                }
+                remaining_cash_needed = remaining_cash_needed
+                    .checked_sub(applied)
+                    .ok_or_else(|| "Payment calculation overflow".to_string())?;
+                let change = leg
+                    .amount_cents
+                    .checked_sub(applied)
+                    .ok_or_else(|| "Change calculation overflow".to_string())?;
+                (applied, leg.amount_cents, change)
+            } else {
+                (leg.amount_cents, leg.amount_cents, 0)
+            };
+            out.push(AllocatedPaymentLeg {
+                method: leg.method.to_string(),
+                applied_cents,
+                tendered_cents,
+                change_cents,
+                reference: leg.reference,
+            });
+        }
+        if remaining_cash_needed != 0 {
+            return Err(format!(
+                "Insufficient cash payment: missing {remaining_cash_needed} cents"
+            ));
+        }
+    }
+
+    Ok(out)
 }
 
 pub fn receipt_payment_label(method: &str, reference: Option<&str>) -> String {
@@ -49,61 +225,46 @@ pub fn create_sale_headless(
     }
 
     let mut total_cents: i64 = 0;
+    let mut requested_by_product = std::collections::BTreeMap::<String, i64>::new();
     for item in &input.items {
-        if item.qty <= 0 {
-            return Err("Item quantity must be greater than zero".to_string());
+        if item.qty <= 0 || item.qty > MAX_QTY {
+            return Err(format!("Item quantity must be between 1 and {MAX_QTY}"));
         }
-        if item.unit_price_cents < 0 {
-            return Err("Unit price cannot be negative".to_string());
+        if item.unit_price_cents < 0 || item.unit_price_cents > MAX_MONEY_CENTS {
+            return Err(format!(
+                "Unit price must be between 0 and {MAX_MONEY_CENTS} cents"
+            ));
         }
-        total_cents += item.qty * item.unit_price_cents;
+        let line_total = item
+            .qty
+            .checked_mul(item.unit_price_cents)
+            .ok_or_else(|| "Item line total overflow".to_string())?;
+        total_cents = total_cents
+            .checked_add(line_total)
+            .ok_or_else(|| "Sale total overflow".to_string())?;
+        let acc = requested_by_product
+            .entry(item.product_id.clone())
+            .or_default();
+        *acc = acc
+            .checked_add(item.qty)
+            .ok_or_else(|| "Item quantity overflow".to_string())?;
     }
 
-    let mut paid_cents: i64 = 0;
-    let mut normalized_payments = Vec::with_capacity(input.payments.len());
-    let mut has_cash_payment = false;
-    for p in &input.payments {
-        if p.amount_cents <= 0 {
-            return Err("Payment amount must be greater than zero".to_string());
-        }
-        let method = normalize_payment_method(&p.method)?;
-        if method == "cash" {
-            has_cash_payment = true;
-        }
-        paid_cents += p.amount_cents;
-        let reference = p
-            .reference
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        normalized_payments.push(PaymentInput {
-            method: method.to_string(),
-            amount_cents: p.amount_cents,
-            reference,
-        });
-    }
-
-    if paid_cents < total_cents {
-        return Err(format!(
-            "Insufficient payment: paid {paid_cents} cents < total {total_cents} cents"
-        ));
-    }
-
-    let mut remaining_change = paid_cents - total_cents;
-    let mut payment_changes = vec![0_i64; normalized_payments.len()];
-    for (idx, p) in normalized_payments.iter().enumerate() {
-        if p.method == "cash" && remaining_change > 0 {
-            let c = remaining_change.min(p.amount_cents);
-            payment_changes[idx] = c;
-            remaining_change -= c;
-        }
-    }
-    if remaining_change > 0 {
-        if let Some(last) = payment_changes.last_mut() {
-            *last += remaining_change;
-        }
-    }
+    let allocated_legs = validate_and_allocate_payment_legs(&input.payments, total_cents, true)?;
+    let has_cash_payment = allocated_legs.iter().any(|l| l.method == "cash");
+    let total_change = allocated_legs
+        .iter()
+        .try_fold(0i64, |acc, l| acc.checked_add(l.change_cents))
+        .ok_or_else(|| "Change total overflow".to_string())?;
+    let normalized_payments: Vec<PaymentInput> = allocated_legs
+        .iter()
+        .map(|l| PaymentInput {
+            method: l.method.clone(),
+            amount_cents: l.applied_cents,
+            reference: l.reference.clone(),
+            tendered_cents: Some(l.tendered_cents),
+        })
+        .collect();
 
     let (ticket_id, folio, created_at, date_label, receipt_items, store_name, printer_cfg) = {
         let mut conn = state.conn()?;
@@ -147,6 +308,24 @@ pub fn create_sale_headless(
         )
         .map_err(|e| e.to_string())?;
 
+        for (product_id, requested_qty) in &requested_by_product {
+            let product_name: String = tx
+                .query_row(
+                    "SELECT name FROM products WHERE id = ?1",
+                    params![product_id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| format!("Product '{product_id}' not found"))?;
+            let available_qty =
+                crate::commands::catalog::query_available_qty(&tx, &store_id, product_id)?;
+            if available_qty < *requested_qty {
+                return Err(format!(
+                    "Insufficient stock for '{}': available={}, requested={}",
+                    product_name, available_qty, requested_qty
+                ));
+            }
+        }
+
         let mut receipt_items = Vec::with_capacity(input.items.len());
         for item in &input.items {
             let (product_name, barcode): (String, String) = tx
@@ -174,7 +353,9 @@ pub fn create_sale_headless(
                 ));
             }
 
-            let new_stock = current_stock - item.qty;
+            let new_stock = current_stock
+                .checked_sub(item.qty)
+                .ok_or_else(|| "Stock quantity underflow".to_string())?;
             tx.execute(
                 "INSERT INTO store_inventory (store_id, product_id, quantity, min_stock, updated_at)
                  VALUES (?1, ?2, ?3, 0, ?4)
@@ -185,7 +366,10 @@ pub fn create_sale_headless(
             )
             .map_err(|e| e.to_string())?;
 
-            let subtotal_cents = item.qty * item.unit_price_cents;
+            let subtotal_cents = item
+                .qty
+                .checked_mul(item.unit_price_cents)
+                .ok_or_else(|| "Item line total overflow".to_string())?;
             let line_id = format!("sitem-{}", Uuid::new_v4());
             tx.execute(
                 "INSERT INTO sales_ticket_items (
@@ -234,7 +418,7 @@ pub fn create_sale_headless(
             });
         }
 
-        for (p, change_cents) in normalized_payments.iter().zip(payment_changes.iter()) {
+        for leg in &allocated_legs {
             let pay_id = format!("spay-{}", Uuid::new_v4());
             tx.execute(
                 "INSERT INTO sales_mixed_payments (
@@ -243,16 +427,16 @@ pub fn create_sale_headless(
                 params![
                     pay_id,
                     ticket_id,
-                    p.method,
-                    p.amount_cents,
-                    p.amount_cents,
-                    change_cents,
-                    p.reference
+                    leg.method,
+                    leg.applied_cents,
+                    leg.tendered_cents,
+                    leg.change_cents,
+                    leg.reference
                 ],
             )
             .map_err(|e| e.to_string())?;
 
-            if p.method == "cash" {
+            if leg.method == "cash" {
                 let cm_id = format!("cm-{}", Uuid::new_v4());
                 tx.execute(
                     "INSERT INTO cash_movements (id, store_id, movement_type, amount_cents, reason, cashier_id, created_at)
@@ -260,7 +444,7 @@ pub fn create_sale_headless(
                     params![
                         cm_id,
                         store_id,
-                        p.amount_cents,
+                        leg.applied_cents,
                         format!("Venta {folio}"),
                         cashier_id,
                         created_at
@@ -318,16 +502,16 @@ pub fn create_sale_headless(
         subtotal: Money::from_cents(total_cents),
         discount: Money::ZERO,
         total: Money::from_cents(total_cents),
-        payments: normalized_payments
+        payments: allocated_legs
             .iter()
-            .map(|p| {
+            .map(|l| {
                 (
-                    receipt_payment_label(&p.method, p.reference.as_deref()),
-                    Money::from_cents(p.amount_cents),
+                    receipt_payment_label(&l.method, l.reference.as_deref()),
+                    Money::from_cents(l.tendered_cents),
                 )
             })
             .collect(),
-        change: Money::from_cents(paid_cents - total_cents),
+        change: Money::from_cents(total_change),
         extra_notes: Vec::new(),
     };
 
@@ -511,17 +695,19 @@ pub fn get_sale_detail_headless(
 
     let mut pay_stmt = conn
         .prepare(
-            "SELECT payment_method, amount_cents, reference
+            "SELECT payment_method, amount_cents, reference, tendered_cents
              FROM sales_mixed_payments
              WHERE ticket_id = ?1",
         )
         .map_err(|e| e.to_string())?;
     let pay_rows = pay_stmt
         .query_map(params![id], |r| {
+            let tendered_cents = r.get::<_, Option<i64>>(3)?.filter(|&t| t > 0);
             Ok(PaymentInput {
                 method: r.get(0)?,
                 amount_cents: r.get(1)?,
                 reference: r.get(2)?,
+                tendered_cents,
             })
         })
         .map_err(|e| e.to_string())?;

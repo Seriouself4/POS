@@ -3265,6 +3265,7 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "chrono",
+ "chrono-tz",
  "ed25519-dalek",
  "hmac",
  "rand 0.8.8",
@@ -3297,6 +3298,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "unicode-normalization",
  "uuid",
  "windows-sys 0.59.0",
 ]

@@ -252,6 +252,16 @@ pub(super) fn apply_profile(
                 None => dk.t1_pulse > 0 || dk.t2_pulse > 0,
             };
 
+        let columns_override_str = match profile.printer_config.columns_override {
+            Some(columns) if (16..=64).contains(&columns) => columns.to_string(),
+            Some(columns) => {
+                return Err(format!(
+                    "El ancho de columnas ({columns}) debe estar entre 16 y 64."
+                ));
+            }
+            None => String::new(),
+        };
+
         set_setting(&conn, "printer_name", printer_name)?;
         set_setting(&conn, "printer_serial_port", printer_serial_port)?;
         set_setting(
@@ -262,15 +272,7 @@ pub(super) fn apply_profile(
                 PaperWidth::Mm80 => "mm80",
             },
         )?;
-        set_setting(
-            &conn,
-            "printer_columns_override",
-            &profile
-                .printer_config
-                .columns_override
-                .map(|columns| columns.clamp(16, 64).to_string())
-                .unwrap_or_default(),
-        )?;
+        set_setting(&conn, "printer_columns_override", &columns_override_str)?;
         set_setting(
             &conn,
             "printer_encoding",

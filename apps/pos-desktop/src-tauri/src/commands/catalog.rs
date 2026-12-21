@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::Utc;
 use pos_core::epl::barcode::{
@@ -12,6 +12,7 @@ use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExten
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::completion::{compute_common_prefix, matches_word_boundary, normalize_text};
 use crate::db::{
     active_store_id, enqueue_outbox, ensure_default_department, load_label_printer_config,
     AppState, ProductStockDto, ProductStoreStockDto, ProductUpsertInput, StoreDto,
@@ -19,6 +20,65 @@ use crate::db::{
 use crate::hardware::dispatch_label_bytes;
 
 const DENIED: &str = "Sesión vencida o sin permiso. Inicia sesión de nuevo.";
+
+const MODEL_MARKER_WORDS: &[&str] = &["modelo", "mod", "model", "no", "ref"];
+const MODEL_STOP_WORDS: &[&str] = &[
+    "pantalon", "camisa", "blusa", "playera", "vestido", "falda", "short",
+    "chamarra", "sueter", "sudadera", "saco", "jeans", "mezclilla", "stretch",
+    "manga", "larga", "corta", "dama", "caballero", "nino", "nina", "unisex",
+    "juvenil", "talla", "color", "de", "la", "el", "con", "para", "en", "y",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductCompletionResultDto {
+    pub items: Vec<ProductStockDto>,
+    pub total_matches: usize,
+    pub truncated: bool,
+    pub exact_barcode_match: Option<ProductStockDto>,
+    pub common_prefix: Option<String>,
+    pub unique_product: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldCompletionResultDto {
+    pub items: Vec<String>,
+    pub total_matches: usize,
+    pub truncated: bool,
+    pub common_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogParseVocabDto {
+    pub colors: Vec<String>,
+    pub sizes: Vec<String>,
+    pub models: Vec<String>,
+}
+
+fn tokenize_alnum(input: &str) -> Vec<String> {
+    normalize_text(input)
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_length_token(tok: &str) -> bool {
+    tok == "largo"
+        || (tok.starts_with('l')
+            && (2..=3).contains(&tok.len())
+            && tok[1..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_excluded_model_token(tok: &str, color_tokens: &HashSet<String>) -> bool {
+    tok.is_empty()
+        || color_tokens.contains(tok)
+        || is_length_token(tok)
+        || MODEL_STOP_WORDS.contains(&tok)
+        || MODEL_MARKER_WORDS.contains(&tok)
+}
 
 fn strip_leading_zeros_if_numeric(s: &str) -> Option<&str> {
     if s.is_empty() || !s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -64,15 +124,60 @@ const PRODUCT_STOCK_SELECT: &str = "SELECT
           AND l.store_id = ?1
           AND l.status = 'open'
     ), 0) AS apartados_qty,
+    COALESCE((
+        SELECT SUM(li.quantity)
+        FROM layaway_items li
+        JOIN layaways l ON l.id = li.layaway_id
+        WHERE li.product_id = p.id
+          AND l.store_id = ?1
+          AND l.status = 'open'
+          AND l.stock_already_deducted = 0
+    ), 0) AS reserved_un_deducted_qty,
     CASE WHEN si.quantity IS NOT NULL THEN 1 ELSE 0 END AS stock_known,
     p.label_text
  FROM products p
  LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
  LEFT JOIN store_inventory si ON si.product_id = p.id AND si.store_id = ?1";
 
+pub fn query_available_qty(
+    conn: &Connection,
+    store_id: &str,
+    product_id: &str,
+) -> Result<i64, String> {
+    let stock_qty: i64 = conn
+        .query_row(
+            "SELECT COALESCE(quantity, 0)
+             FROM store_inventory
+             WHERE store_id = ?1 AND product_id = ?2",
+            params![store_id, product_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(0);
+    let reserved_un_deducted_qty: i64 = conn
+        .query_row(
+            "SELECT COALESCE(SUM(li.quantity), 0)
+             FROM layaway_items li
+             JOIN layaways l ON l.id = li.layaway_id
+             WHERE l.store_id = ?1
+               AND l.status = 'open'
+               AND l.stock_already_deducted = 0
+               AND li.product_id = ?2",
+            params![store_id, product_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(stock_qty.saturating_sub(reserved_un_deducted_qty).max(0))
+}
+
 fn map_product_stock_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProductStockDto> {
     let active_int: i64 = r.get(9)?;
-    let stock_known_int: i64 = r.get(12)?;
+    let stock_qty: i64 = r.get(10)?;
+    let apartados_qty: i64 = r.get(11)?;
+    let reserved_un_deducted_qty: i64 = r.get(12)?;
+    let stock_known_int: i64 = r.get(13)?;
+    let available_qty = stock_qty.saturating_sub(reserved_un_deducted_qty).max(0);
     Ok(ProductStockDto {
         id: r.get(0)?,
         sku: r.get(1)?,
@@ -84,10 +189,12 @@ fn map_product_stock_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProductStock
         price_cents: r.get(7)?,
         cost_cents: r.get(8)?,
         active: active_int != 0,
-        stock_qty: r.get(10)?,
-        apartados_qty: r.get(11)?,
+        stock_qty,
+        apartados_qty,
+        reserved_un_deducted_qty,
+        available_qty,
         stock_known: stock_known_int != 0,
-        label_text: r.get(13)?,
+        label_text: r.get(14)?,
     })
 }
 
@@ -277,7 +384,16 @@ fn product_store_inventories_for(
                     WHERE li.product_id = ?1
                       AND l.store_id = s.id
                       AND l.status = 'open'
-                ), 0) AS apartados_qty
+                ), 0) AS apartados_qty,
+                COALESCE((
+                    SELECT SUM(li.quantity)
+                    FROM layaway_items li
+                    JOIN layaways l ON l.id = li.layaway_id
+                    WHERE li.product_id = ?1
+                      AND l.store_id = s.id
+                      AND l.status = 'open'
+                      AND l.stock_already_deducted = 0
+                ), 0) AS reserved_un_deducted_qty
              FROM stores s
              LEFT JOIN store_inventory si
                ON si.store_id = s.id AND si.product_id = ?1
@@ -287,13 +403,19 @@ fn product_store_inventories_for(
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![product_id, scope], |r| {
+            let stock_qty: i64 = r.get(4)?;
+            let apartados_qty: i64 = r.get(5)?;
+            let reserved_un_deducted_qty: i64 = r.get(6)?;
+            let available_qty = stock_qty.saturating_sub(reserved_un_deducted_qty).max(0);
             Ok(ProductStoreStockDto {
                 store_id: r.get(0)?,
                 store_code: r.get(1)?,
                 store_name: r.get(2)?,
                 role: r.get(3)?,
-                stock_qty: r.get(4)?,
-                apartados_qty: r.get(5)?,
+                stock_qty,
+                apartados_qty,
+                reserved_un_deducted_qty,
+                available_qty,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -313,6 +435,351 @@ pub fn search_products_headless(
     let store_id = active_store_id(&conn)?;
     let lim = limit.unwrap_or(50).clamp(1, 500);
     query_product_stock(&conn, &store_id, &query, lim, true)
+}
+
+pub fn complete_products_with_stock_scope(
+    state: &AppState,
+    query: &str,
+    mode: &str,
+    limit: Option<i64>,
+    allow_stock: bool,
+) -> Result<ProductCompletionResultDto, String> {
+    let mode = mode.trim();
+    if !matches!(mode, "sale_search" | "barcode_or_name" | "description") {
+        return Err(format!("Modo de búsqueda inválido: {mode}"));
+    }
+
+    let conn = state.conn()?;
+    // A catalog-only reader has no stock scope. Never join its rows to inventory.
+    let scope = if allow_stock {
+        active_store_id(&conn)?
+    } else {
+        String::new()
+    };
+    let lim = limit.unwrap_or(25).clamp(1, 500) as usize;
+    let trimmed = query.trim();
+    let norm_query = normalize_text(trimmed);
+    let query_canonical_num = numeric_canonical_barcode(trimmed);
+
+    let sql = format!(
+        "{PRODUCT_STOCK_SELECT}
+         WHERE p.is_active = 1
+         ORDER BY p.name ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let all_products: Vec<ProductStockDto> = stmt
+        .query_map(params![scope], map_product_stock_row)
+        .map_err(|e| e.to_string())?
+        .map(|row| {
+            let mut p = row.map_err(|e| e.to_string())?;
+            if !allow_stock {
+                p.stock_qty = 0;
+                p.stock_known = false;
+                p.apartados_qty = 0;
+                p.reserved_un_deducted_qty = 0;
+                p.available_qty = 0;
+            }
+            Ok(p)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let exact_barcode_match = if trimmed.is_empty() {
+        None
+    } else if let Some(exact) = all_products.iter().find(|p| p.barcode.trim() == trimmed) {
+        Some(exact.clone())
+    } else if let Some(q_num) = query_canonical_num {
+        let mut canonical_matches = all_products
+            .iter()
+            .filter(|p| numeric_canonical_barcode(p.barcode.trim()) == Some(q_num));
+        match (canonical_matches.next(), canonical_matches.next()) {
+            (Some(only), None) => Some(only.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let exact_barcode_id = exact_barcode_match.as_ref().map(|p| p.id.as_str());
+    let mut scored: Vec<(u8, ProductStockDto)> = Vec::new();
+    for p in all_products {
+        if norm_query.is_empty() {
+            scored.push((0, p));
+            continue;
+        }
+        let norm_barcode = normalize_text(&p.barcode);
+        let norm_sku = normalize_text(&p.sku);
+        let norm_name = normalize_text(&p.name);
+        let norm_cat = normalize_text(&p.category);
+        let norm_size = normalize_text(&p.size);
+        let norm_color = normalize_text(&p.color);
+
+        let is_exact_barcode =
+            p.barcode.trim() == trimmed || exact_barcode_id == Some(p.id.as_str());
+        let barcode_prefix = norm_barcode.starts_with(&norm_query)
+            || query_canonical_num.is_some_and(|qn| {
+                numeric_canonical_barcode(p.barcode.trim()).is_some_and(|bn| bn.starts_with(qn))
+            });
+        let name_prefix = norm_name.starts_with(&norm_query);
+
+        let rank = if is_exact_barcode {
+            Some(0)
+        } else if mode != "description" && !norm_sku.is_empty() && norm_sku == norm_query {
+            Some(1)
+        } else if mode != "description" && barcode_prefix {
+            Some(2)
+        } else if name_prefix {
+            Some(3)
+        } else if matches_word_boundary(&norm_name, &norm_query)
+            || (mode != "description"
+                && (matches_word_boundary(&norm_barcode, &norm_query)
+                    || matches_word_boundary(&norm_sku, &norm_query)))
+            || (mode == "sale_search"
+                && (matches_word_boundary(&norm_cat, &norm_query)
+                    || matches_word_boundary(&norm_size, &norm_query)
+                    || matches_word_boundary(&norm_color, &norm_query)))
+        {
+            Some(4)
+        } else if norm_name.contains(&norm_query)
+            || (mode != "description"
+                && (norm_barcode.contains(&norm_query) || norm_sku.contains(&norm_query)))
+            || (mode == "sale_search"
+                && (norm_cat.contains(&norm_query)
+                    || norm_size.contains(&norm_query)
+                    || norm_color.contains(&norm_query)))
+        {
+            Some(5)
+        } else {
+            None
+        };
+
+        if let Some(r) = rank {
+            scored.push((r, p));
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| normalize_text(&a.1.name).cmp(&normalize_text(&b.1.name)))
+            .then_with(|| a.1.name.cmp(&b.1.name))
+            .then_with(|| a.1.barcode.cmp(&b.1.barcode))
+    });
+
+    let common_prefix = if norm_query.is_empty() {
+        None
+    } else {
+        let barcode_candidates: Vec<String> = if mode != "description" {
+            scored
+                .iter()
+                .filter(|(_, p)| normalize_text(&p.barcode).starts_with(&norm_query))
+                .map(|(_, p)| p.barcode.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !barcode_candidates.is_empty() {
+            compute_common_prefix(&barcode_candidates, &norm_query)
+        } else {
+            let name_candidates: Vec<String> =
+                scored.iter().map(|(_, p)| p.name.clone()).collect();
+            compute_common_prefix(&name_candidates, &norm_query)
+        }
+    };
+
+    let total_matches = scored.len();
+    let truncated = total_matches > lim;
+    let unique_product = total_matches == 1;
+    let items: Vec<ProductStockDto> = scored.into_iter().take(lim).map(|(_, p)| p).collect();
+
+    Ok(ProductCompletionResultDto {
+        items,
+        total_matches,
+        truncated,
+        exact_barcode_match,
+        common_prefix,
+        unique_product,
+    })
+}
+
+pub fn complete_products_headless(
+    state: &AppState,
+    query: String,
+    mode: String,
+    limit: Option<i64>,
+) -> Result<ProductCompletionResultDto, String> {
+    complete_products_with_stock_scope(state, &query, &mode, limit, true)
+}
+
+fn load_canonical_field_values(conn: &Connection, field: &str) -> Result<Vec<String>, String> {
+    let sql = match field {
+        "color" => {
+            "SELECT TRIM(color) AS val, MAX(is_active) AS has_active, COUNT(*) AS cnt
+             FROM products
+             WHERE color IS NOT NULL AND TRIM(color) != ''
+             GROUP BY TRIM(color)
+             ORDER BY has_active DESC, cnt DESC, val ASC"
+        }
+        "size" => {
+            "SELECT TRIM(size) AS val, MAX(is_active) AS has_active, COUNT(*) AS cnt
+             FROM products
+             WHERE size IS NOT NULL AND TRIM(size) != ''
+             GROUP BY TRIM(size)
+             ORDER BY has_active DESC, cnt DESC, val ASC"
+        }
+        "category" => {
+            "SELECT TRIM(d.name) AS val, MAX(COALESCE(p.is_active, 0)) AS has_active, COUNT(p.id) AS cnt
+             FROM departments d
+             LEFT JOIN products p ON p.department_id = d.id
+             WHERE d.deleted_at IS NULL AND TRIM(d.name) != ''
+             GROUP BY d.id, TRIM(d.name)
+             ORDER BY has_active DESC, cnt DESC, val ASC"
+        }
+        other => return Err(format!("Campo de catálogo inválido: {other}")),
+    };
+
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+
+    let mut seen = HashSet::new();
+    let mut values = Vec::new();
+    for row in rows {
+        let val = row.map_err(|e| e.to_string())?;
+        let norm = normalize_text(&val);
+        if !norm.is_empty() && seen.insert(norm) {
+            values.push(val);
+        }
+    }
+    values.sort_by(|a, b| normalize_text(a).cmp(&normalize_text(b)).then_with(|| a.cmp(b)));
+    Ok(values)
+}
+
+pub fn complete_catalog_field_headless(
+    state: &AppState,
+    field: String,
+    query: String,
+    limit: Option<i64>,
+) -> Result<FieldCompletionResultDto, String> {
+    let conn = state.conn()?;
+    let values = load_canonical_field_values(&conn, field.trim())?;
+    let lim = limit.unwrap_or(25).clamp(1, 500) as usize;
+    let norm_query = normalize_text(&query);
+
+    let mut scored: Vec<(u8, String)> = Vec::new();
+    for val in values {
+        if norm_query.is_empty() {
+            scored.push((0, val));
+            continue;
+        }
+        let norm_val = normalize_text(&val);
+        let rank = if norm_val == norm_query {
+            Some(0)
+        } else if norm_val.starts_with(&norm_query) {
+            Some(1)
+        } else if matches_word_boundary(&norm_val, &norm_query) {
+            Some(2)
+        } else if norm_val.contains(&norm_query) {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(r) = rank {
+            scored.push((r, val));
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| normalize_text(&a.1).cmp(&normalize_text(&b.1)))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    let all_candidates: Vec<String> = scored.iter().map(|(_, v)| v.clone()).collect();
+    let common_prefix = if norm_query.is_empty() {
+        None
+    } else {
+        compute_common_prefix(&all_candidates, &norm_query)
+    };
+    let total_matches = scored.len();
+    let truncated = total_matches > lim;
+    let items: Vec<String> = scored.into_iter().take(lim).map(|(_, v)| v).collect();
+
+    Ok(FieldCompletionResultDto {
+        items,
+        total_matches,
+        truncated,
+        common_prefix,
+    })
+}
+
+pub fn get_catalog_parse_vocab_headless(state: &AppState) -> Result<CatalogParseVocabDto, String> {
+    let conn = state.conn()?;
+    let colors = load_canonical_field_values(&conn, "color")?;
+    let sizes = load_canonical_field_values(&conn, "size")?;
+
+    let mut color_tokens: HashSet<String> = HashSet::new();
+    for color in &colors {
+        for tok in tokenize_alnum(color) {
+            color_tokens.insert(tok);
+        }
+    }
+
+    let mut models_set: BTreeSet<String> = BTreeSet::new();
+
+    // (1) product_groups.base_description / name
+    let mut group_stmt = conn
+        .prepare("SELECT name, COALESCE(base_description, '') FROM product_groups")
+        .map_err(|e| e.to_string())?;
+    let group_rows = group_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    for row in group_rows {
+        let (group_name, base_desc) = row.map_err(|e| e.to_string())?;
+        for text in [group_name, base_desc] {
+            let tokens = tokenize_alnum(&text);
+            let valid: Vec<String> = tokens
+                .into_iter()
+                .filter(|t| !is_excluded_model_token(t, &color_tokens))
+                .collect();
+            for tok in valid {
+                models_set.insert(tok);
+            }
+        }
+    }
+
+    // (2) tokens after modelo|mod|model|no|ref in products.name
+    // (3) tokens in products.name of rows with distinct non-empty size
+    let mut prod_stmt = conn
+        .prepare("SELECT name, COALESCE(size, '') FROM products")
+        .map_err(|e| e.to_string())?;
+    let prod_rows = prod_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    for row in prod_rows {
+        let (name, size) = row.map_err(|e| e.to_string())?;
+        let name_tokens = tokenize_alnum(&name);
+        for pair in name_tokens.windows(2) {
+            if MODEL_MARKER_WORDS.contains(&pair[0].as_str())
+                && !is_excluded_model_token(&pair[1], &color_tokens)
+            {
+                models_set.insert(pair[1].clone());
+            }
+        }
+        let size_tokens: HashSet<String> = tokenize_alnum(&size).into_iter().collect();
+        if !size_tokens.is_empty() {
+            for tok in name_tokens {
+                if !size_tokens.contains(&tok) && !is_excluded_model_token(&tok, &color_tokens) {
+                    models_set.insert(tok);
+                }
+            }
+        }
+    }
+
+    Ok(CatalogParseVocabDto {
+        colors,
+        sizes,
+        models: models_set.into_iter().collect(),
+    })
 }
 
 struct ExistingProductRow {
@@ -430,9 +897,8 @@ fn normalize_product_input(input: ProductUpsertInput) -> Result<NormalizedProduc
     if barcode.is_empty() || name.is_empty() {
         return Err("Barcode and product name are required".to_string());
     }
-    if input.price_cents < 0 || input.cost_cents < 0 {
-        return Err("Price and cost must be non-negative".to_string());
-    }
+    let price_cents = super::validate_money_range(input.price_cents, "El precio")?;
+    let cost_cents = super::validate_money_range(input.cost_cents, "El costo")?;
     let sku = input
         .sku
         .as_deref()
@@ -467,8 +933,8 @@ fn normalize_product_input(input: ProductUpsertInput) -> Result<NormalizedProduc
         category,
         size,
         color,
-        price_cents: input.price_cents,
-        cost_cents: input.cost_cents,
+        price_cents,
+        cost_cents,
         active: input.active,
     })
 }
@@ -750,6 +1216,49 @@ pub async fn search_products(
         limit.unwrap_or(50).clamp(1, 500),
         true,
     )
+}
+
+#[tauri::command]
+pub async fn complete_products(
+    state: tauri::State<'_, AppState>,
+    query: String,
+    mode: String,
+    limit: Option<i64>,
+    cashier_nonce: Option<String>,
+) -> Result<ProductCompletionResultDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "products_read").await?;
+    let allow_stock = {
+        let conn = state.conn()?;
+        crate::cashier::current(&conn)?
+            .ok_or(DENIED)?
+            .account
+            .allows("stock_local")
+    };
+    complete_products_with_stock_scope(&state, &query, &mode, limit, allow_stock)
+}
+
+#[tauri::command]
+pub async fn complete_catalog_field(
+    state: tauri::State<'_, AppState>,
+    field: String,
+    query: String,
+    limit: Option<i64>,
+    cashier_nonce: Option<String>,
+) -> Result<FieldCompletionResultDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "products_read").await?;
+    complete_catalog_field_headless(&state, field, query, limit)
+}
+
+#[tauri::command]
+pub async fn get_catalog_parse_vocab(
+    state: tauri::State<'_, AppState>,
+    cashier_nonce: Option<String>,
+) -> Result<CatalogParseVocabDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "products_read").await?;
+    get_catalog_parse_vocab_headless(&state)
 }
 
 #[tauri::command]

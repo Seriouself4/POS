@@ -1,5 +1,8 @@
+import { listen } from '@tauri-apps/api/event';
 import { protectedInvoke as invoke } from './session';
 import type {
+  CatalogParseVocabDto,
+  ClientCompletionResultDto,
   ClientDto,
   CompleteExchangeInput,
   ConflictResolutionAction,
@@ -11,21 +14,29 @@ import type {
   ExchangePreviewDto,
   ExchangePreviewInput,
   ExchangeResultDto,
+  FieldCompletionResultDto,
   GeneratedBarcodeDto,
   LabelPrinterConfigDto,
+  LayawayDetailDto,
   LayawayDto,
+  ListLayawaysFilter,
   OpenLayawayInput,
   PaymentMethod,
   PendingConflictDto,
   PrintLabelResultDto,
+  ProductCompletionMode,
+  ProductCompletionResultDto,
   ProductStockDto,
   ProductStoreStockDto,
   ProductUpsertInput,
+  RecordLayawayPaymentsInput,
   ResetRestockQueueResponseDto,
   RestockPreferencesDto,
   RestockQueueResponseDto,
   SaleDetailDto,
   SaleReceiptDto,
+  InventorySummaryDto,
+  InventorySummaryQuery,
   SalesGroupBy,
   SalesReportResponseDto,
   SaleSummaryDto,
@@ -225,6 +236,30 @@ export function listActiveLayaways(args: {
   return invoke<LayawayDto[]>('list_active_layaways', args);
 }
 
+export function listLayaways(
+  filter?: ListLayawaysFilter,
+): Promise<LayawayDto[]> {
+  return invoke<LayawayDto[]>('list_layaways', filter ? { filter } : {});
+}
+
+export function getLayawayDetail(
+  layawayId: string,
+): Promise<LayawayDetailDto> {
+  return invoke<LayawayDetailDto>('get_layaway_detail', { layawayId });
+}
+
+export function recordLayawayPayments(
+  input: RecordLayawayPaymentsInput,
+): Promise<LayawayDto> {
+  return invoke<LayawayDto>('record_layaway_payments', { input });
+}
+
+export function returnExpiredLayaway(
+  layawayId: string,
+): Promise<LayawayDto> {
+  return invoke<LayawayDto>('return_expired_layaway', { layawayId });
+}
+
 export function getOverdue60dLayaways(): Promise<LayawayDto[]> {
   return invoke<LayawayDto[]>('get_overdue_60d_layaways');
 }
@@ -262,16 +297,45 @@ export function closeCorte(args: {
   countedCashCents: number;
   notes?: string | null;
   cashierName: string;
+  dateIso?: string | null;
 }): Promise<CorteClosedDto> {
   return invoke<CorteClosedDto>('close_corte', args);
 }
 
 // 7. Reports & Restock Queue
+export function getInventorySummary(query: InventorySummaryQuery) {
+  return invoke<InventorySummaryDto>('get_inventory_summary', { query });
+}
+
+type ExportScope = { storeId: string | null; offlineFallback: boolean };
+
+export function exportInventorySummaryCsv(query: InventorySummaryQuery, expectedScope: ExportScope) {
+  return invoke<CsvExportResultDto>('export_inventory_summary_csv', {
+    query, expectedScope, filenameHint: `inventario-${query.groupBy}`,
+  });
+}
+
+export function downloadCsv(result: CsvExportResultDto) {
+  if (result.savedPath || typeof URL.createObjectURL !== 'function') return;
+  const blob = new Blob([result.csvContent], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = result.filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
 export function getSalesReport(args: {
   startUtc: string;
   endUtc: string;
   storeId?: string | null;
   groupBy: SalesGroupBy;
+  tzName?: string;
+  tzOffsetMinutes?: number;
+  includeApprox?: boolean;
 }): Promise<SalesReportResponseDto> {
   return invoke<SalesReportResponseDto>('get_sales_report', args);
 }
@@ -302,6 +366,7 @@ export function setRestockPinnedStore(args: {
 
 export function exportSalesReportCsv(args: {
   query: Parameters<typeof getSalesReport>[0];
+  expectedScope: ExportScope;
   filenameHint: string;
 }): Promise<CsvExportResultDto> {
   return invoke<CsvExportResultDto>('export_sales_report_csv', args);
@@ -318,4 +383,48 @@ export function resolveConflict(args: {
   note?: string;
 }): Promise<void> {
   return invoke<void>('cashier_resolve_conflict', args);
+}
+
+// 9. Completion & Catalog Parsing
+export function completeProducts(
+  query: string,
+  mode: ProductCompletionMode,
+  limit?: number,
+): Promise<ProductCompletionResultDto> {
+  const args = limit !== undefined ? { query, mode, limit } : { query, mode };
+  return invoke<ProductCompletionResultDto>('complete_products', args);
+}
+
+export function completeCatalogField(
+  field: 'color' | 'size' | 'category',
+  query: string,
+  limit?: number,
+): Promise<FieldCompletionResultDto> {
+  const args = limit !== undefined ? { field, query, limit } : { field, query };
+  return invoke<FieldCompletionResultDto>('complete_catalog_field', args);
+}
+
+export function getCatalogParseVocab(): Promise<CatalogParseVocabDto> {
+  return invoke<CatalogParseVocabDto>('get_catalog_parse_vocab');
+}
+
+export function completeClients(
+  query: string,
+  limit?: number,
+): Promise<ClientCompletionResultDto> {
+  const args = limit !== undefined ? { query, limit } : { query };
+  return invoke<ClientCompletionResultDto>('complete_clients', args);
+}
+
+export async function onCatalogUpdated(cb: () => void): Promise<() => void> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+    return () => {};
+  }
+  try {
+    return await listen('catalog:updated', () => {
+      cb();
+    });
+  } catch {
+    return () => {};
+  }
 }

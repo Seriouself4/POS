@@ -24,6 +24,7 @@ tauri = { version = "2", features = [] }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+unicode-normalization.workspace = true
 uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]

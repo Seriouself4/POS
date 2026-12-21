@@ -183,6 +183,16 @@ pub struct ExchangeCompletedPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayawayPaymentLegPayload {
+    pub payment_id: Uuid,
+    pub payment_method: String,
+    pub amount_cents: Money,
+    pub tendered_cents: Money,
+    pub change_cents: Money,
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayawayItemPayload {
     pub product_id: Uuid,
     pub barcode_snapshot: String,
@@ -190,6 +200,10 @@ pub struct LayawayItemPayload {
     pub quantity: i64,
     pub unit_price_cents: Money,
     pub line_total_cents: Money,
+    #[serde(default)]
+    pub size_snapshot: Option<String>,
+    #[serde(default)]
+    pub color_snapshot: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +218,10 @@ pub struct LayawayOpenedPayload {
     pub initial_payment_cents: Money,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_payment: Option<LayawayInitialPaymentPayload>,
+    #[serde(default)]
+    pub initial_payments: Vec<LayawayPaymentLegPayload>,
+    #[serde(default)]
+    pub client_phone_snapshot: Option<String>,
     pub remaining_cents: Money,
     pub cashier_id: Option<Uuid>,
     pub opened_at: DateTime<Utc>,
@@ -233,6 +251,10 @@ pub struct LayawayPaymentPayload {
     pub completed: bool,
     pub deduct_stock: bool,
     pub delete_client: bool,
+    #[serde(default)]
+    pub batch_id: Option<Uuid>,
+    #[serde(default)]
+    pub legs: Vec<LayawayPaymentLegPayload>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,4 +374,175 @@ pub struct LayawayCancelledPayload {
     pub layaway_id: Uuid,
     pub store_id: Uuid,
     pub cancelled_at: DateTime<Utc>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub cashier_id: Option<Uuid>,
+    #[serde(default)]
+    pub cashier_name: Option<String>,
+    #[serde(default)]
+    pub stock_effect: Option<String>,
+    #[serde(default)]
+    pub stock_restored: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_v2_layaway_payloads_deserialize_without_new_fields() {
+        let id = Uuid::nil();
+        let ts = "2026-01-01T12:00:00Z";
+
+        let opened_json = serde_json::json!({
+            "layaway_id": id,
+            "store_id": id,
+            "client_id": id,
+            "client_name_snapshot": "Ana",
+            "client_phone": "5551234",
+            "ticket_number": "AP-1",
+            "total_cents": 20000,
+            "initial_payment_cents": 5000,
+            "remaining_cents": 15000,
+            "cashier_id": id,
+            "opened_at": ts,
+            "items": [{
+                "product_id": id,
+                "barcode_snapshot": "123",
+                "product_name_snapshot": "Camisa",
+                "quantity": 1,
+                "unit_price_cents": 20000,
+                "line_total_cents": 20000
+            }]
+        });
+        let opened: LayawayOpenedPayload = serde_json::from_value(opened_json).unwrap();
+        assert!(opened.initial_payments.is_empty());
+        assert_eq!(opened.client_phone_snapshot, None);
+        assert_eq!(opened.items[0].size_snapshot, None);
+        assert_eq!(opened.items[0].color_snapshot, None);
+
+        let payment_json = serde_json::json!({
+            "payment_id": id,
+            "layaway_id": id,
+            "store_id": id,
+            "client_id": id,
+            "amount_cents": 5000,
+            "new_paid_cents": 10000,
+            "new_remaining_cents": 10000,
+            "payment_method": "cash",
+            "reference": null,
+            "cashier_id": id,
+            "paid_at": ts,
+            "completed": false,
+            "deduct_stock": false,
+            "delete_client": false
+        });
+        let payment: LayawayPaymentPayload = serde_json::from_value(payment_json).unwrap();
+        assert_eq!(payment.batch_id, None);
+        assert!(payment.legs.is_empty());
+
+        let cancelled_json = serde_json::json!({
+            "layaway_id": id,
+            "store_id": id,
+            "cancelled_at": ts
+        });
+        let cancelled: LayawayCancelledPayload = serde_json::from_value(cancelled_json).unwrap();
+        assert_eq!(cancelled.reason, None);
+        assert_eq!(cancelled.cashier_id, None);
+        assert_eq!(cancelled.cashier_name, None);
+        assert_eq!(cancelled.stock_effect, None);
+        assert_eq!(cancelled.stock_restored, None);
+    }
+
+    #[test]
+    fn multi_leg_and_lifecycle_layaway_payloads_round_trip() {
+        let now = Utc::now();
+        let leg1 = LayawayPaymentLegPayload {
+            payment_id: Uuid::new_v4(),
+            payment_method: "cash".to_string(),
+            amount_cents: Money(3_000),
+            tendered_cents: Money(5_000),
+            change_cents: Money(2_000),
+            reference: None,
+        };
+        let leg2 = LayawayPaymentLegPayload {
+            payment_id: Uuid::new_v4(),
+            payment_method: "card".to_string(),
+            amount_cents: Money(2_000),
+            tendered_cents: Money(2_000),
+            change_cents: Money(0),
+            reference: Some("AUTH-42".to_string()),
+        };
+
+        let opened = LayawayOpenedPayload {
+            layaway_id: Uuid::new_v4(),
+            store_id: Uuid::new_v4(),
+            client_id: Uuid::new_v4(),
+            client_name_snapshot: "Luis".to_string(),
+            client_phone: Some("555-0101".to_string()),
+            ticket_number: Some("AP-42".to_string()),
+            total_cents: Money(10_000),
+            initial_payment_cents: Money(5_000),
+            initial_payment: Some(LayawayInitialPaymentPayload {
+                payment_id: leg1.payment_id,
+                payment_method: "cash".to_string(),
+                reference: None,
+            }),
+            initial_payments: vec![leg1.clone(), leg2.clone()],
+            client_phone_snapshot: Some("555-0101".to_string()),
+            remaining_cents: Money(5_000),
+            cashier_id: Some(Uuid::new_v4()),
+            opened_at: now,
+            items: vec![LayawayItemPayload {
+                product_id: Uuid::new_v4(),
+                barcode_snapshot: "7500001".to_string(),
+                product_name_snapshot: "Pantalon".to_string(),
+                quantity: 1,
+                unit_price_cents: Money(10_000),
+                line_total_cents: Money(10_000),
+                size_snapshot: Some("32".to_string()),
+                color_snapshot: Some("Negro".to_string()),
+            }],
+        };
+        let opened_rt: LayawayOpenedPayload =
+            serde_json::from_str(&serde_json::to_string(&opened).unwrap()).unwrap();
+        assert_eq!(opened_rt, opened);
+
+        let payment = LayawayPaymentPayload {
+            payment_id: leg1.payment_id,
+            layaway_id: opened.layaway_id,
+            store_id: opened.store_id,
+            client_id: Some(opened.client_id),
+            amount_cents: Money(5_000),
+            new_paid_cents: Money(10_000),
+            new_remaining_cents: Money(0),
+            payment_method: "mixed".to_string(),
+            reference: None,
+            cashier_id: opened.cashier_id,
+            paid_at: now,
+            completed: true,
+            deduct_stock: true,
+            delete_client: true,
+            batch_id: Some(Uuid::new_v4()),
+            legs: vec![leg1, leg2],
+        };
+        let payment_rt: LayawayPaymentPayload =
+            serde_json::from_str(&serde_json::to_string(&payment).unwrap()).unwrap();
+        assert_eq!(payment_rt, payment);
+
+        let cancelled = LayawayCancelledPayload {
+            layaway_id: opened.layaway_id,
+            store_id: opened.store_id,
+            cancelled_at: now,
+            reason: Some("Cliente cancelo".to_string()),
+            cashier_id: opened.cashier_id,
+            cashier_name: Some("Cajera".to_string()),
+            stock_effect: Some("restored".to_string()),
+            stock_restored: Some(true),
+        };
+        let cancelled_rt: LayawayCancelledPayload =
+            serde_json::from_str(&serde_json::to_string(&cancelled).unwrap()).unwrap();
+        assert_eq!(cancelled_rt, cancelled);
+    }
 }

@@ -62,6 +62,11 @@ vi.mock('../lib/ipc', () => ({
   exportSalesReportCsv: vi.fn(),
   listPendingConflicts: vi.fn(),
   resolveConflict: vi.fn(),
+  completeProducts: vi.fn(),
+  completeCatalogField: vi.fn(),
+  getCatalogParseVocab: vi.fn(),
+  completeClients: vi.fn(),
+  onCatalogUpdated: vi.fn(),
 }));
 
 const mockedIpc = vi.mocked(ipc);
@@ -218,6 +223,32 @@ describe('CatalogView label panel', () => {
     vi.clearAllMocks();
     mockedIpc.searchProducts.mockResolvedValue([SAVED_PRODUCT]);
     mockedIpc.listProductStoreInventories.mockResolvedValue([]);
+    mockedIpc.completeProducts.mockResolvedValue({
+      items: [SAVED_PRODUCT],
+      totalMatches: 1,
+      truncated: false,
+      exactBarcodeMatch: SAVED_PRODUCT,
+      commonPrefix: null,
+      uniqueProduct: true,
+    });
+    mockedIpc.completeCatalogField.mockResolvedValue({
+      items: [],
+      totalMatches: 0,
+      truncated: false,
+      commonPrefix: null,
+    });
+    mockedIpc.getCatalogParseVocab.mockResolvedValue({
+      colors: [],
+      sizes: [],
+      models: [],
+    });
+    mockedIpc.completeClients.mockResolvedValue({
+      items: [],
+      totalMatches: 0,
+      truncated: false,
+      commonPrefix: null,
+    });
+    mockedIpc.onCatalogUpdated.mockResolvedValue(() => {});
     mockedIpc.generateProductBarcode.mockResolvedValue({
       barcode: '02884200',
       symbology: 'upc_e',
@@ -259,19 +290,23 @@ describe('CatalogView label panel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Generar código' }));
     await waitFor(() =>
       expect(mockedIpc.generateProductBarcode).toHaveBeenCalledWith({
-        size: 'M',
+        size: null,
       }),
     );
     expect(
       (container.querySelector('#prod-barcode') as HTMLInputElement).value,
     ).toBe('02884200');
 
-    // Load saved product via exact barcode blur
+    // Load saved product via completion selection
     const barcodeInput = container.querySelector(
       '#prod-barcode',
     ) as HTMLInputElement;
+    fireEvent.focus(barcodeInput);
     fireEvent.change(barcodeInput, { target: { value: '00285360' } });
-    fireEvent.blur(barcodeInput);
+    const option = await screen.findByRole('option', {
+      name: /00285360 — Camisa Oxford Azul/i,
+    });
+    fireEvent.mouseDown(option);
 
     await waitFor(() => expect(printBtn).toBeEnabled());
 

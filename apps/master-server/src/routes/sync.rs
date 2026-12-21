@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use pos_core::domain::inventory::{should_apply_price_lww, validate_event_authority, StoreRole};
 use pos_core::sync::protocol::{
     CashMovementPayload, CorteClosedPayload, DepartmentUpsertPayload, ExchangeCompletedPayload,
-    InventoryAdjustedPayload, LayawayOpenedPayload, LayawayPaymentPayload, PriceUpdatePayload,
+    InventoryAdjustedPayload, LayawayOpenedPayload, LayawayPaymentLegPayload,
+    LayawayPaymentPayload, PriceUpdatePayload,
     ProductUpsertPayload, PromotionUpsertPayload, PullEventsQuery, PullEventsResponse,
     PushEventResult, PushEventStatus, PushEventsRequest, PushEventsResponse, SaleCompletedPayload,
     ServerSyncEvent, SyncEnvelope, SyncEvent, SYNC_PROTOCOL_VERSION,
@@ -78,6 +79,42 @@ impl From<sqlx::Error> for SyncApiError {
         Self::internal(format!("sync database error: {e}"))
     }
 }
+fn validate_layaway_legs(legs: &[LayawayPaymentLegPayload], expected_total: i64) -> bool {
+    if expected_total < 0 {
+        return false;
+    }
+    if legs.is_empty() {
+        return expected_total == 0;
+    }
+    let mut sum: i64 = 0;
+    for leg in legs {
+        let amt = leg.amount_cents.0;
+        let tendered = leg.tendered_cents.0;
+        let change = leg.change_cents.0;
+        if amt <= 0 {
+            return false;
+        }
+        match leg.payment_method.as_str() {
+            "cash" => {
+                if tendered < amt || change != tendered - amt {
+                    return false;
+                }
+            }
+            "card" | "transfer" | "voucher" => {
+                if change != 0 || tendered != amt {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        let Some(next) = sum.checked_add(amt) else {
+            return false;
+        };
+        sum = next;
+    }
+    sum == expected_total
+}
+
 async fn authorize(
     tx: &mut Transaction<'_, Postgres>,
     env: &mut SyncEnvelope,
@@ -299,17 +336,68 @@ async fn authorize(
                 .fetch_one(&mut **tx)
                 .await?
         }
-        SyncEvent::LayawayCancelled(p) => allowed("layaways")
-            && p.store_id == store
-            && sqlx::query_scalar::<_, Uuid>(
-                "SELECT id FROM layaways WHERE id=$1 AND store_id=$2 AND status='open' FOR UPDATE",
+        SyncEvent::LayawayCancelled(p) => {
+            if !allowed("layaways")
+                || p.store_id != store
+                || !matches!(
+                    p.reason.as_deref(),
+                    None | Some("cancelled") | Some("expired_return")
+                )
+            {
+                return Ok(false);
+            }
+            if !stamp(&mut p.cashier_id) {
+                return Ok(false);
+            }
+            let Some(row) = sqlx::query(
+                "SELECT status, opened_at, stock_already_deducted FROM layaways WHERE id=$1 AND store_id=$2 FOR UPDATE",
             )
             .bind(p.layaway_id)
             .bind(store)
             .fetch_optional(&mut **tx)
             .await?
-            .is_some(),
+            else {
+                return Ok(false);
+            };
+            let status: String = row.get("status");
+            let opened_at: DateTime<Utc> = row.get("opened_at");
+            if p.reason.as_deref() == Some("expired_return")
+                && (env.occurred_at - opened_at).num_days() <= 60
+            {
+                return Ok(false);
+            }
+            if status != "open" {
+                p.stock_restored = Some(false);
+                p.stock_effect = Some("no_stock_change".to_string());
+                return Ok(true);
+            }
+            let stock_already_deducted: bool = row.get("stock_already_deducted");
+            let has_items: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM layaway_items WHERE layaway_id=$1)",
+            )
+            .bind(p.layaway_id)
+            .fetch_one(&mut **tx)
+            .await?;
+            let stock_restored = stock_already_deducted && has_items;
+            p.stock_restored = Some(stock_restored);
+            p.stock_effect = Some(
+                if !has_items {
+                    "no_stock_change"
+                } else if stock_already_deducted {
+                    "restored_deducted_stock"
+                } else {
+                    "reservation_released"
+                }
+                .to_string(),
+            );
+            true
+        }
         SyncEvent::LayawayOpened(p) => {
+            let payment_valid = if !p.initial_payments.is_empty() {
+                validate_layaway_legs(&p.initial_payments, p.initial_payment_cents.0)
+            } else {
+                p.initial_payment.is_none() || p.initial_payment_cents.0 > 0
+            };
             allowed("layaways")
                 && p.store_id == store
                 && stamp(&mut p.cashier_id)
@@ -317,7 +405,7 @@ async fn authorize(
                 && p.remaining_cents.0 >= 0
                 && p.initial_payment_cents.0.checked_add(p.remaining_cents.0)
                     == Some(p.total_cents.0)
-                && (p.initial_payment.is_none() || p.initial_payment_cents.0 > 0)
+                && payment_valid
                 && !p.items.is_empty()
                 && p.items.iter().all(|i| i.quantity > 0)
                 && !sqlx::query_scalar::<_, bool>(
@@ -333,6 +421,7 @@ async fn authorize(
                 || p.store_id != store
                 || !stamp(&mut p.cashier_id)
                 || p.amount_cents.0 <= 0
+                || (!p.legs.is_empty() && !validate_layaway_legs(&p.legs, p.amount_cents.0))
             {
                 return Ok(false);
             }
@@ -616,15 +705,43 @@ pub async fn apply_event_projection(
             Ok(())
         }
         SyncEvent::LayawayCancelled(p) => {
-            let restore=sqlx::query_scalar::<_,bool>("UPDATE layaways SET status='cancelled', updated_at=$3 WHERE id=$1 AND store_id=$2 AND status='open' RETURNING stock_already_deducted")
-                .bind(p.layaway_id).bind(p.store_id).bind(p.cancelled_at).fetch_optional(&mut **tx).await?;
+            let items = sqlx::query(
+                "SELECT product_id, quantity FROM layaway_items WHERE layaway_id=$1 ORDER BY id",
+            )
+            .bind(p.layaway_id)
+            .fetch_all(&mut **tx)
+            .await?;
+            let closed_reason = p.reason.as_deref().unwrap_or("cancelled");
+            let closed_by_cashier_id = p
+                .cashier_id
+                .or_else(|| envelope.auth.as_ref().map(|a| a.actor_id));
+            let has_items = !items.is_empty();
+            let restore = sqlx::query_scalar::<_, bool>(
+                "UPDATE layaways
+                 SET status='cancelled',
+                     closed_reason=$4,
+                     closed_at=$3,
+                     closed_by_cashier_id=$5,
+                     closed_by_name=$6,
+                     closed_stock_effect=CASE
+                         WHEN NOT $7 THEN 'no_stock_change'
+                         WHEN stock_already_deducted THEN 'restored_deducted_stock'
+                         ELSE 'reservation_released'
+                     END,
+                     updated_at=$3
+                 WHERE id=$1 AND store_id=$2 AND status='open'
+                 RETURNING stock_already_deducted",
+            )
+            .bind(p.layaway_id)
+            .bind(p.store_id)
+            .bind(p.cancelled_at)
+            .bind(closed_reason)
+            .bind(closed_by_cashier_id)
+            .bind(&p.cashier_name)
+            .bind(has_items)
+            .fetch_optional(&mut **tx)
+            .await?;
             if restore == Some(true) {
-                let items = sqlx::query(
-                    "SELECT product_id,quantity FROM layaway_items WHERE layaway_id=$1 ORDER BY id",
-                )
-                .bind(p.layaway_id)
-                .fetch_all(&mut **tx)
-                .await?;
                 for (i, item) in items.iter().enumerate() {
                     apply_inventory_delta_row(
                         tx,
@@ -1122,12 +1239,16 @@ async fn project_layaway_opened(
     .execute(&mut **tx)
     .await?;
 
+    let client_phone_snapshot = p
+        .client_phone_snapshot
+        .as_deref()
+        .or(p.client_phone.as_deref());
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO layaways (
-            id, store_id, client_id, client_name_snapshot, ticket_number,
+            id, store_id, client_id, client_name_snapshot, client_phone_snapshot, ticket_number,
             total_cents, paid_cents, remaining_cents, status, cashier_id, opened_at, paid_at, stock_already_deducted
          )
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $8=0 THEN 'paid' ELSE 'open' END,$9,$10,CASE WHEN $8=0 THEN $10 ELSE NULL END,$8=0)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,CASE WHEN $9=0 THEN 'paid' ELSE 'open' END,$10,$11,CASE WHEN $9=0 THEN $11 ELSE NULL END,$9=0)
          ON CONFLICT (id) DO NOTHING
          RETURNING id",
     )
@@ -1135,6 +1256,7 @@ async fn project_layaway_opened(
     .bind(p.store_id)
     .bind(p.client_id)
     .bind(&p.client_name_snapshot)
+    .bind(client_phone_snapshot)
     .bind(&p.ticket_number)
     .bind(p.total_cents.0)
     .bind(p.initial_payment_cents.0)
@@ -1149,9 +1271,9 @@ async fn project_layaway_opened(
             sqlx::query(
                 "INSERT INTO layaway_items (
                     id, layaway_id, product_id, barcode_snapshot, product_name_snapshot,
-                    quantity, unit_price_cents, line_total_cents
+                    quantity, unit_price_cents, line_total_cents, size_snapshot, color_snapshot
                  )
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
             )
             .bind(Uuid::new_v4())
             .bind(p.layaway_id)
@@ -1161,6 +1283,8 @@ async fn project_layaway_opened(
             .bind(item.quantity)
             .bind(item.unit_price_cents.0)
             .bind(item.line_total_cents.0)
+            .bind(&item.size_snapshot)
+            .bind(&item.color_snapshot)
             .execute(&mut **tx)
             .await?;
             if p.remaining_cents.0 == 0 {
@@ -1178,9 +1302,51 @@ async fn project_layaway_opened(
                 .await?;
             }
         }
-        if let Some(pay) = &p.initial_payment {
-            sqlx::query("INSERT INTO layaway_payments(id,layaway_id,store_id,amount_cents,payment_method,reference,cashier_id,paid_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING")
-                .bind(pay.payment_id).bind(p.layaway_id).bind(p.store_id).bind(p.initial_payment_cents.0).bind(&pay.payment_method).bind(&pay.reference).bind(valid_cashier).bind(p.opened_at).execute(&mut **tx).await?;
+        if !p.initial_payments.is_empty() {
+            for leg in &p.initial_payments {
+                sqlx::query(
+                    "INSERT INTO layaway_payments (
+                        id, layaway_id, store_id, amount_cents, payment_method, reference,
+                        cashier_id, paid_at, batch_id, tendered_cents, change_cents
+                     )
+                     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                     ON CONFLICT (id) DO NOTHING",
+                )
+                .bind(leg.payment_id)
+                .bind(p.layaway_id)
+                .bind(p.store_id)
+                .bind(leg.amount_cents.0)
+                .bind(&leg.payment_method)
+                .bind(&leg.reference)
+                .bind(valid_cashier)
+                .bind(p.opened_at)
+                .bind(Some(event_id))
+                .bind(leg.tendered_cents.0)
+                .bind(leg.change_cents.0)
+                .execute(&mut **tx)
+                .await?;
+            }
+        } else if let Some(pay) = &p.initial_payment {
+            sqlx::query(
+                "INSERT INTO layaway_payments (
+                    id, layaway_id, store_id, amount_cents, payment_method, reference,
+                    cashier_id, paid_at, batch_id, tendered_cents, change_cents
+                 )
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(pay.payment_id)
+            .bind(p.layaway_id)
+            .bind(p.store_id)
+            .bind(p.initial_payment_cents.0)
+            .bind(&pay.payment_method)
+            .bind(&pay.reference)
+            .bind(valid_cashier)
+            .bind(p.opened_at)
+            .bind(Some(event_id))
+            .bind(p.initial_payment_cents.0)
+            .execute(&mut **tx)
+            .await?;
         }
         if p.remaining_cents.0 == 0 {
             sqlx::query("DELETE FROM clients WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM layaways WHERE client_id=$1 AND status='open')").bind(p.client_id).execute(&mut **tx).await?;
@@ -1197,23 +1363,53 @@ async fn project_layaway_payment(
     p: &LayawayPaymentPayload,
 ) -> Result<(), sqlx::Error> {
     let valid_cashier = resolve_existing_cashier(tx, p.cashier_id).await?;
-    sqlx::query(
-        "INSERT INTO layaway_payments (
-            id, layaway_id, store_id, amount_cents, payment_method, reference, cashier_id, paid_at
-         )
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-         ON CONFLICT (id) DO NOTHING",
-    )
-    .bind(p.payment_id)
-    .bind(p.layaway_id)
-    .bind(p.store_id)
-    .bind(p.amount_cents.0)
-    .bind(&p.payment_method)
-    .bind(&p.reference)
-    .bind(valid_cashier)
-    .bind(p.paid_at)
-    .execute(&mut **tx)
-    .await?;
+    let batch_id = p.batch_id.or(Some(event_id));
+    if !p.legs.is_empty() {
+        for leg in &p.legs {
+            sqlx::query(
+                "INSERT INTO layaway_payments (
+                    id, layaway_id, store_id, amount_cents, payment_method, reference,
+                    cashier_id, paid_at, batch_id, tendered_cents, change_cents
+                 )
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                 ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(leg.payment_id)
+            .bind(p.layaway_id)
+            .bind(p.store_id)
+            .bind(leg.amount_cents.0)
+            .bind(&leg.payment_method)
+            .bind(&leg.reference)
+            .bind(valid_cashier)
+            .bind(p.paid_at)
+            .bind(batch_id)
+            .bind(leg.tendered_cents.0)
+            .bind(leg.change_cents.0)
+            .execute(&mut **tx)
+            .await?;
+        }
+    } else {
+        sqlx::query(
+            "INSERT INTO layaway_payments (
+                id, layaway_id, store_id, amount_cents, payment_method, reference,
+                cashier_id, paid_at, batch_id, tendered_cents, change_cents
+             )
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0)
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(p.payment_id)
+        .bind(p.layaway_id)
+        .bind(p.store_id)
+        .bind(p.amount_cents.0)
+        .bind(&p.payment_method)
+        .bind(&p.reference)
+        .bind(valid_cashier)
+        .bind(p.paid_at)
+        .bind(batch_id)
+        .bind(p.amount_cents.0)
+        .execute(&mut **tx)
+        .await?;
+    }
 
     let status = if p.completed { "paid" } else { "open" };
     sqlx::query(

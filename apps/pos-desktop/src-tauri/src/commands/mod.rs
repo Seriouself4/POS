@@ -10,6 +10,35 @@ pub mod setup;
 
 use crate::db::{active_store_id, AppState};
 
+pub const MAX_MONEY_CENTS: i64 = 999_999_999;
+pub const MAX_QTY: i64 = 100_000;
+pub const MAX_DELTA: i64 = 100_000;
+
+pub fn validate_money_range(cents: i64, label: &str) -> Result<i64, String> {
+    if !(0..=MAX_MONEY_CENTS).contains(&cents) {
+        return Err(format!(
+            "{label} debe estar entre 0 y {MAX_MONEY_CENTS} centavos."
+        ));
+    }
+    Ok(cents)
+}
+
+pub fn validate_qty(qty: i64, label: &str) -> Result<i64, String> {
+    if !(1..=MAX_QTY).contains(&qty) {
+        return Err(format!("{label} debe estar entre 1 y {MAX_QTY}."));
+    }
+    Ok(qty)
+}
+
+pub fn validate_delta(delta: i64, label: &str) -> Result<i64, String> {
+    if delta == 0 || delta < -MAX_DELTA || delta > MAX_DELTA {
+        return Err(format!(
+            "{label} debe ser distinto de 0 y estar entre -{MAX_DELTA} y {MAX_DELTA}."
+        ));
+    }
+    Ok(delta)
+}
+
 fn account(state: &AppState) -> Result<pos_core::accounts::Account, String> {
     crate::cashier::current(&*state.conn()?)?
         .map(|s| s.account)

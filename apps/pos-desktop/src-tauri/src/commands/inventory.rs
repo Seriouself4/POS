@@ -53,6 +53,15 @@ pub fn adjust_inventory_headless(
     if delta_qty == 0 {
         return Err("delta_qty must be non-zero".to_string());
     }
+    match delta_qty.checked_abs() {
+        Some(abs) if abs <= crate::commands::MAX_DELTA => {}
+        _ => {
+            return Err(format!(
+                "delta_qty magnitude must not exceed {}",
+                crate::commands::MAX_DELTA
+            ));
+        }
+    }
     let mut conn = state.conn()?;
     let active_id = active_store_id(&conn)?;
     let target_store_id = resolve_target_store_id(&conn, store_id)?;
@@ -81,7 +90,9 @@ pub fn adjust_inventory_headless(
         .map_err(|e| e.to_string())?
         .unwrap_or(0);
 
-    let new_qty = current_qty + delta_qty;
+    let new_qty = current_qty
+        .checked_add(delta_qty)
+        .ok_or_else(|| "Stock quantity overflow".to_string())?;
     if new_qty < 0 {
         return Err(format!(
             "Insufficient stock: current {current_qty}, delta {delta_qty}"
@@ -154,8 +165,11 @@ pub fn quick_add_zero_stock_headless(
     if !TEMP_ALLOW_ZERO_STOCK_QUICK_ADD {
         return Err("Zero-stock quick add is currently disabled".to_string());
     }
-    if qty <= 0 {
-        return Err("qty must be greater than zero".to_string());
+    if qty <= 0 || qty > crate::commands::MAX_QTY {
+        return Err(format!(
+            "qty must be between 1 and {}",
+            crate::commands::MAX_QTY
+        ));
     }
 
     let mut conn = state.conn()?;
@@ -191,7 +205,9 @@ pub fn quick_add_zero_stock_headless(
         ));
     }
 
-    let new_qty = current_qty + qty;
+    let new_qty = current_qty
+        .checked_add(qty)
+        .ok_or_else(|| "Stock quantity overflow".to_string())?;
     tx.execute(
         "INSERT INTO store_inventory (store_id, product_id, quantity, min_stock, updated_at)
          VALUES (?1, ?2, ?3, 0, ?4)
@@ -283,4 +299,274 @@ pub async fn quick_add_zero_stock(
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
     let _lock = crate::cashier::authorize(&state, nonce, "adjustments").await?;
     quick_add_zero_stock_headless(&state, product_id, qty)
+}
+
+use pos_core::inventory_report::{
+    aggregate_inventory, inventory_summary_to_csv, InventoryItem, InventorySummaryQuery,
+    InventorySummaryResponse,
+};
+
+pub fn query_inventory_summary_sqlite(
+    conn: &Connection,
+    query: &InventorySummaryQuery,
+    store_id: &str,
+    offline_fallback: bool,
+) -> Result<InventorySummaryResponse, String> {
+    let store_name: String = conn
+        .query_row("SELECT name FROM stores WHERE id=?1", [store_id], |r| {
+            r.get(0)
+        })
+        .map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare(
+        "SELECT p.id,p.sku,p.barcode,p.name,COALESCE(pg.name,''),COALESCE(d.name,'General'),
+                COALESCE(p.color,''),COALESCE(p.size,''),COALESCE(si.quantity,0),
+                COALESCE(holds.apartados,0),COALESCE(holds.reserved,0),COALESCE(si.min_stock,p.min_stock)
+         FROM products p
+         LEFT JOIN product_groups pg ON pg.id=p.group_id
+         LEFT JOIN departments d ON d.id=p.department_id AND d.deleted_at IS NULL
+         LEFT JOIN store_inventory si ON si.product_id=p.id AND si.store_id=?1
+         LEFT JOIN (
+             SELECT li.product_id,SUM(li.quantity) apartados,
+                    SUM(CASE WHEN l.stock_already_deducted=0 THEN li.quantity ELSE 0 END) reserved
+             FROM layaway_items li JOIN layaways l ON l.id=li.layaway_id
+             WHERE l.status='open' AND l.store_id=?1 GROUP BY li.product_id
+         ) holds ON holds.product_id=p.id
+         WHERE p.is_active=1"
+    ).map_err(|e|e.to_string())?;
+    let items = stmt
+        .query_map([store_id], |r| {
+            Ok(InventoryItem {
+                product_id: r.get(0)?,
+                sku: r.get(1)?,
+                barcode: r.get(2)?,
+                name: r.get(3)?,
+                estilo: r.get(4)?,
+                category: r.get(5)?,
+                color: r.get(6)?,
+                size: r.get(7)?,
+                stock_qty: r.get(8)?,
+                apartados_qty: r.get(9)?,
+                reserved_un_deducted_qty: r.get(10)?,
+                min_stock: r.get(11)?,
+                store_id: store_id.into(),
+                store_name: store_name.clone(),
+                ..Default::default()
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(aggregate_inventory(
+        items,
+        query,
+        store_id.into(),
+        store_name,
+        offline_fallback,
+    ))
+}
+
+async fn inventory_summary_authorized(
+    state: &AppState,
+    query: InventorySummaryQuery,
+) -> Result<InventorySummaryResponse, String> {
+    let (local, target, offline, server_url, token, session_token) = {
+        let conn = state.conn()?;
+        let local = active_store_id(&conn)?;
+        let actor = crate::cashier::current(&conn)?.ok_or(DENIED)?;
+        let target = query
+            .store_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&local)
+            .to_string();
+        if target != local && !actor.account.allows("stock_other") {
+            return Err(DENIED.into());
+        }
+        if target == local && !actor.account.allows("stock_local") {
+            return Err(DENIED.into());
+        }
+        let offline: bool = conn
+            .query_row("SELECT offline FROM current_actor", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        (
+            local,
+            target,
+            offline,
+            crate::db::get_setting(&conn, "server_url")?.unwrap_or_default(),
+            crate::db::get_setting(&conn, "sync_token")?.unwrap_or_default(),
+            actor.token,
+        )
+    };
+    if target != local && !offline && !server_url.trim().is_empty() {
+        super::check_stock(state, Some(&target))?;
+        let mut remote_query = query.clone();
+        remote_query.store_id = Some(target.clone());
+        let result = state
+            .http
+            .get(format!(
+                "{}/api/v1/admin/reports/inventory",
+                server_url.trim().trim_end_matches('/')
+            ))
+            .bearer_auth(token.trim())
+            .header("x-cashier-session", session_token)
+            .query(&remote_query)
+            .timeout(std::time::Duration::from_secs(10))
+            .send()
+            .await;
+        match result {
+            Ok(response) if response.status().is_success() => {
+                let report = response
+                    .json::<InventorySummaryResponse>()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if report.store_id != target
+                    || report
+                        .rows
+                        .iter()
+                        .flat_map(|r| &r.items)
+                        .any(|i| i.store_id != target)
+                {
+                    return Err("Respuesta de inventario fuera de alcance".into());
+                }
+                return Ok(report);
+            }
+            Ok(response) => {
+                return Err(format!(
+                    "Inventario remoto rechazado ({})",
+                    response.status()
+                ))
+            }
+            Err(e) if !e.is_connect() && !e.is_timeout() => return Err(e.to_string()),
+            Err(_) => {}
+        }
+    }
+    // Offline fallback is always restricted to the active store and its grant.
+    if !super::account(state)?.allows("stock_local") {
+        return Err(DENIED.into());
+    }
+    let conn = state.conn()?;
+    query_inventory_summary_sqlite(&conn, &query, &local, offline || target != local)
+}
+
+#[tauri::command]
+pub async fn get_inventory_summary(
+    state: tauri::State<'_, AppState>,
+    query: InventorySummaryQuery,
+    cashier_nonce: Option<String>,
+) -> Result<InventorySummaryResponse, String> {
+    let _lock = crate::cashier::authorize(
+        &state,
+        cashier_nonce.as_deref().ok_or(DENIED)?,
+        "stock_local|stock_other",
+    )
+    .await?;
+    inventory_summary_authorized(&state, query).await
+}
+
+#[tauri::command]
+pub async fn export_inventory_summary_csv(
+    state: tauri::State<'_, AppState>,
+    query: InventorySummaryQuery,
+    filename_hint: Option<String>,
+    expected_scope: super::reports::ExportScope,
+    cashier_nonce: Option<String>,
+) -> Result<super::reports::CsvExportResultDto, String> {
+    let _lock = crate::cashier::authorize(
+        &state,
+        cashier_nonce.as_deref().ok_or(DENIED)?,
+        "stock_local|stock_other",
+    )
+    .await?;
+    let report = inventory_summary_authorized(&state, query).await?;
+    expected_scope.check(Some(&report.store_id), report.offline_fallback)?;
+    let csv_content = inventory_summary_to_csv(&report);
+    let hint = filename_hint.unwrap_or_else(|| "inventario".into());
+    let name: String = hint
+        .trim_end_matches(".csv")
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(100)
+        .collect();
+    let filename = format!("{}-{}.csv", name, Uuid::new_v4());
+    let downloads = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|home| std::path::PathBuf::from(home).join("Downloads"));
+    let target_dir = downloads
+        .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+        .unwrap_or_else(|| {
+            state
+                .db_path
+                .parent()
+                .unwrap_or(std::path::Path::new("."))
+                .join("exports")
+        });
+    std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+    let saved_path = target_dir.join(&filename);
+    let temp_path = saved_path.with_extension("tmp");
+    std::fs::write(&temp_path, &csv_content).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(&temp_path, &saved_path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(e.to_string());
+    }
+    Ok(super::reports::CsvExportResultDto {
+        filename,
+        saved_path: saved_path.to_string_lossy().into_owned(),
+        csv_content,
+    })
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+    #[test]
+    fn sqlite_summary_keeps_all_products_and_counts_only_local_reservations() {
+        let conn = Connection::open_in_memory().unwrap();
+        pos_core::db::sqlite::apply_migrations(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO stores(id,code,name,role,created_at,updated_at) VALUES
+               ('local','L','Local','master','now','now'),('other','O','Other','satellite','now','now');
+             WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<501)
+             INSERT INTO products(id,barcode,name,color,price_updated_at,price_updated_by_store_id,created_at,updated_at)
+                SELECT 'p'||x,'b'||x,'Jeans 32','STR BLEACH HS','now','local','now','now' FROM n;
+             INSERT INTO store_inventory(store_id,product_id,quantity,updated_at) VALUES
+                ('local','p1',7,'now'),('other','p1',99,'now');
+             INSERT INTO layaways(id,store_id,client_name_snapshot,status,total_cents,remaining_cents,stock_already_deducted,opened_at,updated_at) VALUES
+                ('l1','local','Fixture','open',100,100,0,'now','now'),
+                ('l2','local','Fixture','open',100,100,1,'now','now'),
+                ('l3','other','Fixture','open',100,100,0,'now','now'),
+                ('l4','local','Fixture','cancelled',100,100,0,'now','now');
+             INSERT INTO layaway_items(id,layaway_id,product_id,barcode_snapshot,product_name_snapshot,quantity,unit_price_cents,line_total_cents) VALUES
+                ('i1','l1','p1','b1','Jeans 32',2,100,200),
+                ('i2','l2','p1','b1','Jeans 32',3,100,300),
+                ('i3','l3','p1','b1','Jeans 32',4,100,400),
+                ('i4','l4','p1','b1','Jeans 32',5,100,500);"
+        ).unwrap();
+        let query = InventorySummaryQuery::default();
+        let report = query_inventory_summary_sqlite(&conn, &query, "local", false).unwrap();
+        assert_eq!(report.totals.sku_count, 501);
+        assert_eq!(report.totals.stock_qty, 7);
+        assert_eq!(report.totals.apartados_qty, 5);
+        assert_eq!(report.totals.reserved_un_deducted_qty, 2);
+        assert_eq!(report.totals.available_qty, 5);
+        assert_eq!(report.rows[0].label, "Stretch indigo");
+        let report = query_inventory_summary_sqlite(
+            &conn,
+            &InventorySummaryQuery {
+                size: Some("32".into()),
+                stock_filter: pos_core::inventory_report::StockFilter::InStock,
+                ..query
+            },
+            "local",
+            false,
+        )
+        .unwrap();
+        assert_eq!(report.totals.sku_count, 1);
+    }
 }

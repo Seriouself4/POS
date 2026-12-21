@@ -7,6 +7,8 @@ pub mod domain;
 #[cfg(feature = "epl")]
 pub mod epl;
 pub mod escpos;
+pub mod fabric_color;
+pub mod inventory_report;
 pub mod money;
 pub mod profile;
 pub mod reports;

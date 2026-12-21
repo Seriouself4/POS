@@ -50,6 +50,7 @@ fn snapshot_rows(
                             | "completed"
                             | "deduct_stock"
                             | "delete_client"
+                            | "stock_restored"
                     ) =>
                 {
                     serde_json::json!(n != 0)
@@ -153,32 +154,100 @@ pub(crate) fn snapshot_event(
             "layaway_cancelled",
             snapshot(
                 conn,
-                "SELECT id AS layaway_id,store_id,updated_at AS cancelled_at FROM layaways WHERE id=?1",
+                "SELECT id AS layaway_id,store_id,COALESCE(closed_at,updated_at) AS cancelled_at,closed_reason AS reason,NULLIF(closed_by_cashier_id,'') AS cashier_id,closed_by_name AS cashier_name,closed_stock_effect AS stock_effect,CASE WHEN closed_stock_effect='restored_deducted_stock' THEN 1 ELSE 0 END AS stock_restored FROM layaways WHERE id=?1",
                 id,
             )?,
         ),
         ("layaway", _) => {
             let mut data = snapshot(
                 conn,
-                "SELECT l.id AS layaway_id,l.store_id,l.client_id,client_name_snapshot,c.phone AS client_phone,ticket_number,total_cents,paid_cents AS initial_payment_cents,remaining_cents,NULL AS cashier_id,opened_at FROM layaways l LEFT JOIN clients c ON c.id=l.client_id WHERE l.id=?1",
+                "SELECT l.id AS layaway_id,l.store_id,l.client_id,client_name_snapshot,c.phone AS client_phone,l.client_phone_snapshot,ticket_number,total_cents,paid_cents AS initial_payment_cents,remaining_cents,NULL AS cashier_id,opened_at FROM layaways l LEFT JOIN clients c ON c.id=l.client_id WHERE l.id=?1",
                 id,
             )?;
             data["items"] = json!(snapshot_rows(
                 conn,
-                "SELECT product_id,barcode_snapshot,product_name_snapshot,quantity,unit_price_cents,line_total_cents FROM layaway_items WHERE layaway_id=?1 ORDER BY id",
+                "SELECT product_id,barcode_snapshot,product_name_snapshot,size_snapshot,color_snapshot,quantity,unit_price_cents,line_total_cents FROM layaway_items WHERE layaway_id=?1 ORDER BY id",
                 id
             )?);
-            data["initial_payment"] = snapshot_rows(conn,"SELECT id AS payment_id,payment_method,reference FROM layaway_payments WHERE layaway_id=?1 ORDER BY paid_at,id",id)?.into_iter().next().unwrap_or(serde_json::Value::Null);
+            let first_pay: Option<(String, Option<String>)> = conn
+                .query_row(
+                    "SELECT id, NULLIF(batch_id, '') FROM layaway_payments WHERE layaway_id=?1 ORDER BY paid_at ASC, id ASC LIMIT 1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let initial_legs = match first_pay {
+                Some((_, Some(batch_id))) => snapshot_rows(
+                    conn,
+                    "SELECT id AS payment_id,payment_method,amount_cents,tendered_cents,change_cents,reference FROM layaway_payments WHERE batch_id=?1 ORDER BY paid_at ASC, id ASC",
+                    &batch_id,
+                )?,
+                Some((pay_id, None)) => snapshot_rows(
+                    conn,
+                    "SELECT id AS payment_id,payment_method,amount_cents,tendered_cents,change_cents,reference FROM layaway_payments WHERE id=?1",
+                    &pay_id,
+                )?,
+                None => Vec::new(),
+            };
+            data["initial_payment"] = initial_legs
+                .first()
+                .map(|first| {
+                    json!({
+                        "payment_id": first["payment_id"],
+                        "payment_method": first["payment_method"],
+                        "reference": first["reference"],
+                    })
+                })
+                .unwrap_or(serde_json::Value::Null);
+            data["initial_payments"] = json!(initial_legs);
             ("layaway_opened", data)
         }
-        ("layaway_payment", _) => (
-            "layaway_payment_recorded",
-            snapshot(
+        ("layaway_payment", _) => {
+            let batch_id: Option<String> = conn
+                .query_row(
+                    "SELECT NULLIF(batch_id, '') FROM layaway_payments WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .flatten();
+            let (primary_id, legs) = match batch_id.as_deref() {
+                Some(bid) => {
+                    let rows = snapshot_rows(
+                        conn,
+                        "SELECT id AS payment_id,payment_method,amount_cents,tendered_cents,change_cents,reference FROM layaway_payments WHERE batch_id=?1 ORDER BY paid_at ASC, id ASC",
+                        bid,
+                    )?;
+                    let first_id = conn
+                        .query_row(
+                            "SELECT id FROM layaway_payments WHERE batch_id=?1 ORDER BY paid_at ASC, id ASC LIMIT 1",
+                            [bid],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or_else(|| id.to_string());
+                    (first_id, rows)
+                }
+                None => {
+                    let rows = snapshot_rows(
+                        conn,
+                        "SELECT id AS payment_id,payment_method,amount_cents,tendered_cents,change_cents,reference FROM layaway_payments WHERE id=?1",
+                        id,
+                    )?;
+                    (id.to_string(), rows)
+                }
+            };
+            let mut data = snapshot(
                 conn,
-                "SELECT p.id AS payment_id,p.layaway_id,p.store_id,l.client_id,p.amount_cents,l.paid_cents AS new_paid_cents,l.remaining_cents AS new_remaining_cents,p.payment_method,p.reference,NULL AS cashier_id,p.paid_at,l.remaining_cents=0 AS completed,0 AS deduct_stock,0 AS delete_client FROM layaway_payments p JOIN layaways l ON l.id=p.layaway_id WHERE p.id=?1",
-                id,
-            )?,
-        ),
+                "SELECT p.id AS payment_id,p.layaway_id,p.store_id,l.client_id,p.amount_cents,l.paid_cents AS new_paid_cents,l.remaining_cents AS new_remaining_cents,p.payment_method,p.reference,NULL AS cashier_id,p.paid_at,l.remaining_cents=0 AS completed,0 AS deduct_stock,0 AS delete_client,NULLIF(p.batch_id,'') AS batch_id FROM layaway_payments p JOIN layaways l ON l.id=p.layaway_id WHERE p.id=?1",
+                &primary_id,
+            )?;
+            data["legs"] = json!(legs);
+            ("layaway_payment_recorded", data)
+        }
         ("exchange", _) => {
             let mut data = snapshot(
                 conn,
@@ -218,6 +287,13 @@ pub(crate) fn snapshot_event(
 }
 
 pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
+    sync_once_with_app(state, None).await
+}
+
+pub async fn sync_once_with_app(
+    state: &AppState,
+    app_handle: Option<&tauri::AppHandle>,
+) -> Result<SyncResultDto, String> {
     let _gate = state.gate.lock().await;
     if crate::commands::setup::blocks_work(state)? {
         return Err("Setup in progress".into());
@@ -466,6 +542,7 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
     }
 
     let mut pulled_count: i64 = 0;
+    let mut catalog_updated = false;
     match pull_req.send().await {
         Ok(resp) if resp.status().is_success() => {
             let pull_body: PullEventsResponse = resp.json().await.map_err(|e| e.to_string())?;
@@ -483,7 +560,9 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
                 if already_local {
                     continue;
                 }
-                apply_typed_pull(&tx, &store_id, ev)?;
+                if apply_typed_pull(&tx, &store_id, ev)? {
+                    catalog_updated = true;
+                }
                 pulled_count += 1;
             }
             tx.execute(
@@ -494,6 +573,11 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
             set_setting(&tx, "last_sync_at", &now)?;
             set_setting(&tx, "last_sync_error", push_error.as_deref().unwrap_or(""))?;
             tx.commit().map_err(|e| e.to_string())?;
+            if catalog_updated {
+                if let Some(handle) = app_handle {
+                    let _ = tauri::Emitter::emit(handle, "catalog:updated", ());
+                }
+            }
             Ok(SyncResultDto {
                 pushed: pushed_count,
                 pulled: pulled_count,
@@ -569,7 +653,7 @@ fn apply_typed_pull(
     conn: &rusqlite::Connection,
     active_store: &str,
     ev: &pos_core::sync::protocol::ServerSyncEvent,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let envelope = &ev.envelope;
     let now = envelope.occurred_at.to_rfc3339();
     let role = match envelope.origin_role {
@@ -577,6 +661,7 @@ fn apply_typed_pull(
         pos_core::domain::inventory::StoreRole::Satellite => "satellite",
     };
     ensure_store(conn, envelope.origin_store_id, role, &now)?;
+    let mut catalog_changed = false;
     match &envelope.event {
         SyncEvent::DepartmentUpserted(p) => {
             let wire = p.department_id.to_string();
@@ -659,6 +744,7 @@ fn apply_typed_pull(
                 p.price_updated_at,
                 p.price_updated_by_store_id,
             )?;
+            catalog_changed = true;
         }
         SyncEvent::PriceUpdated(p) => {
             let id = local_product_id(conn, p.product_id)?;
@@ -670,6 +756,7 @@ fn apply_typed_pull(
                 p.changed_at,
                 p.changed_by_store_id,
             )?;
+            catalog_changed = true;
         }
         SyncEvent::SaleCompleted(p) => {
             apply_sale(conn, p, active_store, &now)?;
@@ -736,9 +823,96 @@ fn apply_typed_pull(
                 }
             }
         }
+        SyncEvent::LayawayCancelled(p) => {
+            let marker_key = format!("applied_layaway_cancel:{}", envelope.event_id);
+            let already_applied: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sync_state WHERE key=?1)",
+                    [&marker_key],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if !already_applied {
+                let layaway_wire = p.layaway_id.to_string();
+                let store_wire = p.store_id.to_string();
+                let local_layaway_id: Option<String> = conn
+                    .query_row(
+                        "SELECT id FROM layaways WHERE (id=?1 OR id=?2) AND store_id=?3 LIMIT 1",
+                        params![layaway_wire, format!("lay-{layaway_wire}"), store_wire],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                if let Some(ref local_id) = local_layaway_id {
+                    conn.execute(
+                        "UPDATE layaways SET status='cancelled',closed_reason=?2,closed_at=?3,closed_by_cashier_id=?4,closed_by_name=?5,closed_stock_effect=?6,updated_at=?7 WHERE id=?1",
+                        params![
+                            local_id,
+                            p.reason,
+                            p.cancelled_at.to_rfc3339(),
+                            p.cashier_id.map(|cid| cid.to_string()),
+                            p.cashier_name,
+                            p.stock_effect,
+                            now
+                        ],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                if p.stock_restored == Some(true) {
+                    ensure_store(conn, p.store_id, role, &now)?;
+                    let remote_key = format!("remote_layaway:{}", p.layaway_id);
+                    let raw: Option<String> = conn
+                        .query_row(
+                            "SELECT value FROM sync_state WHERE key=?1",
+                            [remote_key],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                    if let Some(raw) = raw {
+                        let opened: pos_core::sync::protocol::LayawayOpenedPayload =
+                            serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                        for item in opened.items {
+                            stock_delta(conn, p.store_id, item.product_id, item.quantity, &now)?;
+                        }
+                    } else {
+                        let lookup_id = local_layaway_id.as_deref().unwrap_or(&layaway_wire);
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT product_id, quantity FROM layaway_items WHERE layaway_id=?1",
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let rows = stmt
+                            .query_map([lookup_id], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                            })
+                            .map_err(|e| e.to_string())?;
+                        for row in rows {
+                            let (product_id, qty) = row.map_err(|e| e.to_string())?;
+                            if let Ok(pid) = wire_id(&product_id) {
+                                stock_delta(conn, p.store_id, pid, qty, &now)?;
+                            } else {
+                                conn.execute(
+                                    "INSERT INTO store_inventory(store_id,product_id,quantity,min_stock,updated_at) VALUES (?1,?2,?3,0,?4)
+                                     ON CONFLICT(store_id,product_id) DO UPDATE SET quantity=quantity+excluded.quantity,updated_at=excluded.updated_at",
+                                    params![store_wire, product_id, qty, now],
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
+                        }
+                    }
+                }
+                conn.execute(
+                    "INSERT INTO sync_state(key,value,updated_at) VALUES (?1,?2,?3)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                    params![marker_key, layaway_wire, now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
         _ => {}
     }
-    Ok(())
+    Ok(catalog_changed)
 }
 
 fn apply_price(
@@ -790,12 +964,12 @@ fn apply_sale(
     Ok(())
 }
 
-pub fn spawn_sync_worker(state: AppState) {
+pub fn spawn_sync_worker(state: AppState, app_handle: Option<tauri::AppHandle>) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
-            let _ = sync_once(&state).await;
+            let _ = sync_once_with_app(&state, app_handle.as_ref()).await;
         }
     });
 }

@@ -216,12 +216,12 @@ export function Accounts({
                     const rowBusy = conflictBusyId === item.eventId;
                     return (
                       <tr key={item.eventId}>
-                        <td style={{ fontFamily: 'monospace', fontSize: 11 }}>{item.eventId}</td>
+                        <td style={{ fontFamily: 'monospace', fontSize: 'calc(11px * var(--pos-text-scale, 1))' }}>{item.eventId}</td>
                         <td>{item.storeId ?? '—'}</td>
                         <td>{item.actorId ?? '—'}</td>
                         <td>{item.eventType ?? '—'}</td>
                         <td>{item.reason}</td>
-                        <td style={{ whiteSpace: 'nowrap', fontSize: 11 }}>{item.occurredAt ?? '—'}</td>
+                        <td style={{ whiteSpace: 'nowrap', fontSize: 'calc(11px * var(--pos-text-scale, 1))' }}>{item.occurredAt ?? '—'}</td>
                         <td>
                           <input
                             type="text"
@@ -233,7 +233,7 @@ export function Accounts({
                           />
                         </td>
                         <td>
-                          <div className="row" style={{ flexWrap: 'nowrap' }}>
+                          <div className="row">
                             <button
                               type="button"
                               className="btn btn-primary"

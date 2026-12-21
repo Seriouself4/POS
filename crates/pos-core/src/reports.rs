@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use chrono::{DateTime, Datelike, FixedOffset, SecondsFormat, Timelike, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -16,12 +18,20 @@ pub enum SalesGroupBy {
     ProductColor,
     ProductColorSize,
     SkuDetail,
+    BySale,
 }
 
 /// Normalized net-sales line item before report aggregation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawSaleLine {
+    pub tx_id: String,
+    pub source_type: SaleSourceType,
+    pub folio: Option<String>,
+    pub store_id: String,
+    pub store_name: String,
+    pub occurred_at_utc: Option<String>,
+    pub is_readonly_archive: bool,
     pub product_id: Uuid,
     pub barcode: String,
     pub sku: String,
@@ -63,6 +73,244 @@ pub struct SalesReportResponseDto {
     pub offline_fallback: bool,
     pub offline_notice: Option<String>,
     pub rows: Vec<SalesReportRowDto>,
+    pub individual_sales: Vec<IndividualSaleRowDto>,
+    pub heatmap: SalesHeatmapDto,
+    pub total_sale_transactions: i64,
+    pub approx_timestamp_count: i64,
+    pub missing_timestamp_count: i64,
+    pub resolved_timezone: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaleSourceType {
+    Sale,
+    ArchiveSale,
+    LayawayPayoff,
+    ExchangeAdjustment,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimestampPrecision {
+    Exact,
+    ArchiveApprox,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndividualSaleRowDto {
+    pub tx_id: String,
+    pub folio: Option<String>,
+    pub source_type: SaleSourceType,
+    pub store_id: String,
+    pub store_name: String,
+    pub occurred_at_utc: Option<String>,
+    pub occurred_at_local: Option<String>,
+    pub local_date: Option<String>,
+    pub local_time: Option<String>,
+    pub local_weekday: Option<u8>,
+    pub local_hour: Option<u8>,
+    pub timestamp_precision: TimestampPrecision,
+    pub line_count: i64,
+    pub net_qty: i64,
+    pub net_revenue_cents: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeatmapCellState {
+    OutOfRange,
+    Zero,
+    Active,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SalesHeatmapCellDto {
+    pub weekday: u8,
+    pub hour: u8,
+    pub state: HeatmapCellState,
+    pub sales_count: i64,
+    pub revenue_cents: i64,
+    pub units_sold: i64,
+    pub approx_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SalesHeatmapDto {
+    pub cells: Vec<SalesHeatmapCellDto>,
+}
+
+#[derive(Clone, Copy)]
+pub enum ReportTimezone {
+    Named(Tz),
+    Fixed(FixedOffset),
+}
+
+impl ReportTimezone {
+    pub fn new(name: Option<&str>, offset_minutes: Option<i32>) -> Self {
+        if let Some(zone) = name.and_then(|name| name.parse::<Tz>().ok()) {
+            return Self::Named(zone);
+        }
+        let offset = offset_minutes
+            .and_then(|m| m.checked_mul(60))
+            .and_then(FixedOffset::east_opt)
+            .unwrap_or_else(|| FixedOffset::east_opt(0).unwrap());
+        Self::Fixed(offset)
+    }
+
+    fn local(self, utc: DateTime<Utc>) -> DateTime<FixedOffset> {
+        match self {
+            Self::Named(tz) => utc.with_timezone(&tz).fixed_offset(),
+            Self::Fixed(offset) => utc.with_timezone(&offset),
+        }
+    }
+
+    fn name(self) -> String {
+        match self {
+            Self::Named(tz) => tz.to_string(),
+            Self::Fixed(offset) => format!("UTC{offset}"),
+        }
+    }
+}
+
+pub fn individual_sales(
+    lines: &[RawSaleLine],
+    timezone: ReportTimezone,
+) -> Vec<IndividualSaleRowDto> {
+    let mut grouped = HashMap::new();
+    for line in lines {
+        let row = grouped.entry(&line.tx_id).or_insert_with(|| {
+            let utc = line
+                .occurred_at_utc
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.with_timezone(&Utc));
+            let local = utc.map(|t| timezone.local(t));
+            IndividualSaleRowDto {
+                tx_id: line.tx_id.clone(),
+                folio: trim_non_empty(line.folio.as_deref()),
+                source_type: line.source_type,
+                store_id: line.store_id.clone(),
+                store_name: line.store_name.clone(),
+                occurred_at_utc: utc.map(|t| t.to_rfc3339_opts(SecondsFormat::Nanos, true)),
+                occurred_at_local: local.map(|t| t.to_rfc3339()),
+                local_date: local.map(|t| t.format("%Y-%m-%d").to_string()),
+                local_time: local.map(|t| t.format("%H:%M:%S").to_string()),
+                local_weekday: local.map(|t| t.weekday().number_from_monday() as u8),
+                local_hour: local.map(|t| t.hour() as u8),
+                timestamp_precision: match utc {
+                    None => TimestampPrecision::Missing,
+                    Some(_) if line.is_readonly_archive => TimestampPrecision::ArchiveApprox,
+                    Some(_) => TimestampPrecision::Exact,
+                },
+                line_count: 0,
+                net_qty: 0,
+                net_revenue_cents: 0,
+            }
+        });
+        row.line_count += 1;
+        row.net_qty += line.qty;
+        row.net_revenue_cents += line.revenue_cents;
+    }
+    let mut rows: Vec<_> = grouped.into_values().collect();
+    rows.sort_by(|a, b| {
+        a.occurred_at_utc
+            .is_none()
+            .cmp(&b.occurred_at_utc.is_none())
+            .then_with(|| a.occurred_at_utc.cmp(&b.occurred_at_utc))
+            .then_with(|| a.store_id.cmp(&b.store_id))
+            .then_with(|| a.source_type.cmp(&b.source_type))
+            .then_with(|| a.folio.is_none().cmp(&b.folio.is_none()))
+            .then_with(|| a.folio.cmp(&b.folio))
+            .then_with(|| a.tx_id.cmp(&b.tx_id))
+    });
+    rows
+}
+
+pub fn build_sales_heatmap(
+    rows: &[IndividualSaleRowDto],
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    timezone: ReportTimezone,
+) -> SalesHeatmapDto {
+    let mut cells: Vec<_> = (1..=7)
+        .flat_map(|weekday| {
+            (0..24).map(move |hour| SalesHeatmapCellDto {
+                weekday,
+                hour,
+                state: HeatmapCellState::OutOfRange,
+                sales_count: 0,
+                revenue_cents: 0,
+                units_sold: 0,
+                approx_count: 0,
+            })
+        })
+        .collect();
+    let mut cursor = start;
+    let mut covered = 0;
+    while cursor < end && covered < 168 {
+        let local = timezone.local(cursor);
+        let idx = local.weekday().num_days_from_monday() as usize * 24 + local.hour() as usize;
+        if cells[idx].state == HeatmapCellState::OutOfRange {
+            cells[idx].state = HeatmapCellState::Zero;
+            covered += 1;
+        }
+        // Visit each minute boundary, including zones with half-hour DST transitions.
+        cursor = DateTime::from_timestamp(cursor.timestamp().div_euclid(60) * 60 + 60, 0).unwrap();
+    }
+    for row in rows {
+        if let (Some(day), Some(hour)) = (row.local_weekday, row.local_hour) {
+            let cell = &mut cells[(day as usize - 1) * 24 + hour as usize];
+            cell.state = HeatmapCellState::Active;
+            cell.sales_count += i64::from(row.source_type != SaleSourceType::ExchangeAdjustment);
+            cell.revenue_cents += row.net_revenue_cents;
+            cell.units_sold += row.net_qty;
+            cell.approx_count +=
+                i64::from(row.timestamp_precision == TimestampPrecision::ArchiveApprox);
+        }
+    }
+    SalesHeatmapDto { cells }
+}
+
+impl SalesReportResponseDto {
+    pub fn populate_sales(
+        &mut self,
+        mut lines: Vec<RawSaleLine>,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        timezone: ReportTimezone,
+        include_approx: bool,
+    ) {
+        // One filter for the table, every grouping, all three metrics and CSV.
+        if !include_approx {
+            lines.retain(|line| !line.is_readonly_archive);
+        }
+        self.individual_sales = individual_sales(&lines, timezone);
+        self.total_net_qty = lines.iter().map(|l| l.qty).sum();
+        self.total_net_revenue_cents = lines.iter().map(|l| l.revenue_cents).sum();
+        self.total_sale_transactions = self
+            .individual_sales
+            .iter()
+            .filter(|r| r.source_type != SaleSourceType::ExchangeAdjustment)
+            .count() as i64;
+        self.approx_timestamp_count = self
+            .individual_sales
+            .iter()
+            .filter(|r| r.timestamp_precision == TimestampPrecision::ArchiveApprox)
+            .count() as i64;
+        self.missing_timestamp_count = self
+            .individual_sales
+            .iter()
+            .filter(|r| r.timestamp_precision == TimestampPrecision::Missing)
+            .count() as i64;
+        self.resolved_timezone = timezone.name();
+        self.heatmap = build_sales_heatmap(&self.individual_sales, start, end, timezone);
+        self.rows = aggregate_sales_lines(lines, self.group_by);
+    }
 }
 
 /// Single SKU row in a store's live restock ("Por surtir") queue.
@@ -149,7 +397,8 @@ fn is_standard_size_token(token: &str) -> Option<String> {
 }
 
 fn strip_talla_prefix_word(before: &str) -> &str {
-    let trimmed = before.trim_end_matches(|c: char| c.is_whitespace() || c == '-' || c == '/' || c == ':');
+    let trimmed =
+        before.trim_end_matches(|c: char| c.is_whitespace() || c == '-' || c == '/' || c == ':');
     let last_sep = trimmed.rfind(|c: char| c.is_whitespace() || c == '-' || c == '/');
     let (head, word) = match last_sep {
         Some(idx) => {
@@ -158,7 +407,10 @@ fn strip_talla_prefix_word(before: &str) -> &str {
         }
         None => ("", trimmed),
     };
-    if head.trim_end_matches(|c: char| c.is_whitespace() || c == '-' || c == '/').is_empty() {
+    if head
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '-' || c == '/')
+        .is_empty()
+    {
         return trimmed;
     }
     if word.eq_ignore_ascii_case("TALLA")
@@ -173,28 +425,32 @@ fn strip_talla_prefix_word(before: &str) -> &str {
 
 fn strip_inline_t_prefix(raw_token: &str) -> Option<(&str, bool)> {
     let bytes = raw_token.as_bytes();
-    if bytes.len() >= 3
-        && (bytes[0] == b'T' || bytes[0] == b't')
-        && bytes[1] == b'.'
-    {
+    if bytes.len() >= 3 && (bytes[0] == b'T' || bytes[0] == b't') && bytes[1] == b'.' {
         return Some((&raw_token[2..], true));
     }
-    if bytes.len() >= 2
-        && (bytes[0] == b'T' || bytes[0] == b't')
-        && bytes[1].is_ascii_digit()
-    {
+    if bytes.len() >= 2 && (bytes[0] == b'T' || bytes[0] == b't') && bytes[1].is_ascii_digit() {
         return Some((&raw_token[1..], false));
     }
-    if raw_token.len() > 5 && raw_token[..5].eq_ignore_ascii_case("TALLA") {
+    if raw_token.len() > 5
+        && raw_token
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("TALLA"))
+    {
         let rest = &raw_token[5..];
-        if rest.starts_with(':') || rest.starts_with('.') || rest.starts_with(|c: char| c.is_ascii_digit()) {
+        if rest.starts_with(':')
+            || rest.starts_with('.')
+            || rest.starts_with(|c: char| c.is_ascii_digit())
+        {
             return Some((rest.trim_start_matches([':', '.']), true));
         }
     }
     None
 }
 
-fn try_extract_trailing_size(trimmed_name: &str, expected: Option<&str>) -> Option<(String, String)> {
+fn try_extract_trailing_size(
+    trimmed_name: &str,
+    expected: Option<&str>,
+) -> Option<(String, String)> {
     let matches_expected = |candidate: &str| -> Option<String> {
         if let Some(exp) = expected {
             if candidate.eq_ignore_ascii_case(exp) {
@@ -215,7 +471,10 @@ fn try_extract_trailing_size(trimmed_name: &str, expected: Option<&str>) -> Opti
 
     // 1. Check waist x length at the end separated by whitespace or '-' (keeps '/' inside 32/32 intact).
     if let Some(sep_idx) = trimmed_name.rfind(|c: char| c.is_whitespace() || c == '-') {
-        let sep_len = trimmed_name[sep_idx..].chars().next().map_or(1, char::len_utf8);
+        let sep_len = trimmed_name[sep_idx..]
+            .chars()
+            .next()
+            .map_or(1, char::len_utf8);
         let raw_tail = &trimmed_name[sep_idx + sep_len..];
         let token_candidate = strip_inline_t_prefix(raw_tail)
             .map(|(t, _)| t)
@@ -232,7 +491,10 @@ fn try_extract_trailing_size(trimmed_name: &str, expected: Option<&str>) -> Opti
 
     // 2. Check trailing token separated by whitespace, '-', or '/'.
     let sep_idx = trimmed_name.rfind(|c: char| c.is_whitespace() || c == '-' || c == '/')?;
-    let sep_len = trimmed_name[sep_idx..].chars().next().map_or(1, char::len_utf8);
+    let sep_len = trimmed_name[sep_idx..]
+        .chars()
+        .next()
+        .map_or(1, char::len_utf8);
     let raw_tail = &trimmed_name[sep_idx + sep_len..];
     if raw_tail.is_empty() {
         return None;
@@ -273,7 +535,10 @@ fn try_extract_trailing_size(trimmed_name: &str, expected: Option<&str>) -> Opti
 ///
 /// When `explicit_size` is blank, deterministic case-insensitive trailing apparel/jean size
 /// tokens are extracted into `(cleaned_base_name, extracted_size)`.
-pub fn split_legacy_name_and_size(name: &str, explicit_size: Option<&str>) -> (String, Option<String>) {
+pub fn split_legacy_name_and_size(
+    name: &str,
+    explicit_size: Option<&str>,
+) -> (String, Option<String>) {
     let trimmed_name = name.trim();
     if trimmed_name.is_empty() {
         return (String::new(), trim_non_empty(explicit_size));
@@ -309,6 +574,9 @@ pub fn aggregate_sales_lines(
     lines: Vec<RawSaleLine>,
     group_by: SalesGroupBy,
 ) -> Vec<SalesReportRowDto> {
+    if group_by == SalesGroupBy::BySale {
+        return Vec::new();
+    }
     let mut grouped: HashMap<String, SalesReportRowDto> = HashMap::new();
 
     for line in lines {
@@ -318,6 +586,7 @@ pub fn aggregate_sales_lines(
             split_legacy_name_and_size(&line.name, line.size.as_deref());
 
         let (group_key, template) = match group_by {
+            SalesGroupBy::BySale => unreachable!(),
             SalesGroupBy::Category => {
                 let key = category
                     .as_deref()
@@ -478,8 +747,83 @@ pub fn sales_report_to_csv(report: &SalesReportResponseDto) -> String {
     let mut out = String::from("\u{FEFF}");
 
     match report.group_by {
+        SalesGroupBy::BySale => {
+            push_csv_row(
+                &mut out,
+                &[
+                    "ID transacción",
+                    "Folio",
+                    "Tipo",
+                    "Sucursal",
+                    "Fecha local",
+                    "Hora local",
+                    "Día semana (1-7)",
+                    "Hora (0-23)",
+                    "Marca temporal local",
+                    "Marca temporal UTC",
+                    "Precisión hora",
+                    "Líneas",
+                    "Unidades netas",
+                    "Importe neto (MXN)",
+                ],
+            );
+            for row in &report.individual_sales {
+                let source = match row.source_type {
+                    SaleSourceType::Sale => "sale",
+                    SaleSourceType::ArchiveSale => "archive_sale",
+                    SaleSourceType::LayawayPayoff => "layaway_payoff",
+                    SaleSourceType::ExchangeAdjustment => "exchange_adjustment",
+                };
+                let precision = match row.timestamp_precision {
+                    TimestampPrecision::Exact => "exact",
+                    TimestampPrecision::ArchiveApprox => "archive_approx",
+                    TimestampPrecision::Missing => "missing",
+                };
+                push_csv_row(
+                    &mut out,
+                    &[
+                        &row.tx_id,
+                        row.folio.as_deref().unwrap_or(""),
+                        source,
+                        &row.store_name,
+                        row.local_date.as_deref().unwrap_or(""),
+                        row.local_time.as_deref().unwrap_or(""),
+                        &row.local_weekday.map(|v| v.to_string()).unwrap_or_default(),
+                        &row.local_hour.map(|v| v.to_string()).unwrap_or_default(),
+                        row.occurred_at_local.as_deref().unwrap_or(""),
+                        row.occurred_at_utc.as_deref().unwrap_or(""),
+                        precision,
+                        &row.line_count.to_string(),
+                        &row.net_qty.to_string(),
+                        &Money::from_cents(row.net_revenue_cents).to_decimal_string(),
+                    ],
+                );
+            }
+            push_csv_row(
+                &mut out,
+                &[
+                    "Total",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    &report.total_net_qty.to_string(),
+                    &Money::from_cents(report.total_net_revenue_cents).to_decimal_string(),
+                ],
+            );
+        }
         SalesGroupBy::Category => {
-            push_csv_row(&mut out, &["Categoría", "Cantidad neta", "Venta neta (MXN)"]);
+            push_csv_row(
+                &mut out,
+                &["Categoría", "Cantidad neta", "Venta neta (MXN)"],
+            );
             for row in &report.rows {
                 let qty = row.net_qty.to_string();
                 let rev = Money::from_cents(row.net_revenue_cents).to_decimal_string();
@@ -593,6 +937,13 @@ mod tests {
         revenue_cents: i64,
     ) -> RawSaleLine {
         RawSaleLine {
+            tx_id: format!("sale:{id}"),
+            source_type: SaleSourceType::Sale,
+            folio: None,
+            store_id: Uuid::nil().to_string(),
+            store_name: String::new(),
+            occurred_at_utc: None,
+            is_readonly_archive: false,
             product_id: Uuid::from_u128(id),
             barcode: format!("750000{id:04}"),
             sku: format!("SKU-{id}"),
@@ -603,6 +954,46 @@ mod tests {
             qty,
             revenue_cents,
         }
+    }
+
+    #[test]
+    fn individual_sales_group_lines_and_reconcile_heatmap_with_dst() {
+        let mut line = sample_line(1, "Jeans", None, None, None, 2, 200);
+        line.occurred_at_utc = Some("2026-07-06T04:30:00Z".into());
+        let mut adjustment = line.clone();
+        adjustment.tx_id = "exchange:1".into();
+        adjustment.source_type = SaleSourceType::ExchangeAdjustment;
+        adjustment.qty = -1;
+        adjustment.revenue_cents = -100;
+        let mut archive = line.clone();
+        archive.tx_id = "sale:2".into();
+        archive.is_readonly_archive = true;
+        archive.source_type = SaleSourceType::ArchiveSale;
+        let mut missing = line.clone();
+        missing.tx_id = "sale:3".into();
+        missing.occurred_at_utc = None;
+        let zone = ReportTimezone::new(Some("America/New_York"), Some(-300));
+        let rows = individual_sales(&[line.clone(), line, adjustment, archive, missing], zone);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].line_count, 2);
+        assert_eq!(rows[0].local_hour, Some(0));
+        assert_eq!(rows[0].local_weekday, Some(1));
+        assert_eq!(
+            rows[1].timestamp_precision,
+            TimestampPrecision::ArchiveApprox
+        );
+        assert_eq!(rows[3].timestamp_precision, TimestampPrecision::Missing);
+        let start = DateTime::parse_from_rfc3339("2026-07-06T04:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = start + chrono::Duration::days(1);
+        let heatmap = build_sales_heatmap(&rows, start, end, zone);
+        assert_eq!(heatmap.cells[0].sales_count, 2);
+        assert_eq!(heatmap.cells[0].units_sold, 5);
+        assert_eq!(heatmap.cells[0].revenue_cents, 500);
+        assert_eq!(heatmap.cells[0].approx_count, 1);
+        assert_eq!(heatmap.cells[1].state, HeatmapCellState::Zero);
+        assert_eq!(heatmap.cells[24].state, HeatmapCellState::OutOfRange);
     }
 
     #[test]
@@ -729,13 +1120,61 @@ mod tests {
     #[test]
     fn aggregate_sales_all_four_groupings_and_zero_net_filtering() {
         let lines = vec![
-            sample_line(1, "Jeans Clásico - 30", Some("Caballeros"), Some("Azul"), None, 3, 150_000),
-            sample_line(2, "Jeans Clásico T32", Some("Caballeros"), Some("Azul"), Some("32"), 2, 100_000),
-            sample_line(3, "Jeans Clásico - 34", Some("Caballeros"), Some("Azul"), None, -1, -50_000),
-            sample_line(4, "Blusa Seda CH", Some("Damas"), Some("Rojo"), None, 5, 200_000),
+            sample_line(
+                1,
+                "Jeans Clásico - 30",
+                Some("Caballeros"),
+                Some("Azul"),
+                None,
+                3,
+                150_000,
+            ),
+            sample_line(
+                2,
+                "Jeans Clásico T32",
+                Some("Caballeros"),
+                Some("Azul"),
+                Some("32"),
+                2,
+                100_000,
+            ),
+            sample_line(
+                3,
+                "Jeans Clásico - 34",
+                Some("Caballeros"),
+                Some("Azul"),
+                None,
+                -1,
+                -50_000,
+            ),
+            sample_line(
+                4,
+                "Blusa Seda CH",
+                Some("Damas"),
+                Some("Rojo"),
+                None,
+                5,
+                200_000,
+            ),
             // Net zero after return: should be filtered out.
-            sample_line(5, "Cinturón Negro", Some("Accesorios"), Some("Negro"), None, 1, 25_000),
-            sample_line(5, "Cinturón Negro", Some("Accesorios"), Some("Negro"), None, -1, -25_000),
+            sample_line(
+                5,
+                "Cinturón Negro",
+                Some("Accesorios"),
+                Some("Negro"),
+                None,
+                1,
+                25_000,
+            ),
+            sample_line(
+                5,
+                "Cinturón Negro",
+                Some("Accesorios"),
+                Some("Negro"),
+                None,
+                -1,
+                -25_000,
+            ),
             // Uncategorized item
             sample_line(6, "Gorra Básica", None, None, None, 1, 15_000),
         ];
@@ -796,6 +1235,12 @@ mod tests {
             total_net_revenue_cents: -1250,
             offline_fallback: false,
             offline_notice: None,
+            individual_sales: Vec::new(),
+            heatmap: SalesHeatmapDto::default(),
+            total_sale_transactions: 0,
+            approx_timestamp_count: 0,
+            missing_timestamp_count: 0,
+            resolved_timezone: "UTC".into(),
             rows: vec![SalesReportRowDto {
                 group_key: "pantalon".to_string(),
                 label: "Pantalón \"Slim\", Corte".to_string(),
@@ -815,7 +1260,10 @@ mod tests {
         assert!(csv.as_bytes().starts_with(b"\xEF\xBB\xBF"));
 
         let without_bom = csv.trim_start_matches('\u{FEFF}');
-        let lines: Vec<&str> = without_bom.split("\r\n").filter(|l| !l.is_empty()).collect();
+        let lines: Vec<&str> = without_bom
+            .split("\r\n")
+            .filter(|l| !l.is_empty())
+            .collect();
         assert_eq!(lines.len(), 3);
         assert_eq!(
             lines[0],

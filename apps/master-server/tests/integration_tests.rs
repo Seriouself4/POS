@@ -1829,6 +1829,19 @@ async fn test_admin_sales_report_periods_net_math_and_groupings() {
     )
     .bind(ex2_id)
     .bind(master_id)
+    .bind(t_2026_dec_15 + chrono::Duration::days(7))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // A later upload must not move either side of the exchange to the following week.
+    sqlx::query(
+        "INSERT INTO sync_events
+         (event_id,origin_store_id,origin_role,event_type,payload_json,occurred_at)
+         VALUES ($1,$2,'master','exchange_completed',$3,$4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(master_id)
+    .bind(serde_json::json!({"type": "exchange_completed", "data": {"exchange_id": ex2_id}}))
     .bind(t_2026_dec_15)
     .execute(&db.pool)
     .await
@@ -1904,6 +1917,20 @@ async fn test_admin_sales_report_periods_net_math_and_groupings() {
     assert_eq!(april_resp.total_net_revenue_cents, 200_000);
     assert_eq!(april_resp.rows[0].label, "Caballeros");
 
+    assert_eq!(april_resp.approx_timestamp_count, 1);
+    let exact_year: SalesReportResponseDto = client
+        .get(format!(
+            "{}/api/v1/admin/reports/sales?start_utc=2025-01-01T06:00:00Z&end_utc=2026-01-01T06:00:00Z&group_by=category&include_approx=false&tz_name=America%2FMonterrey",
+            server.base_url
+        ))
+        .bearer_auth("mtr-token").header("x-cashier-session", &admin.token)
+        .send().await.unwrap().error_for_status().unwrap()
+        .json().await.unwrap();
+    assert!(exact_year.rows.is_empty() && exact_year.individual_sales.is_empty());
+    assert_eq!(exact_year.total_net_qty, 0);
+    assert_eq!(exact_year.heatmap.cells.len(), 168);
+    assert!(exact_year.heatmap.cells.iter().all(|c| c.sales_count == 0 && c.revenue_cents == 0 && c.units_sold == 0));
+
     // B) Day period (Dec 15, 2026, All stores, SkuDetail):
     //    - Jeans 32: +3 (M-200) + 1 (M-201-EX, no double-count!) = +4 ($200,000)
     //    - Jeans 30: -1 (-$50,000)
@@ -1952,6 +1979,24 @@ async fn test_admin_sales_report_periods_net_math_and_groupings() {
     assert_eq!(week_resp.rows[1].label, "Damas");
     assert_eq!(week_resp.rows[1].net_qty, 2);
 
+    for (start, end, expected_count) in [
+        ("2026-12-14T14:59:59.999999Z", "2026-12-14T15:00:00Z", 0),
+        ("2026-12-14T15:00:00Z", "2026-12-14T15:00:00.000001Z", 1),
+    ] {
+        let boundary: SalesReportResponseDto = client.get(format!(
+            "{}/api/v1/admin/reports/sales?start_utc={start}&end_utc={end}&group_by=by_sale&tz_name=America%2FMonterrey",
+            server.base_url
+        ))
+        .bearer_auth("mtr-token").header("x-cashier-session", &admin.token)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(boundary.individual_sales.len(), expected_count);
+        if let Some(row) = boundary.individual_sales.first() {
+            assert_eq!(row.source_type, pos_core::reports::SaleSourceType::LayawayPayoff);
+            assert_eq!(row.local_weekday, Some(1));
+            assert_eq!(row.local_hour, Some(9));
+        }
+    }
+
     // D) Month period (Dec 2026, All stores, ProductColor):
     //    - Jeans Clásico - Azul merges Jeans 32 (+4) + Jeans 30 (+2 - 1 = +1) => net 5 ($250,000)
     //    - Blusa Floral - Rojo => net 2 ($60,000)
@@ -1976,6 +2021,22 @@ async fn test_admin_sales_report_periods_net_math_and_groupings() {
     );
     assert_eq!(month_pc.rows[0].color.as_deref(), Some("Azul"));
     assert_eq!(month_pc.rows[0].net_qty, 5);
+
+    let individual: SalesReportResponseDto = client
+        .get(format!(
+            "{}/api/v1/admin/reports/sales?start_utc=2026-12-01T00:00:00Z&end_utc=2027-01-01T00:00:00Z&group_by=by_sale&tz_name=America%2FMonterrey",
+            server.base_url
+        ))
+        .bearer_auth("mtr-token").header("x-cashier-session", &admin.token)
+        .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert!(individual.rows.is_empty());
+    assert_eq!(individual.total_net_qty, month_pc.total_net_qty);
+    assert_eq!(individual.total_net_revenue_cents, month_pc.total_net_revenue_cents);
+    assert_eq!(individual.heatmap.cells.iter().map(|c| c.units_sold).sum::<i64>(), individual.total_net_qty);
+    assert_eq!(individual.heatmap.cells.iter().map(|c| c.revenue_cents).sum::<i64>(), individual.total_net_revenue_cents);
+    assert_eq!(individual.heatmap.cells.iter().map(|c| c.sales_count).sum::<i64>(), individual.total_sale_transactions);
+    assert_eq!(individual.resolved_timezone, "America/Monterrey");
+    assert_eq!(april_resp.approx_timestamp_count, 1);
 
     // E) Year period (2026, single store = Sucursal Norte, ProductColorSize):
     //    - Only paid layaway 2x Blusa Floral CH ($60,000)
@@ -2759,6 +2820,8 @@ async fn test_step3_protocol_disputes_actor_dedup_layaway_cancel_and_account_par
                 total_cents: Money(20_000),
                 initial_payment_cents: Money(5_000),
                 initial_payment: None,
+                initial_payments: vec![],
+                client_phone_snapshot: None,
                 remaining_cents: Money(15_000),
                 cashier_id: None,
                 opened_at: Utc::now(),
@@ -2769,6 +2832,8 @@ async fn test_step3_protocol_disputes_actor_dedup_layaway_cancel_and_account_par
                     quantity: 1,
                     unit_price_cents: Money(20_000),
                     line_total_cents: Money(20_000),
+                    size_snapshot: None,
+                    color_snapshot: None,
                 }],
             }),
         }],
@@ -2804,6 +2869,11 @@ async fn test_step3_protocol_disputes_actor_dedup_layaway_cancel_and_account_par
                 layaway_id,
                 store_id: sat_id,
                 cancelled_at: Utc::now(),
+                reason: Some("cancelled".to_string()),
+                cashier_id: None,
+                cashier_name: None,
+                stock_effect: None,
+                stock_restored: None,
             }),
         }],
     };
@@ -3398,6 +3468,8 @@ async fn account_policy_report_inventory_and_adjustment_scope() {
                 .await
                 .unwrap();
             assert_eq!(result.total_net_revenue_cents, local_revenue);
+            assert_eq!(result.individual_sales.len(), 1);
+            assert_eq!(result.individual_sales[0].store_id, local.to_string());
         }
         for url in [
             format!("{admin}/inventory"),
@@ -3455,6 +3527,12 @@ async fn account_policy_report_inventory_and_adjustment_scope() {
         .await
         .unwrap();
     assert_eq!(all.total_net_revenue_cents, 700);
+    assert_eq!(all.individual_sales.len(), 2);
+    assert_eq!(all.individual_sales[0].folio.as_deref(), Some("SCOPE"));
+    assert_eq!(all.individual_sales[1].folio.as_deref(), Some("SCOPE"));
+    assert_ne!(all.individual_sales[0].tx_id, all.individual_sales[1].tx_id);
+    assert_eq!(all.individual_sales[0].occurred_at_utc, all.individual_sales[1].occurred_at_utc);
+    assert!(all.individual_sales[0].store_id < all.individual_sales[1].store_id);
     assert_eq!(
         http.get(format!("{admin}/inventory/{host}"))
             .bearer_auth("scope-sat")
@@ -3667,5 +3745,1090 @@ async fn product_label_text_syncs_bidirectionally_and_survives_price_update() {
         .unwrap();
     assert_eq!(lbl.as_deref(), Some("PANTALON NIÑO 32"));
     assert_eq!(price, 39_900);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn test_layaway_multileg_open_payment_payoff_and_invalid_leg_quarantine() {
+    use pos_core::sync::protocol::{
+        LayawayItemPayload, LayawayOpenedPayload, LayawayPaymentLegPayload, LayawayPaymentPayload,
+    };
+
+    let db = TestDb::create().await;
+    let server =
+        spawn_server(AppState::new(db.pool.clone()).with_admin_token("admin-tok-ml")).await;
+    let http = reqwest::Client::new();
+
+    let store_id = Uuid::new_v4();
+    register_store(
+        &http,
+        &server.base_url,
+        "admin-tok-ml",
+        store_id,
+        "ML-1",
+        "Tienda MultiLeg",
+        StoreRole::Master,
+        "tok-ml",
+    )
+    .await;
+    let admin = enroll(&db.pool, &server.base_url, "tok-ml").await;
+
+    let prod_id = Uuid::new_v4();
+    let t0 = Utc::now() - Duration::seconds(5);
+    insert_test_product(
+        &db.pool,
+        prod_id,
+        "750111000001",
+        "SKU-ML-1",
+        "Tenis MultiLeg",
+        None,
+        Some("Negro"),
+        Some("27"),
+        20_000,
+        store_id,
+        t0,
+    )
+    .await;
+    sqlx::query("INSERT INTO store_inventory (store_id, product_id, quantity) VALUES ($1, $2, 10)")
+        .bind(store_id)
+        .bind(prod_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let layaway_id = Uuid::new_v4();
+    let client_id = Uuid::new_v4();
+    let open_event_id = Uuid::new_v4();
+    let open_leg_cash = Uuid::new_v4();
+    let open_leg_card = Uuid::new_v4();
+    let opened_at = Utc::now();
+
+    let open_req = signed(
+        &admin,
+        &PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            store_id,
+            events: vec![SyncEnvelope {
+                auth: None,
+                event_id: open_event_id,
+                origin_store_id: store_id,
+                origin_role: StoreRole::Master,
+                occurred_at: opened_at,
+                event: SyncEvent::LayawayOpened(LayawayOpenedPayload {
+                    layaway_id,
+                    store_id,
+                    client_id,
+                    client_name_snapshot: "Ana MultiLeg".to_string(),
+                    client_phone: Some("555-0001".to_string()),
+                    client_phone_snapshot: Some("555-0002".to_string()),
+                    ticket_number: Some("AP-ML-1".to_string()),
+                    total_cents: Money(40_000),
+                    initial_payment_cents: Money(15_000),
+                    initial_payment: None,
+                    initial_payments: vec![
+                        LayawayPaymentLegPayload {
+                            payment_id: open_leg_cash,
+                            payment_method: "cash".to_string(),
+                            amount_cents: Money(10_000),
+                            tendered_cents: Money(12_000),
+                            change_cents: Money(2_000),
+                            reference: None,
+                        },
+                        LayawayPaymentLegPayload {
+                            payment_id: open_leg_card,
+                            payment_method: "card".to_string(),
+                            amount_cents: Money(5_000),
+                            tendered_cents: Money(5_000),
+                            change_cents: Money(0),
+                            reference: Some("AUTH-123".to_string()),
+                        },
+                    ],
+                    remaining_cents: Money(25_000),
+                    cashier_id: None,
+                    opened_at,
+                    items: vec![LayawayItemPayload {
+                        product_id: prod_id,
+                        barcode_snapshot: "750111000001".to_string(),
+                        product_name_snapshot: "Tenis MultiLeg".to_string(),
+                        quantity: 2,
+                        unit_price_cents: Money(20_000),
+                        line_total_cents: Money(40_000),
+                        size_snapshot: Some("27".to_string()),
+                        color_snapshot: Some("Negro".to_string()),
+                    }],
+                }),
+            }],
+        },
+    );
+    let open_res: PushEventsResponse = http
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-ml")
+        .json(&open_req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(open_res.results[0].status, PushEventStatus::Accepted);
+
+    let phone_snap: Option<String> =
+        sqlx::query_scalar("SELECT client_phone_snapshot FROM layaways WHERE id = $1")
+            .bind(layaway_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(phone_snap.as_deref(), Some("555-0002"));
+
+    let (size_snap, color_snap): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT size_snapshot, color_snapshot FROM layaway_items WHERE layaway_id = $1",
+    )
+    .bind(layaway_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(size_snap.as_deref(), Some("27"));
+    assert_eq!(color_snap.as_deref(), Some("Negro"));
+
+    let open_legs_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM layaway_payments WHERE layaway_id = $1 AND batch_id = $2",
+    )
+    .bind(layaway_id)
+    .bind(open_event_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(open_legs_count, 2);
+
+    // Invalid legs must be quarantined: non-cash change > 0 on LayawayOpened
+    let bad_open_card_change = Uuid::new_v4();
+    let bad_open_sum = Uuid::new_v4();
+    let bad_pay_card_change = Uuid::new_v4();
+    let bad_pay_sum = Uuid::new_v4();
+    let bad_req = signed(
+        &admin,
+        &PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            store_id,
+            events: vec![
+                SyncEnvelope {
+                    auth: None,
+                    event_id: bad_open_card_change,
+                    origin_store_id: store_id,
+                    origin_role: StoreRole::Master,
+                    occurred_at: Utc::now(),
+                    event: SyncEvent::LayawayOpened(LayawayOpenedPayload {
+                        layaway_id: Uuid::new_v4(),
+                        store_id,
+                        client_id: Uuid::new_v4(),
+                        client_name_snapshot: "Bad Card".to_string(),
+                        client_phone: None,
+                        client_phone_snapshot: None,
+                        ticket_number: Some("AP-BAD-1".to_string()),
+                        total_cents: Money(10_000),
+                        initial_payment_cents: Money(5_000),
+                        initial_payment: None,
+                        initial_payments: vec![LayawayPaymentLegPayload {
+                            payment_id: Uuid::new_v4(),
+                            payment_method: "card".to_string(),
+                            amount_cents: Money(5_000),
+                            tendered_cents: Money(5_500),
+                            change_cents: Money(500),
+                            reference: Some("BAD".to_string()),
+                        }],
+                        remaining_cents: Money(5_000),
+                        cashier_id: None,
+                        opened_at: Utc::now(),
+                        items: vec![LayawayItemPayload {
+                            product_id: prod_id,
+                            barcode_snapshot: "750111000001".to_string(),
+                            product_name_snapshot: "Tenis MultiLeg".to_string(),
+                            quantity: 1,
+                            unit_price_cents: Money(10_000),
+                            line_total_cents: Money(10_000),
+                            size_snapshot: None,
+                            color_snapshot: None,
+                        }],
+                    }),
+                },
+                SyncEnvelope {
+                    auth: None,
+                    event_id: bad_open_sum,
+                    origin_store_id: store_id,
+                    origin_role: StoreRole::Master,
+                    occurred_at: Utc::now(),
+                    event: SyncEvent::LayawayOpened(LayawayOpenedPayload {
+                        layaway_id: Uuid::new_v4(),
+                        store_id,
+                        client_id: Uuid::new_v4(),
+                        client_name_snapshot: "Bad Sum".to_string(),
+                        client_phone: None,
+                        client_phone_snapshot: None,
+                        ticket_number: Some("AP-BAD-2".to_string()),
+                        total_cents: Money(10_000),
+                        initial_payment_cents: Money(5_000),
+                        initial_payment: None,
+                        initial_payments: vec![LayawayPaymentLegPayload {
+                            payment_id: Uuid::new_v4(),
+                            payment_method: "cash".to_string(),
+                            amount_cents: Money(4_000),
+                            tendered_cents: Money(4_000),
+                            change_cents: Money(0),
+                            reference: None,
+                        }],
+                        remaining_cents: Money(5_000),
+                        cashier_id: None,
+                        opened_at: Utc::now(),
+                        items: vec![LayawayItemPayload {
+                            product_id: prod_id,
+                            barcode_snapshot: "750111000001".to_string(),
+                            product_name_snapshot: "Tenis MultiLeg".to_string(),
+                            quantity: 1,
+                            unit_price_cents: Money(10_000),
+                            line_total_cents: Money(10_000),
+                            size_snapshot: None,
+                            color_snapshot: None,
+                        }],
+                    }),
+                },
+                SyncEnvelope {
+                    auth: None,
+                    event_id: bad_pay_card_change,
+                    origin_store_id: store_id,
+                    origin_role: StoreRole::Master,
+                    occurred_at: Utc::now(),
+                    event: SyncEvent::LayawayPaymentRecorded(LayawayPaymentPayload {
+                        payment_id: Uuid::new_v4(),
+                        layaway_id,
+                        store_id,
+                        client_id: Some(client_id),
+                        amount_cents: Money(5_000),
+                        new_paid_cents: Money(20_000),
+                        new_remaining_cents: Money(20_000),
+                        payment_method: "mixed".to_string(),
+                        reference: None,
+                        cashier_id: None,
+                        paid_at: Utc::now(),
+                        completed: false,
+                        deduct_stock: false,
+                        delete_client: false,
+                        batch_id: Some(Uuid::new_v4()),
+                        legs: vec![LayawayPaymentLegPayload {
+                            payment_id: Uuid::new_v4(),
+                            payment_method: "transfer".to_string(),
+                            amount_cents: Money(5_000),
+                            tendered_cents: Money(5_100),
+                            change_cents: Money(100),
+                            reference: Some("SPEI-BAD".to_string()),
+                        }],
+                    }),
+                },
+                SyncEnvelope {
+                    auth: None,
+                    event_id: bad_pay_sum,
+                    origin_store_id: store_id,
+                    origin_role: StoreRole::Master,
+                    occurred_at: Utc::now(),
+                    event: SyncEvent::LayawayPaymentRecorded(LayawayPaymentPayload {
+                        payment_id: Uuid::new_v4(),
+                        layaway_id,
+                        store_id,
+                        client_id: Some(client_id),
+                        amount_cents: Money(5_000),
+                        new_paid_cents: Money(20_000),
+                        new_remaining_cents: Money(20_000),
+                        payment_method: "mixed".to_string(),
+                        reference: None,
+                        cashier_id: None,
+                        paid_at: Utc::now(),
+                        completed: false,
+                        deduct_stock: false,
+                        delete_client: false,
+                        batch_id: Some(Uuid::new_v4()),
+                        legs: vec![LayawayPaymentLegPayload {
+                            payment_id: Uuid::new_v4(),
+                            payment_method: "cash".to_string(),
+                            amount_cents: Money(4_500),
+                            tendered_cents: Money(4_500),
+                            change_cents: Money(0),
+                            reference: None,
+                        }],
+                    }),
+                },
+            ],
+        },
+    );
+    let bad_res: PushEventsResponse = http
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-ml")
+        .json(&bad_req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for r in &bad_res.results {
+        assert_eq!(r.status, PushEventStatus::Quarantined);
+    }
+
+    // Valid multi-leg payoff with explicit batch_id deducts stock once & deletes client
+    let batch_id = Uuid::new_v4();
+    let pay_event_id = Uuid::new_v4();
+    let pay_leg_1 = Uuid::new_v4();
+    let pay_leg_2 = Uuid::new_v4();
+    let pay_req = signed(
+        &admin,
+        &PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            store_id,
+            events: vec![SyncEnvelope {
+                auth: None,
+                event_id: pay_event_id,
+                origin_store_id: store_id,
+                origin_role: StoreRole::Master,
+                occurred_at: Utc::now(),
+                event: SyncEvent::LayawayPaymentRecorded(LayawayPaymentPayload {
+                    payment_id: pay_leg_1,
+                    layaway_id,
+                    store_id,
+                    client_id: Some(client_id),
+                    amount_cents: Money(25_000),
+                    new_paid_cents: Money(40_000),
+                    new_remaining_cents: Money(0),
+                    payment_method: "mixed".to_string(),
+                    reference: None,
+                    cashier_id: None,
+                    paid_at: Utc::now(),
+                    completed: true,
+                    deduct_stock: true,
+                    delete_client: true,
+                    batch_id: Some(batch_id),
+                    legs: vec![
+                        LayawayPaymentLegPayload {
+                            payment_id: pay_leg_1,
+                            payment_method: "cash".to_string(),
+                            amount_cents: Money(15_000),
+                            tendered_cents: Money(20_000),
+                            change_cents: Money(5_000),
+                            reference: None,
+                        },
+                        LayawayPaymentLegPayload {
+                            payment_id: pay_leg_2,
+                            payment_method: "transfer".to_string(),
+                            amount_cents: Money(10_000),
+                            tendered_cents: Money(10_000),
+                            change_cents: Money(0),
+                            reference: Some("SPEI-OK".to_string()),
+                        },
+                    ],
+                }),
+            }],
+        },
+    );
+    let pay_res: PushEventsResponse = http
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-ml")
+        .json(&pay_req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pay_res.results[0].status, PushEventStatus::Accepted);
+
+    let batch_legs_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM layaway_payments WHERE layaway_id = $1 AND batch_id = $2",
+    )
+    .bind(layaway_id)
+    .bind(batch_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(batch_legs_count, 2);
+
+    let stock_after_payoff: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM store_inventory WHERE store_id = $1 AND product_id = $2",
+    )
+    .bind(store_id)
+    .bind(prod_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(stock_after_payoff, 8);
+
+    // Replay same event_id: Duplicate and stock stays 8
+    let replay_res: PushEventsResponse = http
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-ml")
+        .json(&pay_req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay_res.results[0].status, PushEventStatus::Duplicate);
+
+    let stock_after_replay: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM store_inventory WHERE store_id = $1 AND product_id = $2",
+    )
+    .bind(store_id)
+    .bind(prod_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(stock_after_replay, 8);
+
+    // Client deleted when no other open layaways remain
+    let client_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM clients WHERE id = $1)")
+            .bind(client_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(!client_exists);
+
+    let (status, stock_deducted): (String, bool) =
+        sqlx::query_as("SELECT status, stock_already_deducted FROM layaways WHERE id = $1")
+            .bind(layaway_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "paid");
+    assert!(stock_deducted);
+
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn test_layaway_cancelled_expiry_boundaries_stock_restore_idempotency_and_grant() {
+    use pos_core::accounts::hash_password;
+    use pos_core::sync::protocol::{LayawayCancelledPayload, LayawayItemPayload, LayawayOpenedPayload};
+
+    let db = TestDb::create().await;
+    let server =
+        spawn_server(AppState::new(db.pool.clone()).with_admin_token("admin-tok-lc")).await;
+    let http = reqwest::Client::new();
+
+    let store_id = Uuid::new_v4();
+    register_store(
+        &http,
+        &server.base_url,
+        "admin-tok-lc",
+        store_id,
+        "LC-1",
+        "Tienda Cancel",
+        StoreRole::Master,
+        "tok-lc",
+    )
+    .await;
+    let admin = enroll(&db.pool, &server.base_url, "tok-lc").await;
+
+    // Cashier with ONLY "layaways" grant (no PIN required)
+    let verifier = hash_password("layaway-pass").unwrap();
+    sqlx::query(
+        "INSERT INTO cashier_accounts(id,username,password_hash,grants,enabled) VALUES($1,$2,$3,$4,true)",
+    )
+    .bind(Uuid::new_v4())
+    .bind("apartados_only")
+    .bind(&verifier)
+    .bind(&["layaways"][..])
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let layaway_cashier = login_account(&server.base_url, "tok-lc", "apartados_only", "layaway-pass").await;
+
+    let prod_migrated = Uuid::new_v4();
+    let prod_ordinary = Uuid::new_v4();
+    let t0 = Utc::now() - Duration::seconds(5);
+    insert_test_product(
+        &db.pool,
+        prod_migrated,
+        "750222000001",
+        "SKU-MIG",
+        "Migrado",
+        None,
+        None,
+        None,
+        15_000,
+        store_id,
+        t0,
+    )
+    .await;
+    insert_test_product(
+        &db.pool,
+        prod_ordinary,
+        "750222000002",
+        "SKU-ORD",
+        "Ordinario",
+        None,
+        None,
+        None,
+        15_000,
+        store_id,
+        t0,
+    )
+    .await;
+    // Migrated starts at 8 (2 already deducted from 10); ordinary starts at 10 (un-deducted)
+    sqlx::query("INSERT INTO store_inventory (store_id, product_id, quantity) VALUES ($1, $2, 8), ($1, $3, 10)")
+        .bind(store_id)
+        .bind(prod_migrated)
+        .bind(prod_ordinary)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let layaway_mig = Uuid::new_v4();
+    let client_mig = Uuid::new_v4();
+    let layaway_ord = Uuid::new_v4();
+    let client_ord = Uuid::new_v4();
+    let now = Utc::now();
+
+    let open_req = signed(
+        &admin,
+        &PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            store_id,
+            events: vec![
+                SyncEnvelope {
+                    auth: None,
+                    event_id: Uuid::new_v4(),
+                    origin_store_id: store_id,
+                    origin_role: StoreRole::Master,
+                    occurred_at: now,
+                    event: SyncEvent::LayawayOpened(LayawayOpenedPayload {
+                        layaway_id: layaway_mig,
+                        store_id,
+                        client_id: client_mig,
+                        client_name_snapshot: "Cliente Migrado".to_string(),
+                        client_phone: None,
+                        client_phone_snapshot: None,
+                        ticket_number: Some("AP-MIG-1".to_string()),
+                        total_cents: Money(30_000),
+                        initial_payment_cents: Money(10_000),
+                        initial_payment: None,
+                        initial_payments: vec![],
+                        remaining_cents: Money(20_000),
+                        cashier_id: None,
+                        opened_at: now,
+                        items: vec![LayawayItemPayload {
+                            product_id: prod_migrated,
+                            barcode_snapshot: "750222000001".to_string(),
+                            product_name_snapshot: "Migrado".to_string(),
+                            quantity: 2,
+                            unit_price_cents: Money(15_000),
+                            line_total_cents: Money(30_000),
+                            size_snapshot: None,
+                            color_snapshot: None,
+                        }],
+                    }),
+                },
+                SyncEnvelope {
+                    auth: None,
+                    event_id: Uuid::new_v4(),
+                    origin_store_id: store_id,
+                    origin_role: StoreRole::Master,
+                    occurred_at: now,
+                    event: SyncEvent::LayawayOpened(LayawayOpenedPayload {
+                        layaway_id: layaway_ord,
+                        store_id,
+                        client_id: client_ord,
+                        client_name_snapshot: "Cliente Ordinario".to_string(),
+                        client_phone: None,
+                        client_phone_snapshot: None,
+                        ticket_number: Some("AP-ORD-1".to_string()),
+                        total_cents: Money(30_000),
+                        initial_payment_cents: Money(10_000),
+                        initial_payment: None,
+                        initial_payments: vec![],
+                        remaining_cents: Money(20_000),
+                        cashier_id: None,
+                        opened_at: now,
+                        items: vec![LayawayItemPayload {
+                            product_id: prod_ordinary,
+                            barcode_snapshot: "750222000002".to_string(),
+                            product_name_snapshot: "Ordinario".to_string(),
+                            quantity: 2,
+                            unit_price_cents: Money(15_000),
+                            line_total_cents: Money(30_000),
+                            size_snapshot: None,
+                            color_snapshot: None,
+                        }],
+                    }),
+                },
+            ],
+        },
+    );
+    let open_res: PushEventsResponse = http
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-lc")
+        .json(&open_req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(open_res
+        .results
+        .iter()
+        .all(|r| r.status == PushEventStatus::Accepted));
+
+    // Mark migrated layaway as stock_already_deducted = TRUE and opened 60 days ago
+    sqlx::query(
+        "UPDATE layaways SET stock_already_deducted = TRUE, opened_at = $2 WHERE id = $1",
+    )
+    .bind(layaway_mig)
+    .bind(now - Duration::days(60))
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Day 60 expired_return must be rejected (quarantined)
+    let cancel_60 = signed(
+        &layaway_cashier,
+        &PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            store_id,
+            events: vec![SyncEnvelope {
+                auth: None,
+                event_id: Uuid::new_v4(),
+                origin_store_id: store_id,
+                origin_role: StoreRole::Master,
+                occurred_at: now,
+                event: SyncEvent::LayawayCancelled(LayawayCancelledPayload {
+                    layaway_id: layaway_mig,
+                    store_id,
+                    cancelled_at: now,
+                    reason: Some("expired_return".to_string()),
+                    cashier_id: None,
+                    cashier_name: Some("Cajero".to_string()),
+                    stock_effect: None,
+                    stock_restored: None,
+                }),
+            }],
+        },
+    );
+    let res_60: PushEventsResponse = http
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-lc")
+        .json(&cancel_60)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res_60.results[0].status, PushEventStatus::Quarantined);
+
+    // Day 61 expired_return accepted with only "layaways" grant (no PIN)
+    sqlx::query("UPDATE layaways SET opened_at = $2 WHERE id = $1")
+        .bind(layaway_mig)
+        .bind(now - Duration::days(61))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let cancel_61_event_id = Uuid::new_v4();
+    let cancel_61 = signed(
+        &layaway_cashier,
+        &PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            store_id,
+            events: vec![SyncEnvelope {
+                auth: None,
+                event_id: cancel_61_event_id,
+                origin_store_id: store_id,
+                origin_role: StoreRole::Master,
+                occurred_at: now,
+                event: SyncEvent::LayawayCancelled(LayawayCancelledPayload {
+                    layaway_id: layaway_mig,
+                    store_id,
+                    cancelled_at: now,
+                    reason: Some("expired_return".to_string()),
+                    cashier_id: None,
+                    cashier_name: Some("Cajero".to_string()),
+                    stock_effect: None,
+                    stock_restored: None,
+                }),
+            }],
+        },
+    );
+    let res_61: PushEventsResponse = http
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-lc")
+        .json(&cancel_61)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res_61.results[0].status, PushEventStatus::Accepted);
+
+    let mig_qty_once: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM store_inventory WHERE store_id = $1 AND product_id = $2",
+    )
+    .bind(store_id)
+    .bind(prod_migrated)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(mig_qty_once, 10);
+
+    // Replay same event_id AND push a fresh event_id: stock MUST stay 10 (never 12)
+    let replay_same: PushEventsResponse = http
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-lc")
+        .json(&cancel_61)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay_same.results[0].status, PushEventStatus::Duplicate);
+
+    let cancel_61_dup_event = Uuid::new_v4();
+    let cancel_61_dup = signed(
+        &layaway_cashier,
+        &PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            store_id,
+            events: vec![SyncEnvelope {
+                auth: None,
+                event_id: cancel_61_dup_event,
+                origin_store_id: store_id,
+                origin_role: StoreRole::Master,
+                occurred_at: now,
+                event: SyncEvent::LayawayCancelled(LayawayCancelledPayload {
+                    layaway_id: layaway_mig,
+                    store_id,
+                    cancelled_at: now,
+                    reason: Some("expired_return".to_string()),
+                    cashier_id: None,
+                    cashier_name: Some("Cajero".to_string()),
+                    stock_effect: None,
+                    stock_restored: None,
+                }),
+            }],
+        },
+    );
+    let replay_new: PushEventsResponse = http
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-lc")
+        .json(&cancel_61_dup)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(replay_new.results[0].status, PushEventStatus::Accepted);
+
+    let mig_qty_final: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM store_inventory WHERE store_id = $1 AND product_id = $2",
+    )
+    .bind(store_id)
+    .bind(prod_migrated)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(mig_qty_final, 10);
+
+    let mig_reason: String =
+        sqlx::query_scalar("SELECT reason FROM inventory_movements WHERE reference_id = $1")
+            .bind(layaway_mig)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(mig_reason, "layaway_cancelled");
+
+    let mig_effect: String =
+        sqlx::query_scalar("SELECT closed_stock_effect FROM layaways WHERE id = $1")
+            .bind(layaway_mig)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(mig_effect, "restored_deducted_stock");
+
+    let mig_event_json: serde_json::Value =
+        sqlx::query_scalar("SELECT payload_json FROM sync_events WHERE event_id = $1")
+            .bind(cancel_61_event_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        mig_event_json["data"]["stock_restored"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        mig_event_json["data"]["stock_effect"],
+        serde_json::json!("restored_deducted_stock")
+    );
+    let dup_event_json: serde_json::Value =
+        sqlx::query_scalar("SELECT payload_json FROM sync_events WHERE event_id = $1")
+            .bind(cancel_61_dup_event)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        dup_event_json["data"]["stock_restored"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        dup_event_json["data"]["stock_effect"],
+        serde_json::json!("no_stock_change")
+    );
+
+    // Ordinary un-deducted layaway cancel does NOT add stock (reservation_released)
+    let cancel_ord_event_id = Uuid::new_v4();
+    let cancel_ord = signed(
+        &layaway_cashier,
+        &PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            store_id,
+            events: vec![SyncEnvelope {
+                auth: None,
+                event_id: cancel_ord_event_id,
+                origin_store_id: store_id,
+                origin_role: StoreRole::Master,
+                occurred_at: now,
+                event: SyncEvent::LayawayCancelled(LayawayCancelledPayload {
+                    layaway_id: layaway_ord,
+                    store_id,
+                    cancelled_at: now,
+                    reason: Some("cancelled".to_string()),
+                    cashier_id: None,
+                    cashier_name: Some("Cajero".to_string()),
+                    stock_effect: None,
+                    stock_restored: None,
+                }),
+            }],
+        },
+    );
+    let res_ord: PushEventsResponse = http
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-lc")
+        .json(&cancel_ord)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(res_ord.results[0].status, PushEventStatus::Accepted);
+
+    let ord_qty: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM store_inventory WHERE store_id = $1 AND product_id = $2",
+    )
+    .bind(store_id)
+    .bind(prod_ordinary)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(ord_qty, 10);
+
+    let ord_mov_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM inventory_movements WHERE reference_id = $1")
+            .bind(layaway_ord)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(ord_mov_count, 0);
+
+    let ord_effect: String =
+        sqlx::query_scalar("SELECT closed_stock_effect FROM layaways WHERE id = $1")
+            .bind(layaway_ord)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(ord_effect, "reservation_released");
+
+    // Client records retained on both expired_return and cancelled
+    for cid in [client_mig, client_ord] {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM clients WHERE id = $1)")
+            .bind(cid)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert!(exists);
+    }
+
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn test_admin_inventory_reports_apartados_reserved_and_available_qty() {
+    use master_server::routes::admin::StoreInventoryRow;
+
+    let db = TestDb::create().await;
+    let server =
+        spawn_server(AppState::new(db.pool.clone()).with_admin_token("admin-tok-inv")).await;
+    let http = reqwest::Client::new();
+
+    let store_id = Uuid::new_v4();
+    register_store(
+        &http,
+        &server.base_url,
+        "admin-tok-inv",
+        store_id,
+        "INV-1",
+        "Tienda Inv",
+        StoreRole::Master,
+        "tok-inv",
+    )
+    .await;
+    let admin = enroll(&db.pool, &server.base_url, "tok-inv").await;
+
+    let now = Utc::now();
+    let prod_ord = Uuid::new_v4();
+    let prod_mig = Uuid::new_v4();
+    insert_test_product(
+        &db.pool,
+        prod_ord,
+        "750333000001",
+        "SKU-INV-ORD",
+        "Ordinario Hold",
+        None,
+        None,
+        None,
+        10_000,
+        store_id,
+        now,
+    )
+    .await;
+    insert_test_product(
+        &db.pool,
+        prod_mig,
+        "750333000002",
+        "SKU-INV-MIG",
+        "Migrado Hold",
+        None,
+        None,
+        None,
+        10_000,
+        store_id,
+        now,
+    )
+    .await;
+    // Ordinary: 10 on hand, 2 un-deducted reserved -> 8 available
+    // Migrated: 8 on hand, 2 deducted apartados, 0 un-deducted -> 8 available
+    sqlx::query("INSERT INTO store_inventory (store_id, product_id, quantity) VALUES ($1, $2, 10), ($1, $3, 8)")
+        .bind(store_id)
+        .bind(prod_ord)
+        .bind(prod_mig)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    for (prod_id, deducted) in [(prod_ord, false), (prod_mig, true)] {
+        let layaway_id = Uuid::new_v4();
+        let client_id = Uuid::new_v4();
+        sqlx::query("INSERT INTO clients (id, store_id, full_name) VALUES ($1, $2, 'Cliente Hold')")
+            .bind(client_id)
+            .bind(store_id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO layaways (id, store_id, client_id, client_name_snapshot, total_cents, paid_cents, remaining_cents, status, opened_at, stock_already_deducted)
+             VALUES ($1, $2, $3, 'Cliente Hold', 20000, 5000, 15000, 'open', $4, $5)",
+        )
+        .bind(layaway_id)
+        .bind(store_id)
+        .bind(client_id)
+        .bind(now)
+        .bind(deducted)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO layaway_items (id, layaway_id, product_id, barcode_snapshot, product_name_snapshot, quantity, unit_price_cents, line_total_cents)
+             VALUES ($1, $2, $3, '750', 'Hold', 2, 10000, 20000)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(layaway_id)
+        .bind(prod_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    }
+
+    for url in [
+        format!("{}/api/v1/admin/inventory?store_id={store_id}", server.base_url),
+        format!("{}/api/v1/admin/inventory/{store_id}", server.base_url),
+    ] {
+        let rows: Vec<StoreInventoryRow> = http
+            .get(&url)
+            .bearer_auth("tok-inv")
+            .header("x-cashier-session", &admin.token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+
+        let ord = rows.iter().find(|r| r.product_id == prod_ord).unwrap();
+        assert_eq!(ord.quantity, 10);
+        assert_eq!(ord.apartados_qty, 2);
+        assert_eq!(ord.reserved_un_deducted_qty, 2);
+        assert_eq!(ord.available_qty, 8);
+
+        let mig = rows.iter().find(|r| r.product_id == prod_mig).unwrap();
+        assert_eq!(mig.quantity, 8);
+        assert_eq!(mig.apartados_qty, 2);
+        assert_eq!(mig.reserved_un_deducted_qty, 0);
+        assert_eq!(mig.available_qty, 8);
+    }
+
+    // The grouped endpoint uses the same un-deducted reservation semantics and does not cap rows.
+    sqlx::query(
+        "INSERT INTO products(id,barcode,name,color,price_updated_at,price_updated_by_store_id)
+         SELECT gen_random_uuid(), 'fixture-'||n, 'Jeans 32', 'STR BLEACH HS', $1, $2
+         FROM generate_series(1,501) n",
+    )
+    .bind(now)
+    .bind(store_id)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let summary_url = format!("{}/api/v1/admin/reports/inventory", server.base_url);
+    let response = http
+        .get(&summary_url)
+        .bearer_auth("tok-inv")
+        .header("x-cashier-session", &admin.token)
+        .query(&[("storeId", store_id.to_string()), ("groupBy", "color_tela".into())])
+        .send().await.unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert!(status.is_success(), "{status}: {body}");
+    let summary: pos_core::inventory_report::InventorySummaryResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(summary.totals.sku_count, 503);
+    assert_eq!(summary.totals.stock_qty, 18);
+    assert_eq!(summary.totals.apartados_qty, 4);
+    assert_eq!(summary.totals.reserved_un_deducted_qty, 2);
+    assert_eq!(summary.totals.available_qty, 16);
+    assert_eq!(summary.rows.iter().find(|g| g.label == "Stretch indigo").unwrap().items.len(), 501);
+
+    let verifier = pos_core::accounts::hash_password("password-123").unwrap();
+    sqlx::query("INSERT INTO cashier_accounts(id,username,password_hash,grants,enabled) VALUES($1,$2,$3,$4,true)")
+        .bind(Uuid::new_v4()).bind("inventory-cashier").bind(&verifier).bind(&["stock_local"][..])
+        .execute(&db.pool).await.unwrap();
+    let cashier = login_account(&server.base_url,"tok-inv","inventory-cashier","password-123").await;
+    let other_store_id = Uuid::new_v4();
+    let rejected = http.get(&summary_url).bearer_auth("tok-inv")
+        .header("x-cashier-session", &cashier.token)
+        .query(&[("storeId",other_store_id.to_string())])
+        .send().await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+
     db.drop_db().await;
 }

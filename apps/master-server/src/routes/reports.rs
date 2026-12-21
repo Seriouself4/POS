@@ -7,8 +7,9 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use pos_core::reports::{
-    aggregate_sales_lines, split_legacy_name_and_size, RawSaleLine, ResetRestockQueueResponseDto,
-    RestockQueueItemDto, RestockQueueResponseDto, SalesGroupBy, SalesReportResponseDto,
+    split_legacy_name_and_size, RawSaleLine, ReportTimezone, ResetRestockQueueResponseDto,
+    RestockQueueItemDto, RestockQueueResponseDto, SaleSourceType, SalesGroupBy,
+    SalesReportResponseDto,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -58,6 +59,9 @@ pub struct SalesReportQuery {
     pub end_utc: DateTime<Utc>,
     pub store_id: Option<Uuid>,
     pub group_by: SalesGroupBy,
+    pub tz_name: Option<String>,
+    pub tz_offset_minutes: Option<i32>,
+    pub include_approx: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,6 +128,23 @@ pub async fn get_sales_report(
     drop(conn);
 
     let sql = "
+        -- Older exchange projections use server receipt time. Use the first
+        -- accepted event for this store and exchange, never a disputed event.
+        WITH exchange_times AS (
+            SELECT DISTINCT ON (origin_store_id, payload_json #>> '{data,exchange_id}')
+                origin_store_id, payload_json #>> '{data,exchange_id}' AS exchange_id, occurred_at
+            FROM sync_events
+            WHERE event_type = 'exchange_completed'
+              AND ($3::UUID IS NULL OR origin_store_id = $3)
+            ORDER BY origin_store_id, payload_json #>> '{data,exchange_id}', server_seq
+        ), report_exchanges AS (
+            SELECT e.id, e.store_id, e.new_ticket_id,
+                   COALESCE(t.occurred_at, e.created_at) AS created_at
+            FROM exchanges e
+            LEFT JOIN exchange_times t
+              ON t.origin_store_id = e.store_id AND t.exchange_id = e.id::text
+            WHERE ($3::UUID IS NULL OR e.store_id = $3)
+        )
         SELECT
             sti.product_id,
             p.barcode,
@@ -133,10 +154,18 @@ pub async fn get_sales_report(
             p.color,
             p.size,
             sti.quantity::BIGINT AS qty,
-            sti.line_total_cents::BIGINT AS revenue_cents
+            sti.line_total_cents::BIGINT AS revenue_cents,
+            'sale:' || st.id AS tx_id,
+            CASE WHEN st.is_readonly_archive THEN 'archive_sale' ELSE 'sale' END AS source_type,
+            st.ticket_number AS folio,
+            st.store_id,
+            s.name AS store_name,
+            st.sold_at AS occurred_at_utc,
+            st.is_readonly_archive AS is_readonly_archive
         FROM sales_ticket_items sti
         JOIN sales_tickets st ON st.id = sti.ticket_id
         JOIN products p ON p.id = sti.product_id
+        JOIN stores s ON s.id = st.store_id
         LEFT JOIN departments d ON d.id = p.department_id
         WHERE st.status = 'completed'
           AND st.sold_at >= $1
@@ -154,10 +183,18 @@ pub async fn get_sales_report(
             p.color,
             p.size,
             li.quantity::BIGINT AS qty,
-            li.line_total_cents::BIGINT AS revenue_cents
+            li.line_total_cents::BIGINT AS revenue_cents,
+            'layaway:' || l.id AS tx_id,
+            'layaway_payoff' AS source_type,
+            l.ticket_number AS folio,
+            l.store_id,
+            s.name AS store_name,
+            COALESCE(l.paid_at, l.updated_at, l.opened_at) AS occurred_at_utc,
+            l.is_readonly_archive AS is_readonly_archive
         FROM layaway_items li
         JOIN layaways l ON l.id = li.layaway_id
         JOIN products p ON p.id = li.product_id
+        JOIN stores s ON s.id = l.store_id
         LEFT JOIN departments d ON d.id = p.department_id
         WHERE l.status = 'paid'
           AND COALESCE(l.paid_at, l.updated_at, l.opened_at) >= $1
@@ -175,10 +212,18 @@ pub async fn get_sales_report(
             p.color,
             p.size,
             (-im.delta)::BIGINT AS qty,
-            ((-im.delta) * p.price_cents)::BIGINT AS revenue_cents
+            ((-im.delta) * p.price_cents)::BIGINT AS revenue_cents,
+            COALESCE('exchange:' || ex.id, 'exchange_mov:' || im.id) AS tx_id,
+            'exchange_adjustment' AS source_type,
+            NULL AS folio,
+            im.store_id,
+            s.name AS store_name,
+            COALESCE(ex.created_at, im.created_at) AS occurred_at_utc,
+            false AS is_readonly_archive
         FROM inventory_movements im
-        LEFT JOIN exchanges ex ON ex.id = im.reference_id
+        LEFT JOIN report_exchanges ex ON ex.id = im.reference_id AND ex.store_id = im.store_id
         JOIN products p ON p.id = im.product_id
+        JOIN stores s ON s.id = im.store_id
         LEFT JOIN departments d ON d.id = p.department_id
         WHERE im.reason = 'exchange_out'
           AND im.delta < 0
@@ -204,10 +249,18 @@ pub async fn get_sales_report(
             p.color,
             p.size,
             (-eri.quantity)::BIGINT AS qty,
-            (-eri.line_total_cents)::BIGINT AS revenue_cents
+            (-eri.line_total_cents)::BIGINT AS revenue_cents,
+            'exchange:' || ex.id AS tx_id,
+            'exchange_adjustment' AS source_type,
+            NULL AS folio,
+            ex.store_id,
+            s.name AS store_name,
+            ex.created_at AS occurred_at_utc,
+            false AS is_readonly_archive
         FROM exchange_returned_items eri
-        JOIN exchanges ex ON ex.id = eri.exchange_id
+        JOIN report_exchanges ex ON ex.id = eri.exchange_id
         JOIN products p ON p.id = eri.product_id
+        JOIN stores s ON s.id = ex.store_id
         LEFT JOIN departments d ON d.id = p.department_id
         WHERE ex.created_at >= $1
           AND ex.created_at < $2
@@ -225,6 +278,36 @@ pub async fn get_sales_report(
     let mut raw_lines = Vec::with_capacity(raw_rows.len());
     for row in raw_rows {
         raw_lines.push(RawSaleLine {
+            tx_id: row
+                .try_get("tx_id")
+                .map_err(|e| internal_error("read tx_id", e))?,
+            source_type: match row
+                .try_get::<String, _>("source_type")
+                .map_err(|e| internal_error("read source_type", e))?
+                .as_str()
+            {
+                "sale" => SaleSourceType::Sale,
+                "archive_sale" => SaleSourceType::ArchiveSale,
+                "layaway_payoff" => SaleSourceType::LayawayPayoff,
+                _ => SaleSourceType::ExchangeAdjustment,
+            },
+            folio: row
+                .try_get("folio")
+                .map_err(|e| internal_error("read folio", e))?,
+            store_id: row
+                .try_get::<Uuid, _>("store_id")
+                .map_err(|e| internal_error("read store_id", e))?
+                .to_string(),
+            store_name: row
+                .try_get("store_name")
+                .map_err(|e| internal_error("read store_name", e))?,
+            occurred_at_utc: row
+                .try_get::<Option<DateTime<Utc>>, _>("occurred_at_utc")
+                .map_err(|e| internal_error("read occurred_at_utc", e))?
+                .map(|t| t.to_rfc3339()),
+            is_readonly_archive: row
+                .try_get("is_readonly_archive")
+                .map_err(|e| internal_error("read archive flag", e))?,
             product_id: row
                 .try_get("product_id")
                 .map_err(|e| internal_error("read product_id", e))?,
@@ -255,22 +338,32 @@ pub async fn get_sales_report(
         });
     }
 
-    let rows = aggregate_sales_lines(raw_lines, query.group_by);
-    let total_net_qty = rows.iter().map(|r| r.net_qty).sum();
-    let total_net_revenue_cents = rows.iter().map(|r| r.net_revenue_cents).sum();
-
-    Ok(Json(SalesReportResponseDto {
+    let mut report = SalesReportResponseDto {
         start_utc: query.start_utc.to_rfc3339(),
         end_utc: query.end_utc.to_rfc3339(),
         store_id: query.store_id.map(|id| id.to_string()),
         store_name,
         group_by: query.group_by,
-        total_net_qty,
-        total_net_revenue_cents,
+        total_net_qty: 0,
+        total_net_revenue_cents: 0,
         offline_fallback: false,
         offline_notice: None,
-        rows,
-    }))
+        rows: Vec::new(),
+        individual_sales: Vec::new(),
+        heatmap: Default::default(),
+        total_sale_transactions: 0,
+        approx_timestamp_count: 0,
+        missing_timestamp_count: 0,
+        resolved_timezone: String::new(),
+    };
+    report.populate_sales(
+        raw_lines,
+        query.start_utc,
+        query.end_utc,
+        ReportTimezone::new(query.tz_name.as_deref(), query.tz_offset_minutes),
+        query.include_approx.unwrap_or(true),
+    );
+    Ok(Json(report))
 }
 
 /// `GET /api/v1/admin/reports/restock-queue`

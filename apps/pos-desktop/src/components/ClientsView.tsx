@@ -1,23 +1,35 @@
 import { actions } from '../lib/actions';
 import { useCan } from '../lib/session';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   cancelLayaway,
+  completeClients,
+  completeProducts,
   createClient,
-  listActiveLayaways,
+  getLayawayDetail,
   listClients,
+  listLayaways,
   openLayaway,
-  recordLayawayPayment,
+  recordLayawayPayments,
+  returnExpiredLayaway,
   searchProducts,
 } from '../lib/ipc';
-import { formatCents, parsePesosToCents, paymentMethodLabel } from '../lib/format';
+import { formatCents } from '../lib/format';
 import type {
   ClientDto,
+  LayawayDetailDto,
   LayawayDto,
-  PaymentMethod,
+  PaymentInput,
   ProductStockDto,
   SaleItemInput,
 } from '../types/pos';
+import { useTabCompletion } from '../hooks/useTabCompletion';
+import { CompletionList, completionOptionId } from './CompletionList';
+import { getLayawayStatusBadge, LayawayDetailModal } from './LayawayDetailModal';
+import {
+  LayawayPaymentModal,
+  type LayawayPaymentMode,
+} from './LayawayPaymentModal';
 import { StockReadout } from './StockReadout';
 
 interface ClientsViewProps {
@@ -32,9 +44,23 @@ interface DraftLayawayLine {
   qty: number;
 }
 
-function needsReference(method: PaymentMethod): boolean {
-  return method === 'card' || method === 'voucher';
-}
+type LayawayStatusTab = 'open' | 'overdue' | 'paid' | 'cancelled' | 'all';
+
+type ConfirmActionState = {
+  kind: 'cancel' | 'expired_return';
+  layaway: LayawayDto;
+  detail: LayawayDetailDto | null;
+  loadingDetail: boolean;
+  error: string | null;
+};
+
+const STATUS_TABS: Array<{ id: LayawayStatusTab; label: string }> = [
+  { id: 'open', label: 'Activos' },
+  { id: 'overdue', label: 'Vencidos (>60 días)' },
+  { id: 'paid', label: 'Liquidados' },
+  { id: 'cancelled', label: 'Cancelados y devueltos' },
+  { id: 'all', label: 'Todos' },
+];
 
 export const ClientsView: React.FC<ClientsViewProps> = ({
   cashierName,
@@ -43,6 +69,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   onNotify,
 }) => {
   const canLayaway = useCan()('layaways');
+
   // Clients state
   const [clientQuery, setClientQuery] = useState('');
   const [clients, setClients] = useState<ClientDto[]>([]);
@@ -53,80 +80,152 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   const [newNotes, setNewNotes] = useState('');
   const [savingClient, setSavingClient] = useState(false);
 
-  // Open layaway state
+  // Open layaway draft state
   const [prodQuery, setProdQuery] = useState('');
   const [products, setProducts] = useState<ProductStockDto[]>([]);
   const [draftLines, setDraftLines] = useState<DraftLayawayLine[]>([]);
-  const [depositInput, setDepositInput] = useState('0.00');
-  const [openMethod, setOpenMethod] = useState<PaymentMethod>('cash');
-  const [openReference, setOpenReference] = useState('');
   const [submittingOpen, setSubmittingOpen] = useState(false);
 
-  // Active layaways state
+  // Layaway history & filter state
   const [layawayQuery, setLayawayQuery] = useState('');
-  const [onlyOverdue, setOnlyOverdue] = useState(initialOnlyOverdue);
+  const [statusTab, setStatusTab] = useState<LayawayStatusTab>(
+    initialOnlyOverdue ? 'overdue' : 'open',
+  );
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
   const [layaways, setLayaways] = useState<LayawayDto[]>([]);
-  const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
-  const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [loadingLayaways, setLoadingLayaways] = useState(false);
+  const listReqIdRef = useRef(0);
 
-  // Payment state
-  const [payingLayaway, setPayingLayaway] = useState<LayawayDto | null>(null);
-  const [payAmount, setPayAmount] = useState('');
-  const [payMethod, setPayMethod] = useState<PaymentMethod>('cash');
-  const [payReference, setPayReference] = useState('');
-  const [submittingPay, setSubmittingPay] = useState(false);
+  // Payment modal state (shared for anticipo, abono, liquidation)
+  const [paymentModal, setPaymentModal] = useState<{
+    mode: LayawayPaymentMode;
+    layaway?: LayawayDto;
+  } | null>(null);
+  const [paymentSubmitting, setPaymentSubmitting] = useState(false);
+  const [paymentModalError, setPaymentModalError] = useState<string | null>(
+    null,
+  );
+
+  // Detail modal state ("Ver prendas")
+  const [detailModalOpen, setDetailModalOpen] = useState(false);
+  const [detailTargetId, setDetailTargetId] = useState<string | null>(null);
+  const [detailData, setDetailData] = useState<LayawayDetailDto | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const detailReqIdRef = useRef(0);
+
+  // Explicit confirm modal state (cancel or expired return, NO PIN)
+  const [confirmAction, setConfirmAction] = useState<ConfirmActionState | null>(
+    null,
+  );
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const actionLockRef = useRef(false);
 
   useEffect(() => {
-    setOnlyOverdue(initialOnlyOverdue);
+    if (initialOnlyOverdue) {
+      setStatusTab('overdue');
+    }
   }, [initialOnlyOverdue]);
 
-  async function loadClients(q: string) {
-    try {
-      const list = await listClients({ query: q.trim() || undefined });
-      setClients(list);
-      setSelectedClient((prev) => {
-        if (!prev) return null;
-        return list.find((c) => c.id === prev.id) ?? (q.trim() ? prev : null);
-      });
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'Error cargando clientes',
-        true,
-      );
-    }
-  }
+  const loadClients = useCallback(
+    async (q: string) => {
+      try {
+        const list = await listClients({ query: q.trim() || undefined });
+        setClients(list);
+        setSelectedClient((prev) => {
+          if (!prev) return null;
+          return list.find((c) => c.id === prev.id) ?? (q.trim() ? prev : null);
+        });
+      } catch (err) {
+        onNotify(
+          err instanceof Error ? err.message : 'Error cargando clientes',
+          true,
+        );
+      }
+    },
+    [onNotify],
+  );
 
-  async function loadProducts(q: string) {
-    try {
-      const list = await searchProducts({ query: q.trim(), limit: 50 });
-      setProducts(list);
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'Error cargando prendas',
-        true,
-      );
-    }
-  }
+  const loadProducts = useCallback(
+    async (q: string) => {
+      try {
+        const list = await searchProducts({ query: q.trim(), limit: 50 });
+        setProducts(list);
+      } catch (err) {
+        onNotify(
+          err instanceof Error ? err.message : 'Error cargando prendas',
+          true,
+        );
+      }
+    },
+    [onNotify],
+  );
 
-  async function loadLayaways(q: string) {
-    try {
-      const list = await listActiveLayaways({ query: q.trim() || undefined });
-      setLayaways(list);
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'Error cargando apartados',
-        true,
-      );
-    }
-  }
+  const loadLayaways = useCallback(
+    async (opts?: {
+      q?: string;
+      tab?: LayawayStatusTab;
+      from?: string;
+      to?: string;
+    }) => {
+      const q = opts?.q ?? layawayQuery;
+      const tab = opts?.tab ?? statusTab;
+      const from = opts?.from ?? dateFrom;
+      const to = opts?.to ?? dateTo;
+      const reqId = ++listReqIdRef.current;
+      setLoadingLayaways(true);
+      try {
+        const list = await listLayaways({
+          statusFilter: tab,
+          query: q.trim() || undefined,
+          dateFrom: from || undefined,
+          dateTo: to || undefined,
+        });
+        if (reqId === listReqIdRef.current) {
+          setLayaways(list);
+        }
+      } catch (err) {
+        if (reqId === listReqIdRef.current) {
+          onNotify(
+            err instanceof Error ? err.message : 'Error cargando apartados',
+            true,
+          );
+        }
+      } finally {
+        if (reqId === listReqIdRef.current) {
+          setLoadingLayaways(false);
+        }
+      }
+    },
+    [layawayQuery, statusTab, dateFrom, dateTo, onNotify],
+  );
 
   useEffect(() => {
     void loadClients('');
     if (canLayaway) {
       void loadProducts('');
-      void loadLayaways('');
     }
-  }, [canLayaway]);
+  }, [canLayaway, loadClients, loadProducts]);
+
+  useEffect(() => {
+    if (!canLayaway) return;
+    void loadLayaways({
+      q: layawayQuery,
+      tab: statusTab,
+      from: dateFrom,
+      to: dateTo,
+    });
+  }, [canLayaway, statusTab, dateFrom, dateTo, layawayQuery, loadLayaways]);
+
+  async function refreshAllAfterMutation() {
+    await Promise.all([
+      loadLayaways(),
+      loadClients(clientQuery),
+      loadProducts(prodQuery),
+    ]);
+    onLayawaysChanged?.();
+  }
 
   async function handleCreateClient(e: React.FormEvent) {
     e.preventDefault();
@@ -171,11 +270,48 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
     });
   }
 
+  const clientCompletion = useTabCompletion<ClientDto>({
+    query: clientQuery,
+    fetchSuggestions: (q) => completeClients(q, 20),
+    getCanonicalText: (c) => c.name,
+    onFillText: (text) => {
+      setClientQuery(text);
+      void loadClients(text);
+    },
+    onSelect: (c) => {
+      setSelectedClient(c);
+      setClientQuery(c.name);
+      void loadClients(c.name);
+    },
+  });
+
+  const layawayProductCompletion = useTabCompletion<ProductStockDto>({
+    query: prodQuery,
+    fetchSuggestions: (q) => completeProducts(q, 'sale_search', 20),
+    getCanonicalText: (p) => p.name,
+    onFillText: (text) => {
+      setProdQuery(text);
+      void loadProducts(text);
+    },
+    onSelect: (p) => {
+      handleAddDraftProduct(p);
+      setProdQuery('');
+      void loadProducts('');
+    },
+    isBarcodeField: true,
+    enabled: canLayaway && Boolean(selectedClient),
+  });
+
   function handleRemoveDraftProduct(productId: string) {
     setDraftLines((prev) => prev.filter((l) => l.product.id !== productId));
   }
 
-  async function handleOpenLayaway(e: React.FormEvent) {
+  const draftTotalCents = draftLines.reduce(
+    (sum, line) => sum + line.qty * line.product.priceCents,
+    0,
+  );
+
+  function handleRequestOpenLayaway(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedClient) {
       onNotify('Selecciona un cliente para abrir el apartado.', true);
@@ -185,129 +321,198 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
       onNotify('Agrega al menos una prenda al apartado.', true);
       return;
     }
-    const depositCents = parsePesosToCents(depositInput);
-    if (depositCents < 0) {
-      onNotify('El anticipo no puede ser negativo.', true);
-      return;
-    }
-    const items: SaleItemInput[] = draftLines.map((l) => ({
-      productId: l.product.id,
-      qty: l.qty,
-      unitPriceCents: l.product.priceCents,
-    }));
+    setPaymentModalError(null);
+    setPaymentModal({ mode: 'anticipo' });
+  }
 
-    setSubmittingOpen(true);
+  async function handleConfirmPaymentModal(payments: PaymentInput[]) {
+    if (!paymentModal || actionLockRef.current) return;
+    actionLockRef.current = true;
+    setPaymentSubmitting(true);
+    setPaymentModalError(null);
+
     try {
-      const created = await openLayaway({
-        input: {
-          clientId: selectedClient.id,
-          items,
-          depositCents,
-          paymentMethod: openMethod,
-          reference: needsReference(openMethod)
-            ? openReference.trim() || null
-            : null,
-          cashierName,
-        },
-      });
-      onNotify(
-        `Apartado ${created.folio} abierto para ${created.clientName}. Saldo: ${formatCents(created.balanceCents)}`,
-      );
-      setDraftLines([]);
-      setDepositInput('0.00');
-      setOpenReference('');
-      await Promise.all([
-        loadLayaways(layawayQuery),
-        loadProducts(prodQuery),
-        loadClients(clientQuery),
-      ]);
-      onLayawaysChanged?.();
+      if (paymentModal.mode === 'anticipo') {
+        if (!selectedClient || draftLines.length === 0) {
+          throw new Error('Selecciona un cliente y al menos una prenda.');
+        }
+        setSubmittingOpen(true);
+        const items: SaleItemInput[] = draftLines.map((l) => ({
+          productId: l.product.id,
+          qty: l.qty,
+          unitPriceCents: l.product.priceCents,
+        }));
+        const totalDepositCents = payments.reduce(
+          (sum, leg) => sum + leg.amountCents,
+          0,
+        );
+        const primaryLeg = payments[0];
+        const created = await openLayaway({
+          input: {
+            clientId: selectedClient.id,
+            items,
+            depositCents: totalDepositCents,
+            paymentMethod: primaryLeg?.method ?? 'cash',
+            reference: primaryLeg?.reference ?? null,
+            payments,
+            cashierName,
+          },
+        });
+        setDraftLines([]);
+        setPaymentModal(null);
+        onNotify(
+          `Apartado ${created.folio} abierto para ${created.clientName}. Saldo: ${formatCents(created.balanceCents)}`,
+        );
+        await refreshAllAfterMutation();
+      } else if (paymentModal.layaway) {
+        const target = paymentModal.layaway;
+        const updated = await recordLayawayPayments({
+          layawayId: target.id,
+          mode: paymentModal.mode === 'liquidation' ? 'liquidation' : 'abono',
+          payments,
+          expectedBalanceCents: target.balanceCents,
+        });
+        setPaymentModal(null);
+        const msg =
+          paymentModal.mode === 'liquidation' || updated.balanceCents === 0
+            ? `Apartado ${updated.folio} liquidado.`
+            : `Abono registrado en apartado ${updated.folio}. Saldo: ${formatCents(updated.balanceCents)}`;
+        onNotify(msg);
+        await refreshAllAfterMutation();
+      }
     } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'No se pudo abrir el apartado',
-        true,
-      );
+      const msg =
+        err instanceof Error ? err.message : 'Error al registrar la operación';
+      setPaymentModalError(msg);
+      onNotify(msg, true);
+      // Refresh list on possible stale-balance / concurrent state conflict
+      void loadLayaways();
     } finally {
       setSubmittingOpen(false);
+      setPaymentSubmitting(false);
+      actionLockRef.current = false;
     }
   }
 
-  async function handleRecordPayment(e: React.FormEvent) {
-    e.preventDefault();
-    if (!payingLayaway) return;
-    const amountCents = parsePesosToCents(payAmount);
-    if (amountCents <= 0) {
-      onNotify('El abono debe ser mayor a $0.00.', true);
-      return;
-    }
-    setSubmittingPay(true);
+  async function openDetailModal(layawayId: string) {
+    setDetailTargetId(layawayId);
+    setDetailModalOpen(true);
+    setDetailData(null);
+    setDetailError(null);
+    setDetailLoading(true);
+    const reqId = ++detailReqIdRef.current;
     try {
-      const updated = await recordLayawayPayment({
-        layawayId: payingLayaway.id,
-        amountCents,
-        paymentMethod: payMethod,
-        reference: needsReference(payMethod)
-          ? payReference.trim() || null
-          : null,
-        cashierName,
-      });
-      onNotify(
-        `Abono registrado en apartado ${updated.folio}. Saldo: ${formatCents(updated.balanceCents)}`,
-      );
-      setPayingLayaway(null);
-      setPayAmount('');
-      setPayReference('');
-      await Promise.all([
-        loadLayaways(layawayQuery),
-        loadClients(clientQuery),
-        loadProducts(prodQuery),
-      ]);
-      onLayawaysChanged?.();
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'Error al registrar abono',
-        true,
-      );
-    } finally {
-      setSubmittingPay(false);
-    }
-  }
-
-  async function handleConfirmCancel(layaway: LayawayDto) {
-    setCancellingId(layaway.id);
-    try {
-      const cancelled = await cancelLayaway({ layawayId: layaway.id });
-      onNotify(`Apartado ${cancelled.folio} cancelado.`);
-      setConfirmCancelId(null);
-      if (payingLayaway?.id === layaway.id) {
-        setPayingLayaway(null);
-        setPayAmount('');
-        setPayReference('');
+      const detail = await getLayawayDetail(layawayId);
+      if (reqId === detailReqIdRef.current) {
+        setDetailData(detail);
       }
-      await Promise.all([
-        loadLayaways(layawayQuery),
-        loadClients(clientQuery),
-        loadProducts(prodQuery),
-      ]);
-      onLayawaysChanged?.();
     } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'Error al cancelar apartado',
-        true,
-      );
+      if (reqId === detailReqIdRef.current) {
+        setDetailError(
+          err instanceof Error
+            ? err.message
+            : 'No se pudo cargar el detalle del apartado',
+        );
+      }
     } finally {
-      setCancellingId(null);
+      if (reqId === detailReqIdRef.current) {
+        setDetailLoading(false);
+      }
     }
   }
 
-  const filteredLayaways = onlyOverdue
-    ? layaways.filter((l) => l.isOverdue60d)
-    : layaways;
+  async function openConfirmModal(
+    kind: 'cancel' | 'expired_return',
+    layaway: LayawayDto,
+  ) {
+    if (confirmBusy || actionLockRef.current) return;
+    setConfirmAction({
+      kind,
+      layaway,
+      detail: null,
+      loadingDetail: true,
+      error: null,
+    });
+    try {
+      const detail = await getLayawayDetail(layaway.id);
+      setConfirmAction((prev) =>
+        prev && prev.layaway.id === layaway.id && prev.kind === kind
+          ? { ...prev, detail, loadingDetail: false }
+          : prev,
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'No se pudo consultar el detalle actualizado del apartado.';
+      setConfirmAction((prev) =>
+        prev && prev.layaway.id === layaway.id && prev.kind === kind
+          ? { ...prev, loadingDetail: false, error: msg }
+          : prev,
+      );
+    }
+  }
 
-  const draftTotalCents = draftLines.reduce(
-    (sum, line) => sum + line.qty * line.product.priceCents,
-    0,
-  );
+  async function handleExecuteConfirmAction() {
+    if (!confirmAction || confirmBusy || actionLockRef.current) return;
+    const { kind, layaway } = confirmAction;
+    actionLockRef.current = true;
+    setConfirmBusy(true);
+    setConfirmAction((prev) => (prev ? { ...prev, error: null } : null));
+
+    try {
+      if (kind === 'cancel') {
+        const cancelled = await cancelLayaway({ layawayId: layaway.id });
+        onNotify(
+          `Apartado ${cancelled.folio} cancelado. Sin reembolso automático.`,
+        );
+      } else {
+        const returned = await returnExpiredLayaway(layaway.id);
+        onNotify(
+          `Prendas de apartado ${returned.folio} devueltas a piso (>60 días). Sin reembolso automático.`,
+        );
+      }
+      setConfirmAction(null);
+      if (paymentModal?.layaway?.id === layaway.id) {
+        setPaymentModal(null);
+      }
+      await refreshAllAfterMutation();
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : kind === 'cancel'
+            ? 'Error al cancelar apartado'
+            : 'Error al devolver prendas a piso';
+      setConfirmAction((prev) => (prev ? { ...prev, error: msg } : null));
+      onNotify(msg, true);
+      void loadLayaways();
+    } finally {
+      setConfirmBusy(false);
+      actionLockRef.current = false;
+    }
+  }
+
+  useEffect(() => {
+    if (!confirmAction) return;
+    function handleKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape' && !confirmBusy) {
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmAction(null);
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [confirmAction, confirmBusy]);
+
+  const confirmStockEffectText = confirmAction?.detail
+    ? confirmAction.detail.stockAlreadyDeducted
+      ? 'Restaurará al inventario físico la existencia previamente descontada (una sola vez).'
+      : 'Liberará la reservación del apartado sin aumentar la existencia física total (disponible para venta aumenta).'
+    : confirmAction?.loadingDetail
+      ? 'Calculando efecto exacto en inventario...'
+      : 'El sistema aplicará automáticamente el efecto exacto según si el inventario fue descontado previamente.';
 
   return (
     <div className="grid-2" style={{ alignItems: 'start' }}>
@@ -389,16 +594,66 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
           )}
 
           <div className="row" style={{ marginBottom: 8 }}>
-            <input
-              type="text"
-              value={clientQuery}
-              onChange={(e) => {
-                setClientQuery(e.target.value);
-                void loadClients(e.target.value);
-              }}
-              placeholder="Buscar cliente por nombre o teléfono..."
-              style={{ flex: 1 }}
-            />
+            <div
+              className="completion-anchor"
+              style={{ position: 'relative', flex: 1 }}
+            >
+              <input
+                id="client-search-input"
+                type="text"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={clientCompletion.isOpen}
+                aria-controls="client-search-completion"
+                aria-activedescendant={
+                  clientCompletion.isOpen &&
+                  clientCompletion.highlightedIdx >= 0
+                    ? completionOptionId(
+                        'client-search-completion',
+                        clientCompletion.highlightedIdx,
+                      )
+                    : undefined
+                }
+                value={clientQuery}
+                onChange={(e) => {
+                  setClientQuery(e.target.value);
+                  void loadClients(e.target.value);
+                }}
+                onKeyDown={clientCompletion.onKeyDown}
+                onBlur={clientCompletion.onBlur}
+                placeholder="Buscar cliente por nombre o teléfono..."
+                style={{ width: '100%' }}
+              />
+              <CompletionList<ClientDto>
+                id="client-search-completion"
+                items={clientCompletion.items}
+                totalMatches={clientCompletion.totalMatches}
+                truncated={clientCompletion.truncated}
+                isOpen={clientCompletion.isOpen}
+                highlightedIdx={clientCompletion.highlightedIdx}
+                onHighlight={clientCompletion.setHighlightedIdx}
+                onSelect={(c) => clientCompletion.selectItem(c)}
+                getKey={(c) => c.id}
+                ariaLabel="Sugerencias de clientes"
+                renderItem={(c) => (
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      width: '100%',
+                    }}
+                  >
+                    <strong>{c.name}</strong>
+                    <span
+                      style={{ color: 'var(--text-muted)', fontSize: '0.9em' }}
+                    >
+                      {c.phone ?? 'Sin teléfono'}
+                    </span>
+                  </div>
+                )}
+              />
+            </div>
             <button
               type="button"
               className="btn"
@@ -429,7 +684,8 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                         padding: 16,
                       }}
                     >
-                      Sin clientes activos. Crea uno nuevo para abrir un apartado.
+                      Sin clientes activos. Crea uno nuevo para abrir un
+                      apartado.
                     </td>
                   </tr>
                 ) : (
@@ -470,114 +726,156 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
           </div>
         </div>
 
-        {canLayaway && <div className="panel">
-          <div className="panel-header">
-            <h2>
-              {selectedClient
-                ? `Abrir Apartado para ${selectedClient.name}`
-                : 'Abrir Apartado'}
-            </h2>
-            {selectedClient && (
-              <span style={{ fontWeight: 700, color: 'var(--accent-blue)' }}>
-                Total: {formatCents(draftTotalCents)}
-              </span>
-            )}
-          </div>
-
-          {!selectedClient ? (
-            <div style={{ color: 'var(--text-muted)', fontSize: 'calc(13px * var(--pos-text-scale, 1))' }}>
-              Selecciona un cliente de la lista o registra uno nuevo con &quot;+ Nuevo Cliente&quot; para abrir un apartado.
+        {canLayaway && (
+          <div className="panel">
+            <div className="panel-header">
+              <h2>
+                {selectedClient
+                  ? `Abrir Apartado para ${selectedClient.name}`
+                  : 'Abrir Apartado'}
+              </h2>
+              {selectedClient && (
+                <span style={{ fontWeight: 700, color: 'var(--accent-blue)' }}>
+                  Total: {formatCents(draftTotalCents)}
+                </span>
+              )}
             </div>
-          ) : (
-            <form
-              onSubmit={handleOpenLayaway}
-              style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
-            >
-              <div className="field">
-                <label htmlFor="layaway-product-search">
-                  Buscar prenda para apartar
-                </label>
-                <input
-                  id="layaway-product-search"
-                  type="text"
-                  value={prodQuery}
-                  onChange={(e) => {
-                    setProdQuery(e.target.value);
-                    void loadProducts(e.target.value);
-                  }}
-                  placeholder="Código, nombre, talla o color..."
-                />
-              </div>
 
-              <div className="pos-table-wrap" style={{ maxHeight: 170 }}>
-                <table className="pos-table">
-                  <thead>
-                    <tr>
-                      <th>Prenda</th>
-                      <th className="num">Precio</th>
-                      <th>Stock</th>
-                      <th></th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {products.map((prod) => (
-                      <tr key={prod.id}>
-                        <td>
-                          <div style={{ fontWeight: 600 }}>{prod.name}</div>
-                          <div style={{ fontSize: 'calc(11px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
-                            {prod.size} / {prod.color}
-                          </div>
-                        </td>
-                        <td className="num">{formatCents(prod.priceCents)}</td>
-                        <td>
-                          <StockReadout
-                            stockQty={prod.stockQty}
-                            apartadosQty={prod.apartadosQty}
-                          />
-                        </td>
-                        <td>
-                          <button
-                            type="button"
-                            className="btn btn-primary"
-                            onClick={() => handleAddDraftProduct(prod)}
+            {!selectedClient ? (
+              <div
+                style={{
+                  color: 'var(--text-muted)',
+                  fontSize: 'calc(13px * var(--pos-text-scale, 1))',
+                }}
+              >
+                Selecciona un cliente de la lista o registra uno nuevo con
+                &quot;+ Nuevo Cliente&quot; para abrir un apartado.
+              </div>
+            ) : (
+              <form
+                onSubmit={handleRequestOpenLayaway}
+                style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+              >
+                <div className="field">
+                  <label htmlFor="layaway-product-search">
+                    Buscar prenda para apartar
+                  </label>
+                  <div
+                    className="completion-anchor"
+                    style={{ position: 'relative' }}
+                  >
+                    <input
+                      id="layaway-product-search"
+                      type="text"
+                      role="combobox"
+                      aria-autocomplete="list"
+                      aria-expanded={layawayProductCompletion.isOpen}
+                      aria-controls="layaway-product-completion"
+                      aria-activedescendant={
+                        layawayProductCompletion.isOpen &&
+                        layawayProductCompletion.highlightedIdx >= 0
+                          ? completionOptionId(
+                              'layaway-product-completion',
+                              layawayProductCompletion.highlightedIdx,
+                            )
+                          : undefined
+                      }
+                      value={prodQuery}
+                      onChange={(e) => {
+                        setProdQuery(e.target.value);
+                        void loadProducts(e.target.value);
+                      }}
+                      onKeyDown={layawayProductCompletion.onKeyDown}
+                      onBlur={layawayProductCompletion.onBlur}
+                      placeholder="Código, nombre, talla o color..."
+                      style={{ width: '100%' }}
+                    />
+                    <CompletionList<ProductStockDto>
+                      id="layaway-product-completion"
+                      items={layawayProductCompletion.items}
+                      totalMatches={layawayProductCompletion.totalMatches}
+                      truncated={layawayProductCompletion.truncated}
+                      isOpen={layawayProductCompletion.isOpen}
+                      highlightedIdx={layawayProductCompletion.highlightedIdx}
+                      onHighlight={layawayProductCompletion.setHighlightedIdx}
+                      onSelect={(prod) =>
+                        layawayProductCompletion.selectItem(prod)
+                      }
+                      getKey={(prod) => prod.id}
+                      ariaLabel="Sugerencias de prendas para apartar"
+                      renderItem={(prod) => (
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            width: '100%',
+                          }}
+                        >
+                          <span>
+                            <strong>{prod.name}</strong>{' '}
+                            <span
+                              style={{
+                                color: 'var(--text-muted)',
+                                fontSize: '0.9em',
+                              }}
+                            >
+                              {prod.barcode} · {prod.size} / {prod.color}
+                            </span>
+                          </span>
+                          <span
+                            style={{ fontWeight: 600, whiteSpace: 'nowrap' }}
                           >
-                            Agregar
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                            {formatCents(prod.priceCents)}
+                          </span>
+                        </div>
+                      )}
+                    />
+                  </div>
+                </div>
 
-              {draftLines.length > 0 && (
-                <div className="pos-table-wrap">
+                <div className="pos-table-wrap" style={{ maxHeight: 170 }}>
                   <table className="pos-table">
                     <thead>
                       <tr>
-                        <th>Prenda apartada</th>
-                        <th>Cant.</th>
-                        <th className="num">Subtotal</th>
+                        <th>Prenda</th>
+                        <th className="num">Precio</th>
+                        <th>Stock</th>
                         <th></th>
                       </tr>
                     </thead>
                     <tbody>
-                      {draftLines.map((line) => (
-                        <tr key={line.product.id}>
-                          <td>{line.product.name}</td>
-                          <td className="cant-col">{line.qty}</td>
-                          <td className="num">
-                            {formatCents(line.qty * line.product.priceCents)}
+                      {products.map((prod) => (
+                        <tr key={prod.id}>
+                          <td>
+                            <div style={{ fontWeight: 600 }}>{prod.name}</div>
+                            <div
+                              style={{
+                                fontSize:
+                                  'calc(11px * var(--pos-text-scale, 1))',
+                                color: 'var(--text-muted)',
+                              }}
+                            >
+                              {prod.size} / {prod.color}
+                            </div>
+                          </td>
+                          <td className="num">{formatCents(prod.priceCents)}</td>
+                          <td>
+                            <StockReadout
+                              stockKnown={prod.stockKnown}
+                              stockQty={prod.stockQty}
+                              apartadosQty={prod.apartadosQty}
+                              reservedUnDeductedQty={prod.reservedUnDeductedQty}
+                              availableQty={prod.availableQty}
+                            />
                           </td>
                           <td>
                             <button
                               type="button"
-                              className="btn btn-danger"
-                              onClick={() =>
-                                handleRemoveDraftProduct(line.product.id)
-                              }
+                              className="btn btn-primary"
+                              onClick={() => handleAddDraftProduct(prod)}
                             >
-                              Quitar
+                              Agregar
                             </button>
                           </td>
                         </tr>
@@ -585,304 +883,489 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                     </tbody>
                   </table>
                 </div>
-              )}
 
-              <div className="grid-2">
-                <div className="field">
-                  <label htmlFor="layaway-deposit">Anticipo inicial ($)</label>
-                  <input
-                    id="layaway-deposit"
-                    type="text"
-                    value={depositInput}
-                    onChange={(e) => setDepositInput(e.target.value)}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="layaway-open-method">Método de pago</label>
-                  <select
-                    id="layaway-open-method"
-                    value={openMethod}
-                    onChange={(e) => {
-                      const next = e.target.value as PaymentMethod;
-                      setOpenMethod(next);
-                      if (!needsReference(next)) {
-                        setOpenReference('');
-                      }
+                {draftLines.length > 0 && (
+                  <div className="pos-table-wrap">
+                    <table className="pos-table">
+                      <thead>
+                        <tr>
+                          <th>Prenda apartada</th>
+                          <th>Cant.</th>
+                          <th className="num">Subtotal</th>
+                          <th></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {draftLines.map((line) => (
+                          <tr key={line.product.id}>
+                            <td>{line.product.name}</td>
+                            <td className="cant-col">{line.qty}</td>
+                            <td className="num">
+                              {formatCents(line.qty * line.product.priceCents)}
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="btn btn-danger"
+                                onClick={() =>
+                                  handleRemoveDraftProduct(line.product.id)
+                                }
+                              >
+                                Quitar
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                <div className="row" style={{ justifyContent: 'space-between' }}>
+                  <span
+                    style={{
+                      fontSize: 'calc(12px * var(--pos-text-scale, 1))',
+                      color: 'var(--text-muted)',
                     }}
                   >
-                    <option value="cash">{paymentMethodLabel('cash')}</option>
-                    <option value="card">{paymentMethodLabel('card')}</option>
-                    <option value="transfer">
-                      {paymentMethodLabel('transfer')}
-                    </option>
-                    <option value="voucher">
-                      {paymentMethodLabel('voucher')}
-                    </option>
-                  </select>
+                    El anticipo (opcional, permite $0.00) y pagos mixtos se
+                    capturan en el siguiente paso.
+                  </span>
+                  <button
+                    type="submit"
+                    className="btn btn-success"
+                    disabled={submittingOpen || draftLines.length === 0}
+                  >
+                    {submittingOpen ? 'Abriendo...' : 'Abrir Apartado'}
+                  </button>
                 </div>
-              </div>
-
-              {needsReference(openMethod) && (
-                <div className="field">
-                  <label htmlFor="layaway-open-reference">
-                    Referencia / Confirmación
-                  </label>
-                  <input
-                    id="layaway-open-reference"
-                    type="text"
-                    value={openReference}
-                    onChange={(e) => setOpenReference(e.target.value)}
-                    placeholder="Folio o referencia de autorización"
-                  />
-                </div>
-              )}
-
-              <button
-                type="submit"
-                className="btn btn-success"
-                disabled={submittingOpen || draftLines.length === 0}
-              >
-                {submittingOpen ? 'Abriendo...' : 'Abrir Apartado'}
-              </button>
-            </form>
-          )}
-        </div>}
+              </form>
+            )}
+          </div>
+        )}
       </div>
 
-      {/* Right column: Active Layaways + Inline Payment */}
-      {canLayaway && <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div className="panel">
-          <div className="panel-header">
-            <h2>Apartados Activos</h2>
-            <span style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
-              {filteredLayaways.length} apartados
-            </span>
-          </div>
-
-          <div className="row" style={{ marginBottom: 8 }}>
-            <input
-              type="text"
-              value={layawayQuery}
-              onChange={(e) => {
-                setLayawayQuery(e.target.value);
-                void loadLayaways(e.target.value);
-              }}
-              placeholder="Buscar por folio, cliente o teléfono..."
-              style={{ flex: 1 }}
-            />
-            <label className="row" style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))' }}>
-              <input
-                type="checkbox"
-                checked={onlyOverdue}
-                onChange={(e) => setOnlyOverdue(e.target.checked)}
-              />
-              Solo vencidos (&gt;60d)
-            </label>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void loadLayaways(layawayQuery)}
-            >
-              Actualizar
-            </button>
-          </div>
-
-          <div className="pos-table-wrap">
-            <table className="pos-table">
-              <thead>
-                <tr>
-                  <th>Folio</th>
-                  <th>Cliente</th>
-                  <th>Días</th>
-                  <th className="num">Total</th>
-                  <th className="num">Abonado</th>
-                  <th className="num">Saldo</th>
-                  <th>Acción</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredLayaways.length === 0 ? (
-                  <tr>
-                    <td
-                      colSpan={7}
-                      style={{
-                        textAlign: 'center',
-                        color: 'var(--text-muted)',
-                        padding: 16,
-                      }}
-                    >
-                      No hay apartados activos que coincidan.
-                    </td>
-                  </tr>
-                ) : (
-                  filteredLayaways.map((l) => (
-                    <tr key={l.id}>
-                      <td style={{ fontWeight: 700 }}>{l.folio}</td>
-                      <td>
-                        <div>{l.clientName}</div>
-                        <div style={{ fontSize: 'calc(11px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
-                          {l.clientPhone ?? 'Sin teléfono'} · {l.items.length}{' '}
-                          prenda(s)
-                        </div>
-                      </td>
-                      <td>
-                        <span>{l.daysOpen}d</span>
-                        {l.isOverdue60d && (
-                          <span
-                            className="apartados-badge"
-                            style={{
-                              marginLeft: 6,
-                              background: 'var(--bg-danger)',
-                              borderColor: 'var(--border-danger)',
-                              color: '#7f1d1d',
-                            }}
-                          >
-                            Vencido &gt;60d
-                          </span>
-                        )}
-                      </td>
-                      <td className="num">{formatCents(l.totalCents)}</td>
-                      <td className="num">{formatCents(l.paidCents)}</td>
-                      <td className="num" style={{ fontWeight: 700 }}>
-                        {formatCents(l.balanceCents)}
-                      </td>
-                      <td>
-                        {confirmCancelId === l.id ? (
-                          <div className="row" style={{ gap: 4 }}>
-                            <button
-                              type="button"
-                              className="btn btn-danger"
-                              disabled={cancellingId === l.id}
-                              onClick={() => void handleConfirmCancel(l)}
-                            >
-                              {cancellingId === l.id ? '...' : 'Confirmar'}
-                            </button>
-                            <button
-                              type="button"
-                              className="btn"
-                              onClick={() => setConfirmCancelId(null)}
-                            >
-                              No
-                            </button>
-                          </div>
-                        ) : (
-                          <div className="row" style={{ gap: 4 }}>
-                            <button
-                              type="button"
-                              className="btn btn-primary"
-                              onClick={() => {
-                                setConfirmCancelId(null);
-                                setPayingLayaway(l);
-                                setPayAmount((l.balanceCents / 100).toFixed(2));
-                                setPayReference('');
-                              }}
-                            >
-                              Abonar
-                            </button>
-                            <button
-                              type="button"
-                              className="btn btn-danger"
-                              onClick={() => setConfirmCancelId(l.id)}
-                            >
-                              Cancelar
-                            </button>
-                          </div>
-                        )}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        {payingLayaway && (
+      {/* Right column: Store-scoped Searchable Layaways History */}
+      {canLayaway && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div className="panel">
             <div className="panel-header">
-              <h2>
-                Registrar Abono — {payingLayaway.folio} (
-                {payingLayaway.clientName})
+              <h2>Apartados e Historial</h2>
+              <span
+                style={{
+                  fontSize: 'calc(12px * var(--pos-text-scale, 1))',
+                  color: 'var(--text-muted)',
+                }}
+              >
+                {loadingLayaways
+                  ? 'Actualizando...'
+                  : `${layaways.length} apartado(s)`}
+              </span>
+            </div>
+
+            <div
+              className="layaway-status-tabs"
+              role="tablist"
+              aria-label="Filtrar apartados por estado"
+            >
+              {STATUS_TABS.map((tab) => {
+                const active = statusTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    className={`btn layaway-tab-btn${active ? ' btn-primary is-active' : ''}`}
+                    onClick={() => setStatusTab(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="layaway-filter-bar">
+              <input
+                type="text"
+                aria-label="Buscar apartado por folio, nombre o teléfono"
+                value={layawayQuery}
+                onChange={(e) => setLayawayQuery(e.target.value)}
+                placeholder="Buscar por folio, cliente o teléfono..."
+                style={{ flex: 1, minWidth: 180 }}
+              />
+              <div className="layaway-date-range">
+                <label htmlFor="layaway-date-from">Desde</label>
+                <input
+                  id="layaway-date-from"
+                  type="date"
+                  value={dateFrom}
+                  onChange={(e) => setDateFrom(e.target.value)}
+                />
+                <label htmlFor="layaway-date-to">Hasta</label>
+                <input
+                  id="layaway-date-to"
+                  type="date"
+                  value={dateTo}
+                  onChange={(e) => setDateTo(e.target.value)}
+                />
+                {(dateFrom || dateTo) && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setDateFrom('');
+                      setDateTo('');
+                    }}
+                  >
+                    Limpiar fechas
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void loadLayaways()}
+              >
+                Actualizar
+              </button>
+            </div>
+
+            <div className="pos-table-wrap">
+              <table className="pos-table">
+                <thead>
+                  <tr>
+                    <th>Folio / Estado</th>
+                    <th>Cliente</th>
+                    <th>Días</th>
+                    <th className="num">Total</th>
+                    <th className="num">Abonado</th>
+                    <th className="num">Saldo</th>
+                    <th>Acciones</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {layaways.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={7}
+                        style={{
+                          textAlign: 'center',
+                          color: 'var(--text-muted)',
+                          padding: 16,
+                        }}
+                      >
+                        No hay apartados que coincidan con el filtro actual.
+                      </td>
+                    </tr>
+                  ) : (
+                    layaways.map((l) => {
+                      const badge = getLayawayStatusBadge(l);
+                      const isOpen = l.status === 'open';
+                      return (
+                        <tr key={l.id}>
+                          <td>
+                            <div style={{ fontWeight: 700 }}>{l.folio}</div>
+                            <span className={badge.className}>
+                              {badge.label}
+                            </span>
+                          </td>
+                          <td>
+                            <div>{l.clientName}</div>
+                            <div
+                              style={{
+                                fontSize:
+                                  'calc(11px * var(--pos-text-scale, 1))',
+                                color: 'var(--text-muted)',
+                              }}
+                            >
+                              {l.clientPhone ?? 'Sin teléfono'} ·{' '}
+                              {l.items.length} prenda(s)
+                            </div>
+                          </td>
+                          <td>{l.daysOpen}d</td>
+                          <td className="num">{formatCents(l.totalCents)}</td>
+                          <td className="num">{formatCents(l.paidCents)}</td>
+                          <td className="num" style={{ fontWeight: 700 }}>
+                            {formatCents(l.balanceCents)}
+                          </td>
+                          <td>
+                            <div className="layaway-row-actions">
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={() => void openDetailModal(l.id)}
+                              >
+                                Ver prendas
+                              </button>
+                              {isOpen && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-primary"
+                                    disabled={paymentSubmitting || confirmBusy}
+                                    onClick={() => {
+                                      setPaymentModalError(null);
+                                      setPaymentModal({
+                                        mode: 'abono',
+                                        layaway: l,
+                                      });
+                                    }}
+                                  >
+                                    Abonar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn btn-success"
+                                    disabled={paymentSubmitting || confirmBusy}
+                                    onClick={() => {
+                                      setPaymentModalError(null);
+                                      setPaymentModal({
+                                        mode: 'liquidation',
+                                        layaway: l,
+                                      });
+                                    }}
+                                  >
+                                    Liquidar
+                                  </button>
+                                  {l.isOverdue60d && (
+                                    <button
+                                      type="button"
+                                      className="btn layaway-btn-return"
+                                      disabled={confirmBusy}
+                                      onClick={() =>
+                                        void openConfirmModal(
+                                          'expired_return',
+                                          l,
+                                        )
+                                      }
+                                    >
+                                      Devolver prendas a piso
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="btn btn-danger layaway-btn-cancel"
+                                    disabled={confirmBusy}
+                                    onClick={() =>
+                                      void openConfirmModal('cancel', l)
+                                    }
+                                  >
+                                    Eliminar / Cancelar
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Shared Venta-style payment modal (anticipo, abono, liquidación) */}
+      <LayawayPaymentModal
+        open={Boolean(paymentModal)}
+        mode={paymentModal?.mode ?? 'abono'}
+        folio={paymentModal?.layaway?.folio ?? null}
+        customerName={
+          paymentModal?.mode === 'anticipo'
+            ? (selectedClient?.name ?? '')
+            : (paymentModal?.layaway?.clientName ?? '')
+        }
+        customerPhone={
+          paymentModal?.mode === 'anticipo'
+            ? (selectedClient?.phone ?? null)
+            : (paymentModal?.layaway?.clientPhone ?? null)
+        }
+        totalCents={
+          paymentModal?.mode === 'anticipo'
+            ? draftTotalCents
+            : (paymentModal?.layaway?.totalCents ?? 0)
+        }
+        paidCents={
+          paymentModal?.mode === 'anticipo'
+            ? 0
+            : (paymentModal?.layaway?.paidCents ?? 0)
+        }
+        balanceCents={
+          paymentModal?.mode === 'anticipo'
+            ? draftTotalCents
+            : (paymentModal?.layaway?.balanceCents ?? 0)
+        }
+        expectedBalanceCents={paymentModal?.layaway?.balanceCents}
+        submitting={paymentSubmitting}
+        errorMessage={paymentModalError}
+        onCancel={() => {
+          if (!paymentSubmitting) {
+            setPaymentModal(null);
+            setPaymentModalError(null);
+          }
+        }}
+        onConfirm={handleConfirmPaymentModal}
+      />
+
+      {/* Detail modal ("Ver prendas") */}
+      <LayawayDetailModal
+        open={detailModalOpen}
+        detail={detailData}
+        loading={detailLoading}
+        error={detailError}
+        onClose={() => {
+          setDetailModalOpen(false);
+          setDetailData(null);
+          setDetailError(null);
+          setDetailTargetId(null);
+        }}
+        onRetry={
+          detailTargetId ? () => void openDetailModal(detailTargetId) : undefined
+        }
+      />
+
+      {/* Explicit confirmation modal for Eliminar / Cancelar and Devolver prendas a piso (NO PIN) */}
+      {confirmAction && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="layaway-confirm-title"
+        >
+          <div className="modal-card narrow layaway-confirm-modal">
+            <div className="panel-header">
+              <h2 id="layaway-confirm-title">
+                {confirmAction.kind === 'cancel'
+                  ? `Eliminar / Cancelar — ${confirmAction.layaway.folio}`
+                  : `Devolver prendas a piso — ${confirmAction.layaway.folio}`}
               </h2>
               <button
                 type="button"
                 className="btn"
-                onClick={() => {
-                  setPayingLayaway(null);
-                  setPayReference('');
-                }}
+                disabled={confirmBusy}
+                onClick={() => setConfirmAction(null)}
               >
-                Cerrar
+                ESC Cancelar
               </button>
             </div>
-            <form
-              onSubmit={handleRecordPayment}
-              style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
-            >
-              <div className="row">
-                <div className="field">
-                  <label htmlFor="layaway-pay-amount">Monto del abono ($)</label>
-                  <input
-                    id="layaway-pay-amount"
-                    type="text"
-                    value={payAmount}
-                    onChange={(e) => setPayAmount(e.target.value)}
-                    style={{ width: 130 }}
-                  />
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="kpi-card">
+                <div>
+                  <strong>Folio:</strong> {confirmAction.layaway.folio}
                 </div>
-                <div className="field">
-                  <label htmlFor="layaway-pay-method">Método de pago</label>
-                  <select
-                    id="layaway-pay-method"
-                    value={payMethod}
-                    onChange={(e) => {
-                      const next = e.target.value as PaymentMethod;
-                      setPayMethod(next);
-                      if (needsReference(next)) {
-                        setPayAmount(
-                          (payingLayaway.balanceCents / 100).toFixed(2),
-                        );
-                      } else {
-                        setPayReference('');
-                      }
-                    }}
-                  >
-                    <option value="cash">{paymentMethodLabel('cash')}</option>
-                    <option value="card">{paymentMethodLabel('card')}</option>
-                    <option value="transfer">
-                      {paymentMethodLabel('transfer')}
-                    </option>
-                    <option value="voucher">
-                      {paymentMethodLabel('voucher')}
-                    </option>
-                  </select>
+                <div>
+                  <strong>Cliente:</strong> {confirmAction.layaway.clientName}
                 </div>
-                {needsReference(payMethod) && (
-                  <div className="field" style={{ flex: 1, minWidth: 160 }}>
-                    <label htmlFor="layaway-pay-reference">
-                      Referencia / Confirmación
-                    </label>
-                    <input
-                      id="layaway-pay-reference"
-                      type="text"
-                      value={payReference}
-                      onChange={(e) => setPayReference(e.target.value)}
-                      placeholder="Folio o referencia"
-                    />
+                <div>
+                  <strong>Pagado previo:</strong>{' '}
+                  {formatCents(confirmAction.layaway.paidCents)}
+                </div>
+                <div>
+                  <strong>Saldo pendiente:</strong>{' '}
+                  {formatCents(confirmAction.layaway.balanceCents)}
+                </div>
+                {confirmAction.kind === 'expired_return' && (
+                  <div>
+                    <strong>Antigüedad:</strong>{' '}
+                    {confirmAction.layaway.daysOpen} días (vencido &gt;60 días)
                   </div>
                 )}
+              </div>
+
+              {confirmAction.kind === 'expired_return' && (
+                <div className="pos-table-wrap" style={{ maxHeight: 160 }}>
+                  <table className="pos-table">
+                    <thead>
+                      <tr>
+                        <th>Prenda</th>
+                        <th style={{ textAlign: 'center' }}>Cant. fija</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(
+                        confirmAction.detail?.layaway.items ??
+                        confirmAction.layaway.items
+                      ).length === 0 ? (
+                        <tr>
+                          <td colSpan={2} className="empty-table-cell">
+                            Sin líneas de prenda registradas.
+                          </td>
+                        </tr>
+                      ) : (
+                        (
+                          confirmAction.detail?.layaway.items ??
+                          confirmAction.layaway.items
+                        ).map((item, idx) => (
+                          <tr key={`${item.productId}-${idx}`}>
+                            <td>
+                              {item.productName}
+                              {item.barcode ? ` (${item.barcode})` : ''}
+                            </td>
+                            <td className="cant-col">{item.qty}</td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              <div className="layaway-info-banner">
+                <strong>Efecto en inventario:</strong> {confirmStockEffectText}
+              </div>
+
+              <div
+                className="layaway-no-refund-notice"
+                data-testid="confirm-no-auto-refund"
+              >
+                <strong>Sin reembolso automático.</strong> El registro, las
+                prendas y los pagos previos se conservarán en el historial para
+                aclaraciones.
+              </div>
+
+              {confirmAction.error && (
+                <div className="layaway-modal-error" role="alert">
+                  {confirmAction.error}
+                </div>
+              )}
+
+              <div
+                className="row"
+                style={{ justifyContent: 'flex-end', marginTop: 4 }}
+              >
                 <button
-                  type="submit"
-                  className="btn btn-success"
-                  disabled={submittingPay}
+                  type="button"
+                  className="btn"
+                  disabled={confirmBusy}
+                  onClick={() => setConfirmAction(null)}
                 >
-                  {submittingPay ? 'Registrando...' : 'Confirmar Abono'}
+                  No, volver
+                </button>
+                <button
+                  type="button"
+                  className={
+                    confirmAction.kind === 'cancel'
+                      ? 'btn btn-danger'
+                      : 'btn layaway-btn-return'
+                  }
+                  disabled={confirmBusy || confirmAction.loadingDetail}
+                  onClick={() => void handleExecuteConfirmAction()}
+                >
+                  {confirmBusy
+                    ? 'Procesando...'
+                    : confirmAction.kind === 'cancel'
+                      ? 'Confirmar Cancelación'
+                      : 'Confirmar Devolución a Piso'}
                 </button>
               </div>
-            </form>
+            </div>
           </div>
-        )}
-      </div>}
+        </div>
+      )}
     </div>
   );
 };

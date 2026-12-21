@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use pos_core::reports::{
-    aggregate_sales_lines, sales_report_to_csv, split_legacy_name_and_size, RawSaleLine,
-    ResetRestockQueueResponseDto, RestockQueueItemDto, RestockQueueResponseDto, SalesGroupBy,
-    SalesReportResponseDto,
+    sales_report_to_csv, split_legacy_name_and_size, RawSaleLine, ReportTimezone,
+    ResetRestockQueueResponseDto, RestockQueueItemDto, RestockQueueResponseDto, SaleSourceType,
+    SalesGroupBy, SalesReportResponseDto,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -65,12 +65,33 @@ fn parse_product_uuid(id: &str) -> Uuid {
     })
 }
 
+// Sync sends local prefixed transaction UUIDs as bare UUIDs to Master.
+// Keep the report's source namespace while matching the Master's transaction identity.
+fn canonical_transaction_id(key: String) -> String {
+    let Some((kind, local_id)) = key.split_once(':') else {
+        return key;
+    };
+    let prefix = match kind {
+        "sale" => "sale-",
+        "layaway" => "lay-",
+        "exchange" => "exch-",
+        "exchange_mov" => "mov-",
+        _ => return key,
+    };
+    let id = local_id.strip_prefix(prefix).unwrap_or(local_id);
+    match Uuid::parse_str(id) {
+        Ok(uuid) => format!("{kind}:{uuid}"),
+        Err(_) => key,
+    }
+}
+
 fn sales_group_by_param(group_by: SalesGroupBy) -> &'static str {
     match group_by {
         SalesGroupBy::Category => "category",
         SalesGroupBy::ProductColor => "product_color",
         SalesGroupBy::ProductColorSize => "product_color_size",
         SalesGroupBy::SkuDetail => "sku_detail",
+        SalesGroupBy::BySale => "by_sale",
     }
 }
 
@@ -147,6 +168,8 @@ fn query_sales_report_sqlite(
     store_id: Option<&str>,
     group_by: SalesGroupBy,
     notice: String,
+    timezone: ReportTimezone,
+    include_approx: bool,
 ) -> Result<SalesReportResponseDto, String> {
     let store_name = match store_id {
         Some(sid) => resolve_store_name_sqlite(conn, sid)?,
@@ -166,14 +189,22 @@ fn query_sales_report_sqlite(
             p.color,
             p.size,
             sti.quantity AS qty,
-            sti.line_total_cents AS revenue_cents
+            sti.line_total_cents AS revenue_cents,
+            'sale:' || st.id AS tx_id,
+            CASE WHEN st.is_readonly_archive THEN 'archive_sale' ELSE 'sale' END AS source_type,
+            st.ticket_number AS folio,
+            st.store_id,
+            s.name AS store_name,
+            st.sold_at AS occurred_at_utc,
+            st.is_readonly_archive AS is_readonly_archive
         FROM sales_ticket_items sti
         JOIN sales_tickets st ON st.id = sti.ticket_id
         JOIN products p ON p.id = sti.product_id
+        JOIN stores s ON s.id = st.store_id
         LEFT JOIN departments d ON d.id = p.department_id
         WHERE st.status = 'completed'
-          AND julianday(st.sold_at) >= julianday(?1)
-          AND julianday(st.sold_at) < julianday(?2)
+          AND julianday(st.sold_at) >= julianday(?1) - (0.002 / 86400)
+          AND julianday(st.sold_at) < julianday(?2) + (0.002 / 86400)
           AND (?3 IS NULL OR st.store_id = ?3)
 
         UNION ALL
@@ -187,14 +218,22 @@ fn query_sales_report_sqlite(
             p.color,
             p.size,
             li.quantity AS qty,
-            li.line_total_cents AS revenue_cents
+            li.line_total_cents AS revenue_cents,
+            'layaway:' || l.id AS tx_id,
+            'layaway_payoff' AS source_type,
+            l.ticket_number AS folio,
+            l.store_id,
+            s.name AS store_name,
+            COALESCE(l.paid_at, l.updated_at, l.opened_at) AS occurred_at_utc,
+            l.is_readonly_archive AS is_readonly_archive
         FROM layaway_items li
         JOIN layaways l ON l.id = li.layaway_id
         JOIN products p ON p.id = li.product_id
+        JOIN stores s ON s.id = l.store_id
         LEFT JOIN departments d ON d.id = p.department_id
         WHERE l.status = 'paid'
-          AND julianday(COALESCE(l.paid_at, l.updated_at, l.opened_at)) >= julianday(?1)
-          AND julianday(COALESCE(l.paid_at, l.updated_at, l.opened_at)) < julianday(?2)
+          AND julianday(COALESCE(l.paid_at, l.updated_at, l.opened_at)) >= julianday(?1) - (0.002 / 86400)
+          AND julianday(COALESCE(l.paid_at, l.updated_at, l.opened_at)) < julianday(?2) + (0.002 / 86400)
           AND (?3 IS NULL OR l.store_id = ?3)
 
         UNION ALL
@@ -208,10 +247,18 @@ fn query_sales_report_sqlite(
             p.color,
             p.size,
             (-im.delta) AS qty,
-            ((-im.delta) * p.price_cents) AS revenue_cents
+            ((-im.delta) * p.price_cents) AS revenue_cents,
+            COALESCE('exchange:' || ex.id, 'exchange_mov:' || im.id) AS tx_id,
+            'exchange_adjustment' AS source_type,
+            NULL AS folio,
+            im.store_id,
+            s.name AS store_name,
+            COALESCE(ex.created_at, im.created_at) AS occurred_at_utc,
+            0 AS is_readonly_archive
         FROM inventory_movements im
-        LEFT JOIN exchanges ex ON ex.id = im.reference_id
+        LEFT JOIN exchanges ex ON ex.id = im.reference_id AND ex.store_id = im.store_id
         JOIN products p ON p.id = im.product_id
+        JOIN stores s ON s.id = im.store_id
         LEFT JOIN departments d ON d.id = p.department_id
         WHERE im.reason = 'exchange_out'
           AND im.delta < 0
@@ -222,8 +269,8 @@ fn query_sales_report_sqlite(
                   SELECT 1 FROM sales_ticket_items sti WHERE sti.ticket_id = ex.new_ticket_id
               )
           )
-          AND julianday(COALESCE(ex.created_at, im.created_at)) >= julianday(?1)
-          AND julianday(COALESCE(ex.created_at, im.created_at)) < julianday(?2)
+          AND julianday(COALESCE(ex.created_at, im.created_at)) >= julianday(?1) - (0.002 / 86400)
+          AND julianday(COALESCE(ex.created_at, im.created_at)) < julianday(?2) + (0.002 / 86400)
           AND (?3 IS NULL OR im.store_id = ?3)
 
         UNION ALL
@@ -237,13 +284,21 @@ fn query_sales_report_sqlite(
             p.color,
             p.size,
             (-eri.quantity) AS qty,
-            (-eri.line_total_cents) AS revenue_cents
+            (-eri.line_total_cents) AS revenue_cents,
+            'exchange:' || ex.id AS tx_id,
+            'exchange_adjustment' AS source_type,
+            NULL AS folio,
+            ex.store_id,
+            s.name AS store_name,
+            ex.created_at AS occurred_at_utc,
+            0 AS is_readonly_archive
         FROM exchange_returned_items eri
         JOIN exchanges ex ON ex.id = eri.exchange_id
         JOIN products p ON p.id = eri.product_id
+        JOIN stores s ON s.id = ex.store_id
         LEFT JOIN departments d ON d.id = p.department_id
-        WHERE julianday(ex.created_at) >= julianday(?1)
-          AND julianday(ex.created_at) < julianday(?2)
+        WHERE julianday(ex.created_at) >= julianday(?1) - (0.002 / 86400)
+          AND julianday(ex.created_at) < julianday(?2) + (0.002 / 86400)
           AND (?3 IS NULL OR ex.store_id = ?3)
     ";
 
@@ -252,6 +307,18 @@ fn query_sales_report_sqlite(
         .query_map(params![start_str, end_str, store_id], |r| {
             let pid: String = r.get(0)?;
             Ok(RawSaleLine {
+                tx_id: canonical_transaction_id(r.get(9)?),
+                source_type: match r.get::<_, String>(10)?.as_str() {
+                    "sale" => SaleSourceType::Sale,
+                    "archive_sale" => SaleSourceType::ArchiveSale,
+                    "layaway_payoff" => SaleSourceType::LayawayPayoff,
+                    _ => SaleSourceType::ExchangeAdjustment,
+                },
+                folio: r.get(11)?,
+                store_id: r.get(12)?,
+                store_name: r.get(13)?,
+                occurred_at_utc: r.get(14)?,
+                is_readonly_archive: r.get(15)?,
                 product_id: parse_product_uuid(&pid),
                 barcode: r.get(1)?,
                 sku: r.get(2)?,
@@ -267,25 +334,39 @@ fn query_sales_report_sqlite(
 
     let mut raw_lines = Vec::new();
     for row in rows_iter {
-        raw_lines.push(row.map_err(|e| e.to_string())?);
+        let line = row.map_err(|e| e.to_string())?;
+        if let Some(timestamp) = line
+            .occurred_at_utc
+            .as_deref()
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        {
+            if timestamp < start_dt || timestamp >= end_dt {
+                continue;
+            }
+        }
+        raw_lines.push(line);
     }
 
-    let rows = aggregate_sales_lines(raw_lines, group_by);
-    let total_net_qty = rows.iter().map(|r| r.net_qty).sum();
-    let total_net_revenue_cents = rows.iter().map(|r| r.net_revenue_cents).sum();
-
-    Ok(SalesReportResponseDto {
+    let mut report = SalesReportResponseDto {
         start_utc: start_str,
         end_utc: end_str,
         store_id: store_id.map(str::to_string),
         store_name,
         group_by,
-        total_net_qty,
-        total_net_revenue_cents,
+        total_net_qty: 0,
+        total_net_revenue_cents: 0,
         offline_fallback: true,
         offline_notice: Some(notice),
-        rows,
-    })
+        rows: Vec::new(),
+        individual_sales: Vec::new(),
+        heatmap: Default::default(),
+        total_sale_transactions: 0,
+        approx_timestamp_count: 0,
+        missing_timestamp_count: 0,
+        resolved_timezone: String::new(),
+    };
+    report.populate_sales(raw_lines, start_dt, end_dt, timezone, include_approx);
+    Ok(report)
 }
 
 fn query_restock_queue_sqlite(
@@ -492,22 +573,58 @@ pub async fn get_sales_report_headless(
     store_id: Option<String>,
     group_by: SalesGroupBy,
 ) -> Result<SalesReportResponseDto, String> {
+    get_sales_report_with_timezone(state, start_utc, end_utc, store_id, group_by, None, Some(0), true)
+        .await
+}
+
+pub async fn get_sales_report_with_timezone(
+    state: &AppState,
+    start_utc: String,
+    end_utc: String,
+    store_id: Option<String>,
+    group_by: SalesGroupBy,
+    tz_name: Option<String>,
+    tz_offset_minutes: Option<i32>,
+    include_approx: bool,
+) -> Result<SalesReportResponseDto, String> {
     let start_dt = parse_rfc3339_utc(&start_utc, "start_utc")?;
     let end_dt = parse_rfc3339_utc(&end_utc, "end_utc")?;
     if end_dt <= start_dt {
         return Err("end_utc must be strictly greater than start_utc".to_string());
     }
     let normalized_store_id = trim_non_empty(store_id.as_deref());
+    let tz_offset_minutes =
+        tz_offset_minutes.unwrap_or_else(|| chrono::Local::now().offset().local_minus_utc() / 60);
+    let timezone = ReportTimezone::new(tz_name.as_deref(), Some(tz_offset_minutes));
 
-    let (server_url, sync_token, session_token) = {
+    let (server_url, sync_token, session_token, session_offline, local_scope) = {
         let conn = state.conn()?;
-        load_remote_config(&conn)?
+        let (url, token, session_token) = load_remote_config(&conn)?;
+        let session_offline = conn
+            .query_row("SELECT offline FROM current_actor", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .optional()
+            .map_err(|e| e.to_string())?
+            .unwrap_or(false);
+        let local_only =
+            crate::cashier::current(&conn)?.is_some_and(|s| !s.account.allows("reports"));
+        let local_scope = if local_only || session_offline {
+            Some(crate::db::active_store_id(&conn)?)
+        } else {
+            None
+        };
+        (url, token, session_token, session_offline, local_scope)
+    };
+    let normalized_store_id = local_scope.or(normalized_store_id);
+
+    let mut fallback_notice = if session_offline {
+        "Sesión sin conexión; mostrando datos de la tienda local.".to_string()
+    } else {
+        "Modo local sin servidor maestro configurado; mostrando datos locales.".to_string()
     };
 
-    let mut fallback_notice =
-        "Modo local sin servidor maestro configurado; mostrando datos locales.".to_string();
-
-    if !server_url.is_empty() {
+    if !session_offline && !server_url.is_empty() {
         let endpoint = format!("{server_url}/api/v1/admin/reports/sales");
         let start_q = start_dt.to_rfc3339();
         let end_q = end_dt.to_rfc3339();
@@ -515,7 +632,13 @@ pub async fn get_sales_report_headless(
             ("start_utc", start_q.as_str()),
             ("end_utc", end_q.as_str()),
             ("group_by", sales_group_by_param(group_by)),
+            ("include_approx", if include_approx { "true" } else { "false" }),
         ];
+        let offset = tz_offset_minutes.to_string();
+        query_params.push(("tz_offset_minutes", offset.as_str()));
+        if let Some(name) = tz_name.as_deref() {
+            query_params.push(("tz_name", name));
+        }
         if let Some(sid) = normalized_store_id.as_deref() {
             query_params.push(("store_id", sid));
         }
@@ -534,10 +657,24 @@ pub async fn get_sales_report_headless(
 
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
-                return resp
+                let report = resp
                     .json::<SalesReportResponseDto>()
                     .await
-                    .map_err(|e| format!("Invalid master sales report response: {e}"));
+                    .map_err(|e| format!("Invalid master sales report response: {e}"))?;
+                if !include_approx && report.approx_timestamp_count != 0 {
+                    return Err("El servidor no aplicó el filtro de horas aproximadas.".into());
+                }
+                if let Some(expected) = normalized_store_id.as_deref() {
+                    if report.store_id.as_deref() != Some(expected)
+                        || report
+                            .individual_sales
+                            .iter()
+                            .any(|row| row.store_id != expected)
+                    {
+                        return Err("El reporte del servidor contiene una sucursal fuera del alcance autorizado.".to_string());
+                    }
+                }
+                return Ok(report);
             }
             Ok(resp) if resp.status().is_client_error() => {
                 let status = resp.status();
@@ -559,13 +696,16 @@ pub async fn get_sales_report_headless(
     }
 
     let conn = state.conn()?;
+    let local_store = crate::db::active_store_id(&conn)?;
     query_sales_report_sqlite(
         &conn,
         start_dt,
         end_dt,
-        normalized_store_id.as_deref(),
+        Some(&local_store),
         group_by,
         fallback_notice,
+        timezone,
+        include_approx,
     )
 }
 
@@ -576,12 +716,25 @@ pub async fn get_sales_report(
     end_utc: String,
     store_id: Option<String>,
     group_by: SalesGroupBy,
+    tz_name: Option<String>,
+    tz_offset_minutes: Option<i32>,
+    include_approx: Option<bool>,
     cashier_nonce: Option<String>,
 ) -> Result<SalesReportResponseDto, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
     let _lock = crate::cashier::authorize(&state, nonce, "reports_local").await?;
     let store_id = super::local_scope(&state, "reports")?.or(store_id);
-    get_sales_report_headless(&state, start_utc, end_utc, store_id, group_by).await
+    get_sales_report_with_timezone(
+        &state,
+        start_utc,
+        end_utc,
+        store_id,
+        group_by,
+        tz_name,
+        tz_offset_minutes,
+        include_approx.unwrap_or(true),
+    )
+    .await
 }
 
 pub async fn get_restock_queue_headless(
@@ -896,6 +1049,33 @@ pub fn export_sales_report_csv_headless(
     })
 }
 
+/// Re-authorize and re-query at export time, but never save a different
+/// store scope when connectivity changes after the preview.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportScope {
+    store_id: Option<String>,
+    offline_fallback: bool,
+}
+
+impl ExportScope {
+    pub(super) fn check(&self, store: Option<&str>, offline: bool) -> Result<(), String> {
+        if self.store_id.as_deref() != store || self.offline_fallback != offline {
+            return Err("Cambió la conexión o la sucursal. Actualiza el reporte antes de exportar.".into());
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn export_rejects_changed_store_or_connection() {
+    let scope = ExportScope { store_id: Some("A".into()), offline_fallback: false };
+    assert!(scope.check(Some("A"), false).is_ok());
+    assert!(scope.check(Some("B"), false).is_err());
+    assert!(scope.check(None, false).is_err());
+    assert!(scope.check(Some("A"), true).is_err());
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportQuery {
@@ -903,24 +1083,32 @@ pub struct ReportQuery {
     end_utc: String,
     store_id: Option<String>,
     group_by: SalesGroupBy,
+    tz_name: Option<String>,
+    tz_offset_minutes: Option<i32>,
+    include_approx: Option<bool>,
 }
 #[tauri::command]
 pub async fn export_sales_report_csv(
     state: tauri::State<'_, AppState>,
     query: ReportQuery,
+    expected_scope: ExportScope,
     filename_hint: String,
     cashier_nonce: Option<String>,
 ) -> Result<CsvExportResultDto, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
     let _lock = crate::cashier::authorize(&state, nonce, "reports_local").await?;
     let store_id = super::local_scope(&state, "reports")?.or(query.store_id);
-    let report = get_sales_report_headless(
+    let report = get_sales_report_with_timezone(
         &state,
         query.start_utc,
         query.end_utc,
         store_id,
         query.group_by,
+        query.tz_name,
+        query.tz_offset_minutes,
+        query.include_approx.unwrap_or(true),
     )
     .await?;
+    expected_scope.check(report.store_id.as_deref(), report.offline_fallback)?;
     export_sales_report_csv_headless(&state, report, filename_hint, None)
 }

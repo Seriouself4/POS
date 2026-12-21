@@ -1,8 +1,14 @@
 import { actions } from '../lib/actions';
 import { useCan } from '../lib/session';
 import React, { useEffect, useRef, useState } from 'react';
-import { createSale, quickAddZeroStock, searchProducts } from '../lib/ipc';
-import { formatCents, parsePesosToCents, paymentMethodLabel } from '../lib/format';
+import { completeProducts, createSale, quickAddZeroStock } from '../lib/ipc';
+import { formatCents, parseStrictPesosToCents, paymentMethodLabel } from '../lib/format';
+import {
+  MAX_QTY,
+  numericErrorMessage,
+  parseUint,
+} from '../lib/numeric';
+import { PAYMENT_METHODS, PaymentMethodIcon } from '../lib/paymentMethods';
 import type {
   CartLine,
   PaymentInput,
@@ -10,7 +16,11 @@ import type {
   ProductStockDto,
   SaleReceiptDto,
 } from '../types/pos';
+import { useTabCompletion } from '../hooks/useTabCompletion';
+import { CompletionList, completionOptionId } from './CompletionList';
 import { HistoryView } from './HistoryView';
+import { NumericInput } from './NumericInput';
+import { PaymentMethodControl } from './PaymentMethodControl';
 import { StockReadout } from './StockReadout';
 
 /**
@@ -18,8 +28,6 @@ import { StockReadout } from './StockReadout';
  * a zero-stock garment during a POS sale. Remove once inventory counts stabilize.
  */
 export const TEMP_ALLOW_ZERO_STOCK_QUICK_ADD = true;
-
-const PAYMENT_METHODS: PaymentMethod[] = ['cash', 'card', 'transfer', 'voucher'];
 
 function isCaretMovingInsideInput(
   el: Element | null,
@@ -85,8 +93,8 @@ export const SalesView: React.FC<SalesViewProps> = ({
 }) => {
   const can = useCan();
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<ProductStockDto[]>([]);
-  const [highlightedIdx, setHighlightedIdx] = useState(0);
+  const queryRef = useRef(query);
+  queryRef.current = query;
   const [loading, setLoading] = useState(false);
 
   // Checkout modal state
@@ -106,6 +114,8 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const amountInputRef = useRef<HTMLInputElement | null>(null);
   const referenceInputRef = useRef<HTMLInputElement | null>(null);
   const amountEditedSinceAutoFillRef = useRef(false);
+  const submittingRef = useRef(false);
+  const lastExactScanRef = useRef<{ barcode: string; at: number } | null>(null);
 
   useEffect(() => {
     if (!zeroStockProduct) return;
@@ -126,25 +136,6 @@ export const SalesView: React.FC<SalesViewProps> = ({
   );
   const legsSum = paymentLegs.reduce((sum, leg) => sum + leg.amountCents, 0);
   const remainingCents = Math.max(0, totalCents - legsSum);
-
-  useEffect(() => {
-    let cancelled = false;
-    async function loadInitial() {
-      try {
-        const list = await searchProducts({ query: '', limit: 20 });
-        if (!cancelled) {
-          setResults(list);
-          setHighlightedIdx(0);
-        }
-      } catch {
-        // ignore initial load errors when offline/mocked selectively
-      }
-    }
-    if (can("products_read")) void loadInitial();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
   useEffect(() => {
     if (checkoutOpen) {
@@ -183,28 +174,76 @@ export const SalesView: React.FC<SalesViewProps> = ({
       setZeroStockQtyInput('1');
       return;
     }
+    const available =
+      product.availableQty ??
+      Math.max(
+        0,
+        product.stockQty - (product.reservedUnDeductedQty ?? product.apartadosQty),
+      );
+    const inCartQty = cart.find((l) => l.product.id === product.id)?.qty ?? 0;
+    if (available <= inCartQty) {
+      return onNotify(
+        `Sin unidades disponibles para ${product.name} (disponible: ${available}).`,
+        true,
+      );
+    }
     onAddProduct(product, 1);
   }
+
+  function handleSelectCompletionProduct(
+    product: ProductStockDto,
+    fromExactScan = false,
+  ) {
+    if (fromExactScan) {
+      const now = Date.now();
+      const key = product.barcode;
+      const last = lastExactScanRef.current;
+      if (last && last.barcode === key && now - last.at < 150) {
+        setQuery('');
+        return;
+      }
+      lastExactScanRef.current = { barcode: key, at: now };
+    }
+    handleAttemptAddProduct(product);
+    setQuery('');
+  }
+
+  const salesCompletion = useTabCompletion<ProductStockDto>({
+    query,
+    fetchSuggestions: (q) => completeProducts(q, 'sale_search', 20),
+    getCanonicalText: (p) => p.name,
+    onFillText: (text) => setQuery(text),
+    onSelect: (p) => {
+      const q = queryRef.current.trim();
+      const isExact = q.length > 0 && p.barcode === q;
+      handleSelectCompletionProduct(p, isExact);
+    },
+    isBarcodeField: true,
+    enabled: can('products_read') && !checkoutOpen && !zeroStockProduct,
+  });
 
   async function handleZeroStockSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!zeroStockProduct) return;
-    const qty = Number.parseInt(zeroStockQtyInput.trim(), 10);
-    if (!Number.isInteger(qty) || qty <= 0) {
-      onNotify('Ingresa una cantidad válida mayor a 0.', true);
+    const parsedQty = parseUint(zeroStockQtyInput, {
+      allowZero: false,
+      min: 1,
+      max: MAX_QTY,
+    });
+    if (!parsedQty.ok) {
+      onNotify(
+        numericErrorMessage(parsedQty.reason, 'Cantidad', `1–${MAX_QTY}`),
+        true,
+      );
       return;
     }
+    const qty = parsedQty.value;
     setZeroStockSubmitting(true);
     try {
       const updated = await quickAddZeroStock({
         productId: zeroStockProduct.id,
         qty,
       });
-      const refreshed = await searchProducts({
-        query: query.trim(),
-        limit: 25,
-      });
-      setResults(refreshed);
       onAddProduct(updated, 1);
       onNotify(
         `Alta rápida temporal: +${qty} a ${updated.name} (1 agregado al ticket).`,
@@ -225,18 +264,15 @@ export const SalesView: React.FC<SalesViewProps> = ({
   async function handleSearchSubmit(e: React.FormEvent) {
     e.preventDefault();
     const trimmed = query.trim();
+    if (!trimmed) return;
     setLoading(true);
     try {
-      const found = await searchProducts({ query: trimmed, limit: 25 });
-      setResults(found);
-      setHighlightedIdx(0);
-      const exact = found.find(p => p.barcode === trimmed) ?? found.find(p => p.sku === trimmed);
-      if (exact) {
-        handleAttemptAddProduct(exact);
-        setQuery('');
-      } else if (trimmed && found.length === 1) {
-        handleAttemptAddProduct(found[0]);
-        setQuery('');
+      const fresh =
+        (await salesCompletion.flush()) ??
+        (await completeProducts(trimmed, 'sale_search', 20));
+      if (fresh.exactBarcodeMatch) {
+        salesCompletion.close();
+        handleSelectCompletionProduct(fresh.exactBarcodeMatch, true);
       }
     } catch (err) {
       onNotify(
@@ -248,24 +284,20 @@ export const SalesView: React.FC<SalesViewProps> = ({
     }
   }
 
-  async function handleQueryChange(val: string) {
-    setQuery(val);
-    try {
-      const found = await searchProducts({ query: val.trim(), limit: 25 });
-      setResults(found);
-      setHighlightedIdx(0);
-    } catch {
-      // keep existing results on transient error
-    }
-  }
-
   function handleInsertAction() {
     if (
-      results.length > 0 &&
-      highlightedIdx >= 0 &&
-      highlightedIdx < results.length
+      salesCompletion.isOpen &&
+      salesCompletion.highlightedIdx >= 0 &&
+      salesCompletion.highlightedIdx < salesCompletion.items.length
     ) {
-      handleAttemptAddProduct(results[highlightedIdx]);
+      const chosen = salesCompletion.items[salesCompletion.highlightedIdx];
+      salesCompletion.close();
+      handleSelectCompletionProduct(chosen, false);
+      return;
+    }
+    if (salesCompletion.exactBarcodeMatch) {
+      salesCompletion.close();
+      handleSelectCompletionProduct(salesCompletion.exactBarcodeMatch, true);
       return;
     }
     onIncrementSelected();
@@ -273,7 +305,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
 
   function handleMethodChange(nextMethod: PaymentMethod) {
     setPayMethod(nextMethod);
-    if (nextMethod === 'card' || nextMethod === 'voucher') {
+    if (nextMethod !== 'cash') {
       setAmountInput((remainingCents / 100).toFixed(2));
     }
     amountEditedSinceAutoFillRef.current = false;
@@ -286,6 +318,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
       const active = document.activeElement;
 
       if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        if (e.defaultPrevented) return;
         if (isCaretMovingInsideInput(active, e.key)) {
           return;
         }
@@ -307,10 +340,9 @@ export const SalesView: React.FC<SalesViewProps> = ({
 
       if (!neitherFocused) return;
       if (
-        active instanceof HTMLInputElement &&
-        ['text', 'number', 'password', 'search', 'tel', 'url'].includes(
-          active.type,
-        )
+        active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement ||
+        (active instanceof HTMLElement && active.isContentEditable)
       ) {
         return;
       }
@@ -337,14 +369,17 @@ export const SalesView: React.FC<SalesViewProps> = ({
     };
   }, [checkoutOpen, payMethod, remainingCents, amountInput]);
 
+  const requiresReference = payMethod === 'card' || payMethod === 'voucher';
+  const showsReference = payMethod !== 'cash';
+
   function handleAddPaymentLeg() {
     if (remainingCents <= 0) {
       onNotify('El total de la venta ya está cubierto.', true);
       return;
     }
-    const parsed = parsePesosToCents(amountInput);
-    if (parsed <= 0) {
-      onNotify('Ingresa un monto mayor a $0.00 para agregar el pago.', true);
+    const parsed = parseStrictPesosToCents(amountInput);
+    if (parsed === null || parsed <= 0) {
+      onNotify('Monto recibido: ingresa un valor válido mayor a $0.00.', true);
       return;
     }
     if (payMethod !== 'cash' && parsed > remainingCents) {
@@ -354,16 +389,22 @@ export const SalesView: React.FC<SalesViewProps> = ({
       );
       return;
     }
+    const trimmedRef = referenceInput.trim();
+    if (requiresReference && !trimmedRef) {
+      onNotify(
+        'Referencia / Confirmación requerida para pagos con tarjeta o vale.',
+        true,
+      );
+      referenceInputRef.current?.focus();
+      return;
+    }
     const legAmountCents =
       payMethod === 'cash' ? Math.min(parsed, remainingCents) : parsed;
-    const trimmedRef = referenceInput.trim();
     const leg: PaymentInput = {
       method: payMethod,
       amountCents: legAmountCents,
-      reference:
-        (payMethod === 'card' || payMethod === 'voucher') && trimmedRef
-          ? trimmedRef
-          : null,
+      tenderedCents: payMethod === 'cash' ? parsed : legAmountCents,
+      reference: showsReference && trimmedRef ? trimmedRef : null,
     };
     const nextLegs = [...paymentLegs, leg];
     const nextRemaining = Math.max(
@@ -387,47 +428,89 @@ export const SalesView: React.FC<SalesViewProps> = ({
     amountEditedSinceAutoFillRef.current = false;
   }
 
-  const paidCents = parsePesosToCents(amountInput);
+  const paidCents = parseStrictPesosToCents(amountInput);
   const changeCents =
-    payMethod === 'cash' ? Math.max(0, paidCents - remainingCents) : 0;
-  const showsReference = payMethod === 'card' || payMethod === 'voucher';
+    payMethod === 'cash' && paidCents !== null
+      ? Math.max(0, paidCents - remainingCents)
+      : 0;
 
   async function handleConfirmCheckout(e: React.FormEvent) {
     e.preventDefault();
-    if (cart.length === 0) return;
+    if (submittingRef.current || submitting || cart.length === 0) return;
 
     let payments: PaymentInput[];
     if (paymentLegs.length === 0) {
+      if (paidCents === null) {
+        onNotify('Monto recibido: ingresa un valor válido.', true);
+        return;
+      }
       if (paidCents < totalCents) {
         onNotify('El monto recibido es menor al total de la venta.', true);
         return;
       }
+      if (payMethod !== 'cash' && paidCents > totalCents) {
+        onNotify(
+          'Los pagos no en efectivo deben ser por el monto exacto.',
+          true,
+        );
+        return;
+      }
       const trimmedRef = referenceInput.trim();
+      if (requiresReference && !trimmedRef) {
+        onNotify(
+          'Referencia / Confirmación requerida para pagos con tarjeta o vale.',
+          true,
+        );
+        referenceInputRef.current?.focus();
+        return;
+      }
       payments = [
         {
           method: payMethod,
           amountCents: totalCents,
+          tenderedCents: payMethod === 'cash' ? paidCents : totalCents,
           reference: showsReference && trimmedRef ? trimmedRef : null,
         },
       ];
     } else if (remainingCents === 0) {
       payments = paymentLegs;
     } else {
+      if (paidCents === null) {
+        onNotify('Monto recibido: ingresa un valor válido.', true);
+        return;
+      }
       if (paidCents < remainingCents) {
         onNotify('El monto recibido es menor al saldo restante.', true);
         return;
       }
+      if (payMethod !== 'cash' && paidCents > remainingCents) {
+        onNotify(
+          'Los pagos no en efectivo deben ser por el monto exacto.',
+          true,
+        );
+        return;
+      }
       const trimmedRef = referenceInput.trim();
+      if (requiresReference && !trimmedRef) {
+        onNotify(
+          'Referencia / Confirmación requerida para pagos con tarjeta o vale.',
+          true,
+        );
+        referenceInputRef.current?.focus();
+        return;
+      }
       payments = [
         ...paymentLegs,
         {
           method: payMethod,
           amountCents: remainingCents,
+          tenderedCents: payMethod === 'cash' ? paidCents : remainingCents,
           reference: showsReference && trimmedRef ? trimmedRef : null,
         },
       ];
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const receipt = await createSale({
@@ -448,17 +531,13 @@ export const SalesView: React.FC<SalesViewProps> = ({
       onNotify(
         `Venta ${receipt.folio} cobrada (${formatCents(receipt.totalCents)})`,
       );
-      const refreshed = await searchProducts({
-        query: query.trim(),
-        limit: 25,
-      });
-      setResults(refreshed);
     } catch (err) {
       onNotify(
         err instanceof Error ? err.message : 'No se pudo completar la venta',
         true,
       );
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
@@ -468,17 +547,59 @@ export const SalesView: React.FC<SalesViewProps> = ({
       <div className="panel">
         <form onSubmit={handleSearchSubmit} className="sales-toolbar">
           <div className="sales-toolbar-left">
-            <input
-              id="sales-barcode-input"
-              ref={searchInputRef}
-              type="text"
-              value={query}
-              onChange={(e) => void handleQueryChange(e.target.value)}
-              aria-label="Código de barras, SKU o prenda (Enter para buscar/agregar)"
-              placeholder="Escanear código de barras o escribir nombre/talla/color..."
-              disabled={!can("products_read")}
-              autoFocus
-            />
+            <div className="completion-anchor" style={{ position: 'relative', flex: 1, display: 'flex' }}>
+              <input
+                id="sales-barcode-input"
+                ref={searchInputRef}
+                type="text"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={salesCompletion.isOpen}
+                aria-controls="sales-barcode-completion"
+                aria-activedescendant={
+                  salesCompletion.isOpen && salesCompletion.highlightedIdx >= 0
+                    ? completionOptionId(
+                        'sales-barcode-completion',
+                        salesCompletion.highlightedIdx,
+                      )
+                    : undefined
+                }
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={salesCompletion.onKeyDown}
+                onBlur={salesCompletion.onBlur}
+                aria-label="Código de barras, SKU o prenda (Enter para buscar/agregar)"
+                placeholder="Escanear código de barras o escribir nombre/talla/color..."
+                disabled={!can("products_read")}
+                autoFocus
+                style={{ width: '100%' }}
+              />
+              <CompletionList<ProductStockDto>
+                id="sales-barcode-completion"
+                items={salesCompletion.items}
+                totalMatches={salesCompletion.totalMatches}
+                truncated={salesCompletion.truncated}
+                isOpen={salesCompletion.isOpen}
+                highlightedIdx={salesCompletion.highlightedIdx}
+                onHighlight={salesCompletion.setHighlightedIdx}
+                onSelect={(prod) => salesCompletion.selectItem(prod)}
+                getKey={(prod) => prod.id}
+                ariaLabel="Sugerencias de prendas"
+                renderItem={(prod) => (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, width: '100%' }}>
+                    <span>
+                      <strong>{prod.name}</strong>{' '}
+                      <span style={{ color: 'var(--text-muted)', fontSize: '0.9em' }}>
+                        {prod.barcode} · {prod.size} / {prod.color}
+                      </span>
+                    </span>
+                    <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+                      {formatCents(prod.priceCents)}
+                    </span>
+                  </div>
+                )}
+              />
+            </div>
             <button type="submit" className="btn btn-primary" disabled={!can("checkout") || loading}>
               Buscar / Agregar
             </button>
@@ -561,8 +682,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                         padding: 20,
                       }}
                     >
-                      Escanea una prenda o selecciona un artículo del catálogo
-                      para comenzar.
+                      Escanea una prenda o busca por nombre para comenzar.
                     </td>
                   </tr>
                 ) : (
@@ -584,74 +704,16 @@ export const SalesView: React.FC<SalesViewProps> = ({
                       </td>
                       <td>
                         <StockReadout
-                          stockKnown={line.product.stockKnown} stockQty={line.product.stockQty}
+                          stockKnown={line.product.stockKnown}
+                          stockQty={line.product.stockQty}
                           apartadosQty={line.product.apartadosQty}
+                          reservedUnDeductedQty={line.product.reservedUnDeductedQty}
+                          availableQty={line.product.availableQty}
                         />
                       </td>
                     </tr>
                   ))
                 )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        {/* Product Search Results */}
-        <div
-          className="panel"
-          style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}
-        >
-          <div className="panel-header">
-            <h2>Catálogo Rápido</h2>
-            <span style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
-              {results.length} prendas
-            </span>
-          </div>
-          <div className="pos-table-wrap" style={{ flex: 1 }}>
-            <table className="pos-table">
-              <thead>
-                <tr>
-                  <th>Prenda</th>
-                  <th className="num">Precio</th>
-                  <th>Stock</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {results.map((prod, idx) => (
-                  <tr
-                    key={prod.id}
-                    className={idx === highlightedIdx ? 'selected' : ''}
-                    onClick={() => setHighlightedIdx(idx)}
-                  >
-                    <td>
-                      <div style={{ fontWeight: 600 }}>{prod.name}</div>
-                      <div style={{ fontSize: 'calc(11px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
-                        {prod.barcode} · {prod.size} · {prod.color}
-                      </div>
-                    </td>
-                    <td className="num">{formatCents(prod.priceCents)}</td>
-                    <td>
-                      <StockReadout
-                        stockKnown={prod.stockKnown} stockQty={prod.stockQty}
-                        apartadosQty={prod.apartadosQty}
-                      />
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        className="btn btn-primary"
-                        disabled={!can("checkout")}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleAttemptAddProduct(prod);
-                        }}
-                      >
-                        +
-                      </button>
-                    </td>
-                  </tr>
-                ))}
               </tbody>
             </table>
           </div>
@@ -669,7 +731,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
               ({totalItemQty} {totalItemQty === 1 ? 'artículo' : 'artículos'})
             </span>
           </div>
-          <div className="sales-total-amount" data-testid="sales-total">
+          <div className="sales-total-amount pos-total-due-amount" data-testid="sales-total">
             {formatCents(totalCents)}
           </div>
         </div>
@@ -713,24 +775,43 @@ export const SalesView: React.FC<SalesViewProps> = ({
               onSubmit={handleConfirmCheckout}
               style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
             >
-              <div className="grid-2">
-                <div className="kpi-card">
-                  <div className="kpi-label">Total a cobrar</div>
-                  <div className="kpi-value" style={{ color: 'var(--accent-blue)' }}>
+              <div className="kpi-card pos-total-due-card">
+                <div className="kpi-label">Total a cobrar</div>
+                {paymentLegs.length === 0 ? (
+                  <div
+                    className="kpi-value pos-total-due-amount"
+                    data-testid="checkout-total-due"
+                  >
                     {formatCents(totalCents)}
                   </div>
+                ) : (
                   <div
-                    data-testid="checkout-total-qty"
-                    style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)', marginTop: 2 }}
+                    className="pos-total-due-breakdown"
+                    data-testid="checkout-total-breakdown"
                   >
-                    {totalItemQty} {totalItemQty === 1 ? 'artículo' : 'artículos'}
+                    <span className="pos-total-due-expr">
+                      {formatCents(totalCents)}
+                      {paymentLegs.map((leg, i) => (
+                        <React.Fragment key={`expr-${leg.method}-${i}`}>
+                          {' − '}
+                          {formatCents(leg.amountCents)}
+                        </React.Fragment>
+                      ))}
+                      {' = '}
+                    </span>
+                    <span
+                      className="kpi-value pos-total-due-amount"
+                      data-testid="checkout-total-due"
+                    >
+                      {formatCents(remainingCents)}
+                    </span>
                   </div>
-                </div>
-                <div className="kpi-card">
-                  <div className="kpi-label">Saldo restante</div>
-                  <div className="kpi-value" style={{ color: 'var(--text-primary)' }}>
-                    {formatCents(remainingCents)}
-                  </div>
+                )}
+                <div
+                  data-testid="checkout-total-qty"
+                  style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)', marginTop: 2 }}
+                >
+                  {totalItemQty} {totalItemQty === 1 ? 'artículo' : 'artículos'}
                 </div>
               </div>
 
@@ -751,7 +832,8 @@ export const SalesView: React.FC<SalesViewProps> = ({
                           gap: 8,
                         }}
                       >
-                        <span>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <PaymentMethodIcon method={leg.method} size={14} />
                           {paymentMethodLabel(leg.method)}:{' '}
                           <strong>{formatCents(leg.amountCents)}</strong>
                           {leg.reference ? ` · Ref: ${leg.reference}` : ''}
@@ -759,6 +841,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                         <button
                           type="button"
                           className="btn"
+                          disabled={submitting}
                           onClick={() => handleRemovePaymentLeg(idx)}
                         >
                           Quitar
@@ -770,44 +853,33 @@ export const SalesView: React.FC<SalesViewProps> = ({
               )}
 
               <div className="field">
-                <label htmlFor="checkout-method">Método de pago</label>
-                <select
-                  id="checkout-method"
+                <label>Método de pago</label>
+                <PaymentMethodControl
                   value={payMethod}
-                  onChange={(e) =>
-                    handleMethodChange(e.target.value as PaymentMethod)
-                  }
-                >
-                  <option value="cash">{paymentMethodLabel('cash')}</option>
-                  <option value="card">{paymentMethodLabel('card')}</option>
-                  <option value="transfer">
-                    {paymentMethodLabel('transfer')}
-                  </option>
-                  <option value="voucher">
-                    {paymentMethodLabel('voucher')}
-                  </option>
-                </select>
+                  onChange={handleMethodChange}
+                  disabled={submitting}
+                />
               </div>
 
               <div className="field">
                 <label htmlFor="checkout-amount">Monto recibido ($)</label>
                 <div className="row">
-                  <input
+                  <NumericInput
                     id="checkout-amount"
                     ref={amountInputRef}
-                    type="text"
+                    kind="money"
                     style={{ flex: 1 }}
                     value={amountInput}
-                    onChange={(e) => {
+                    onValueChange={(v) => {
                       amountEditedSinceAutoFillRef.current = true;
-                      setAmountInput(e.target.value);
+                      setAmountInput(v);
                     }}
                   />
                   <button
                     type="button"
                     className="btn"
                     onClick={handleAddPaymentLeg}
-                    disabled={remainingCents <= 0}
+                    disabled={submitting || remainingCents <= 0}
                   >
                     + Agregar pago parcial
                   </button>
@@ -818,6 +890,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                 <div className="field">
                   <label htmlFor="checkout-reference">
                     Referencia / Confirmación
+                    {requiresReference ? ' *' : ' (opcional)'}
                   </label>
                   <input
                     id="checkout-reference"
@@ -825,7 +898,11 @@ export const SalesView: React.FC<SalesViewProps> = ({
                     type="text"
                     value={referenceInput}
                     onChange={(e) => setReferenceInput(e.target.value)}
-                    placeholder="Folio de terminal, autorización o vale..."
+                    placeholder={
+                      payMethod === 'transfer'
+                        ? 'Clave de rastreo o referencia (opcional)...'
+                        : 'Folio de terminal, autorización o vale...'
+                    }
                   />
                 </div>
               )}
@@ -900,14 +977,12 @@ export const SalesView: React.FC<SalesViewProps> = ({
                 <label htmlFor="zero-stock-qty">
                   Cantidad a ingresar a inventario
                 </label>
-                <input
+                <NumericInput
                   id="zero-stock-qty"
                   ref={zeroStockInputRef}
-                  type="number"
-                  min={1}
-                  step={1}
+                  kind="uint"
                   value={zeroStockQtyInput}
-                  onChange={(e) => setZeroStockQtyInput(e.target.value)}
+                  onValueChange={setZeroStockQtyInput}
                   autoFocus
                 />
               </div>

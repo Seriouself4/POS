@@ -12,7 +12,9 @@ use pos_core::sync::protocol::{
 use pos_desktop_lib::cashier;
 use pos_desktop_lib::commands::{
     catalog::{
-        find_product_by_barcode, generate_product_barcode_headless,
+        complete_catalog_field_headless, complete_products_headless,
+        complete_products_with_stock_scope, find_product_by_barcode,
+        generate_product_barcode_headless, get_catalog_parse_vocab_headless,
         list_product_store_inventories_headless, list_stores_headless,
         print_product_label_headless, query_product_stock, search_products_headless,
         upsert_product_headless,
@@ -32,8 +34,10 @@ use pos_desktop_lib::commands::{
         adjust_inventory_headless, list_inventory_headless, quick_add_zero_stock_headless,
     },
     layaways::{
-        cancel_layaway_headless, create_client_headless, get_overdue_60d_layaways_headless,
+        cancel_layaway_headless, complete_clients_headless, create_client_headless,
+        get_layaway_detail_headless, get_overdue_60d_layaways_headless,
         list_active_layaways_headless, open_layaway_headless, record_layaway_payment_headless,
+        record_layaway_payments_headless, return_expired_layaway_headless,
     },
     reports::{
         export_sales_report_csv_headless, get_restock_preferences_headless,
@@ -49,7 +53,8 @@ use pos_desktop_lib::db::{
     active_store_id, get_setting, load_label_printer_config, load_printer_config,
     save_label_printer_config, set_setting, AppState, CompleteExchangeInput, CreateSaleInput,
     ExchangeItemInput, ExchangePreviewInput, LabelPrinterConfigDto, OpenLayawayInput,
-    PaymentInput, ProductUpsertInput, SaleItemInput, DEFAULT_STORE_ID, DEFAULT_SUPERVISOR_PIN,
+    PaymentInput, ProductUpsertInput, RecordLayawayPaymentsInput, SaleItemInput, DEFAULT_STORE_ID,
+    DEFAULT_SUPERVISOR_PIN,
 };
 use pos_desktop_lib::sync_worker;
 use pos_desktop_lib::{resolve_db_path_from_env, resolve_db_path_with};
@@ -167,6 +172,7 @@ fn test_wal_outbox_and_apartados_qty() {
             payment_method: "cash".to_string(),
             cashier_name: "Maria".to_string(),
             reference: None,
+            payments: None,
         },
     )
     .unwrap();
@@ -200,6 +206,7 @@ fn test_overdue_60d_layaways_filter() {
             payment_method: "cash".to_string(),
             cashier_name: "Maria".to_string(),
             reference: None,
+            payments: None,
         },
     )
     .unwrap();
@@ -217,6 +224,7 @@ fn test_overdue_60d_layaways_filter() {
             payment_method: "cash".to_string(),
             cashier_name: "Maria".to_string(),
             reference: None,
+            payments: None,
         },
     )
     .unwrap();
@@ -309,6 +317,7 @@ fn test_pin_gated_no_receipt_exchange() {
                 method: "cash".to_string(),
                 amount_cents: 15_000,
                 reference: None,
+                tendered_cents: None,
             }],
             cashier_name: "Lucia".to_string(),
         },
@@ -332,6 +341,7 @@ fn test_pin_gated_no_receipt_exchange() {
                 method: "cash".to_string(),
                 amount_cents: 15_000,
                 reference: None,
+                tendered_cents: None,
             }],
             cashier_name: "Lucia".to_string(),
         },
@@ -618,6 +628,7 @@ fn test_mock_printer_receipt_reprint_and_drawer_bytes() {
                 method: "cash".to_string(),
                 amount_cents: 95_000,
                 reference: None,
+                tendered_cents: None,
             }],
             cashier_name: "Elena".to_string(),
             print_receipt: Some(true),
@@ -666,11 +677,13 @@ async fn test_offline_sync_worker_and_corte_summary() {
                     method: "cash".to_string(),
                     amount_cents: 50_000,
                     reference: None,
+                    tendered_cents: None,
                 },
                 PaymentInput {
                     method: "card".to_string(),
                     amount_cents: 40_000,
                     reference: None,
+                    tendered_cents: None,
                 },
             ],
             cashier_name: "Carlos".to_string(),
@@ -690,8 +703,14 @@ async fn test_offline_sync_worker_and_corte_summary() {
     assert_eq!(summary.card_cents, 40_000);
     assert_eq!(summary.expected_drawer_cents, 50_000);
 
-    let closed =
-        close_corte_headless(&state, 49_500, Some("Faltante 5".into()), "Carlos".into()).unwrap();
+    let closed = close_corte_headless(
+        &state,
+        49_500,
+        Some("Faltante 5".into()),
+        "Carlos".into(),
+        None,
+    )
+    .unwrap();
     assert_eq!(closed.difference_cents, -500);
 
     // Offline trigger_sync must succeed gracefully without losing pending outbox events
@@ -821,11 +840,13 @@ fn test_sale_payment_references_voucher_receipt_and_corte() {
                     method: "card".to_string(),
                     amount_cents: 40_000,
                     reference: Some("AUTH-1234".to_string()),
+                    tendered_cents: None,
                 },
                 PaymentInput {
                     method: "voucher".to_string(),
                     amount_cents: 20_000,
                     reference: Some("VALE-9988".to_string()),
+                    tendered_cents: None,
                 },
             ],
             cashier_name: "Diana".to_string(),
@@ -889,6 +910,7 @@ fn test_sales_history_date_filter_chronological_and_detail() {
                     method: "cash".to_string(),
                     amount_cents: 35_000,
                     reference: None,
+                    tendered_cents: None,
                 }],
                 cashier_name: cashier.to_string(),
                 print_receipt: Some(false),
@@ -960,6 +982,7 @@ fn test_layaway_cancel_restores_stock_and_payoff_saves_ref_and_deletes_client() 
             payment_method: "cash".to_string(),
             cashier_name: "Maria".to_string(),
             reference: None,
+            payments: None,
         },
     )
     .unwrap();
@@ -993,6 +1016,7 @@ fn test_layaway_cancel_restores_stock_and_payoff_saves_ref_and_deletes_client() 
             payment_method: "card".to_string(),
             cashier_name: "Maria".to_string(),
             reference: Some("DEP-01".to_string()),
+            payments: None,
         },
     )
     .unwrap();
@@ -1249,6 +1273,7 @@ fn test_import_profile_reuses_migrated_store_by_code_and_applies_printer_config(
                 method: "card".to_string(),
                 amount_cents: 45_000,
                 reference: Some("ABC-123".to_string()),
+                tendered_cents: None,
             }],
             cashier_name: "Elena".to_string(),
             print_receipt: Some(true),
@@ -1660,6 +1685,12 @@ async fn test_reports_satellite_rejection_all_commands() {
         offline_fallback: true,
         offline_notice: None,
         rows: Vec::new(),
+        individual_sales: Vec::new(),
+        heatmap: Default::default(),
+        total_sale_transactions: 0,
+        approx_timestamp_count: 0,
+        missing_timestamp_count: 0,
+        resolved_timezone: "UTC".into(),
     };
     assert!(export_sales_report_csv_headless(
         &state,
@@ -1756,13 +1787,13 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
         // 1) Completed sale with +00:00 and fractional seconds inside [2026-06-10T00:00:00Z, 2026-06-11T00:00:00Z)
         conn.execute(
             "INSERT INTO sales_tickets (id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents, status, sold_at, created_at)
-             VALUES ('t-comp-1', ?1, 'TK-1', 100000, 0, 100000, 'completed', '2026-06-10T12:00:00.500+00:00', '2026-06-10T12:00:00.500+00:00')",
+             VALUES ('sale-00000000-0000-0000-0000-000000000001', ?1, 'TK-1', 100000, 0, 100000, 'completed', '2026-06-10T12:00:00.500+00:00', '2026-06-10T12:00:00.500+00:00')",
             params![DEFAULT_STORE_ID],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO sales_ticket_items (id, ticket_id, product_id, barcode_snapshot, product_name_snapshot, quantity, unit_price_cents, discount_cents, line_total_cents)
-             VALUES ('sti-1', 't-comp-1', ?1, '7509001', 'Pantalón Mezclilla - 32', 2, 50000, 0, 100000)",
+             VALUES ('sti-1', 'sale-00000000-0000-0000-0000-000000000001', ?1, '7509001', 'Pantalón Mezclilla - 32', 2, 50000, 0, 100000)",
             params![prod_legacy.id],
         )
         .unwrap();
@@ -1784,13 +1815,13 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
         // 3) Paid layaway inside window (Z timestamp) -> included (+1 qty, +50000 cents)
         conn.execute(
             "INSERT INTO layaways (id, store_id, client_name_snapshot, status, total_cents, paid_cents, remaining_cents, opened_at, paid_at, updated_at)
-             VALUES ('lay-paid-1', ?1, 'Cliente 1', 'paid', 50000, 50000, 0, '2026-06-09T10:00:00Z', '2026-06-10T15:30:00Z', '2026-06-10T15:30:00Z')",
+             VALUES ('lay-00000000-0000-0000-0000-000000000002', ?1, 'Cliente 1', 'paid', 50000, 50000, 0, '2026-06-09T10:00:00Z', '2026-06-10T15:30:00Z', '2026-06-10T15:30:00Z')",
             params![DEFAULT_STORE_ID],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO layaway_items (id, layaway_id, product_id, barcode_snapshot, product_name_snapshot, quantity, unit_price_cents, line_total_cents)
-             VALUES ('li-1', 'lay-paid-1', ?1, '7509002', 'Pantalón Mezclilla', 1, 50000, 50000)",
+             VALUES ('li-1', 'lay-00000000-0000-0000-0000-000000000002', ?1, '7509002', 'Pantalón Mezclilla', 1, 50000, 50000)",
             params![prod_explicit.id],
         )
         .unwrap();
@@ -1812,19 +1843,19 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
         .unwrap();
         conn.execute(
             "INSERT INTO exchanges (id, store_id, original_ticket_id, new_ticket_id, returned_total_cents, replacement_total_cents, settlement_type, difference_cents, created_at)
-             VALUES ('ex-1', ?1, 't-comp-1', 't-ex-new', 50000, 50000, 'even_waived_credit', 0, '2026-06-10T16:00:00.123456Z')",
+             VALUES ('exch-00000000-0000-0000-0000-000000000003', ?1, 'sale-00000000-0000-0000-0000-000000000001', 't-ex-new', 50000, 50000, 'even_waived_credit', 0, '2026-06-10T16:00:00.123456Z')",
             params![DEFAULT_STORE_ID],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO exchange_returned_items (id, exchange_id, product_id, barcode_snapshot, product_name_snapshot, quantity, unit_price_cents, line_total_cents)
-             VALUES ('eri-1', 'ex-1', ?1, '7509001', 'Pantalón Mezclilla - 32', 1, 50000, 50000)",
+             VALUES ('eri-1', 'exch-00000000-0000-0000-0000-000000000003', ?1, '7509001', 'Pantalón Mezclilla - 32', 1, 50000, 50000)",
             params![prod_legacy.id],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO inventory_movements (id, event_id, store_id, product_id, delta, reason, reference_id, authorized_by_store_id, created_at)
-             VALUES ('mv-ex-out', 'ev-ex-out', ?1, ?2, -1, 'exchange_out', 'ex-1', ?1, '2026-06-10T16:00:00.123456Z')",
+             VALUES ('mv-ex-out', 'ev-ex-out', ?1, ?2, -1, 'exchange_out', 'exch-00000000-0000-0000-0000-000000000003', ?1, '2026-06-10T16:00:00.123456Z')",
             params![DEFAULT_STORE_ID, prod_explicit.id],
         )
         .unwrap();
@@ -1857,8 +1888,8 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
 
     assert!(report_pc.offline_fallback);
     assert!(report_pc.offline_notice.is_some());
-    assert_eq!(report_pc.store_name, "Todas las sucursales");
-    // Net: 2 (t-comp-1) + 1 (lay-paid-1) + 1 (t-ex-new) - 1 (eri-1) = 3
+    assert_eq!(report_pc.store_id.as_deref(), Some(DEFAULT_STORE_ID));
+    // Net: 2 (sale-00000000-0000-0000-0000-000000000001) + 1 (lay-00000000-0000-0000-0000-000000000002) + 1 (t-ex-new) - 1 (eri-1) = 3
     assert_eq!(report_pc.total_net_qty, 3);
     assert_eq!(report_pc.total_net_revenue_cents, 150_000);
     assert_eq!(report_pc.rows.len(), 1);
@@ -1867,6 +1898,50 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
         Some("Pantalón Mezclilla")
     );
     assert_eq!(report_pc.rows[0].color.as_deref(), Some("Azul"));
+
+    let individual = get_sales_report_headless(
+        &state,
+        "2026-06-10T00:00:00Z".into(),
+        "2026-06-11T00:00:00Z".into(),
+        Some("another-store".into()),
+        pos_core::reports::SalesGroupBy::BySale,
+    ).await.unwrap();
+    assert_eq!(individual.store_id.as_deref(), Some(DEFAULT_STORE_ID));
+    assert_eq!(individual.total_net_qty, report_pc.total_net_qty);
+    assert_eq!(individual.individual_sales, report_pc.individual_sales);
+    for key in [
+        "sale:00000000-0000-0000-0000-000000000001",
+        "layaway:00000000-0000-0000-0000-000000000002",
+        "exchange:00000000-0000-0000-0000-000000000003",
+    ] {
+        assert!(individual.individual_sales.iter().any(|row| row.tx_id == key));
+    }
+
+    assert_eq!(individual.heatmap.cells.iter().map(|c| c.revenue_cents).sum::<i64>(), report_pc.total_net_revenue_cents);
+    assert_eq!(individual.heatmap.cells.iter().map(|c| c.sales_count).sum::<i64>(), individual.total_sale_transactions);
+    let csv = pos_core::reports::sales_report_to_csv(&individual);
+    assert!(csv.contains("ID transacción"));
+    for row in &individual.individual_sales {
+        assert!(csv.contains(&row.tx_id));
+    }
+
+    // Fractional boundaries retain submillisecond precision on SQLite.
+    let boundary = get_sales_report_headless(
+        &state,
+        "2026-06-10T16:00:00.123455Z".into(),
+        "2026-06-10T16:00:00.123456Z".into(),
+        None,
+        pos_core::reports::SalesGroupBy::BySale,
+    ).await.unwrap();
+    assert!(boundary.individual_sales.is_empty());
+    let boundary = get_sales_report_headless(
+        &state,
+        "2026-06-10T16:00:00.123456Z".into(),
+        "2026-06-10T16:00:00.123457Z".into(),
+        None,
+        pos_core::reports::SalesGroupBy::BySale,
+    ).await.unwrap();
+    assert_eq!(boundary.individual_sales.len(), 2);
 
     // Also verify Category CSV export with BOM, accents, and RFC-4180 quoting
     let mut report_cat = get_sales_report_headless(
@@ -1906,6 +1981,58 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
     assert!(text.contains("Categoría,Cantidad neta,Venta neta (MXN)\r\n"));
     assert!(text.contains("Pantalón,3,1500.00\r\n"));
     assert!(text.contains("\"Ropa, \"\"Especial\"\"\",1,100.00\r\n"));
+}
+
+#[tokio::test]
+async fn test_reports_offline_session_skips_remote_and_rejects_wrong_scope() {
+    use pos_core::reports::SalesGroupBy;
+    let state = AppState::open_in_memory().unwrap();
+    let start = "2026-06-10T00:00:00Z".to_string();
+    let end = "2026-06-11T00:00:00Z".to_string();
+    let mut response = get_sales_report_headless(
+        &state, start.clone(), end.clone(), None, SalesGroupBy::BySale,
+    ).await.unwrap();
+    response.store_id = Some("other-store".into());
+    let body = serde_json::to_string(&response).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    {
+        let conn = state.conn().unwrap();
+        set_setting(&conn, "server_url", &format!("http://{addr}")).unwrap();
+    }
+    install_local_session(&state, &["reports_local"], 1, "");
+    {
+        let conn = state.conn().unwrap();
+        conn.execute("UPDATE current_actor SET offline=1", []).unwrap();
+    }
+    let report = get_sales_report_headless(
+        &state, start.clone(), end.clone(), Some("other-store".into()), SalesGroupBy::BySale,
+    ).await.unwrap();
+    assert!(report.offline_fallback);
+    assert_eq!(report.store_id.as_deref(), Some(DEFAULT_STORE_ID));
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+
+    {
+        let conn = state.conn().unwrap();
+        conn.execute("UPDATE current_actor SET offline=0", []).unwrap();
+    }
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 4096];
+        let n = stream.read(&mut request).await.unwrap();
+        let request = String::from_utf8_lossy(&request[..n]);
+        assert!(request.contains("store_id=store-master-001"));
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(), body,
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    let err = get_sales_report_headless(
+        &state, start, end, Some("other-store".into()), SalesGroupBy::BySale,
+    ).await.unwrap_err();
+    assert!(err.contains("fuera del alcance"));
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -2812,7 +2939,7 @@ async fn test_label_printer_config_persistence_clamping_and_printer_grant() {
     let state = AppState::open_in_memory().unwrap();
     {
         let conn = state.conn().unwrap();
-        let saved = save_label_printer_config(
+        let err = save_label_printer_config(
             &conn,
             &LabelPrinterConfigDto {
                 label_printer_name: "   ".to_string(),
@@ -2825,17 +2952,26 @@ async fn test_label_printer_config_persistence_clamping_and_printer_grant() {
                 darkness: 99,
             },
         )
-        .unwrap();
-        assert_eq!(saved.label_printer_name, "MOCK");
-        assert_eq!(saved.config.width_dots, 200);
-        assert_eq!(saved.config.height_dots, 800);
-        assert_eq!(saved.config.gap_dots, 100);
-        assert_eq!(saved.config.x_offset_dots, -100);
-        assert_eq!(saved.config.y_offset_dots, 100);
-        assert_eq!(saved.config.rotation, 3);
-        assert_eq!(saved.config.darkness, 15);
+        .unwrap_err();
+        assert!(err.contains("debe estar entre"), "unexpected error: {err}");
+
+        // Legacy out-of-range rows already persisted in SQLite are still clamped on load.
+        set_setting(&conn, "label_printer_name", "   ").unwrap();
+        set_setting(&conn, "label_width_dots", "50").unwrap();
+        set_setting(&conn, "label_height_dots", "9999").unwrap();
+        set_setting(&conn, "label_gap_dots", "500").unwrap();
+        set_setting(&conn, "label_x_offset_dots", "-500").unwrap();
+        set_setting(&conn, "label_y_offset_dots", "500").unwrap();
+        set_setting(&conn, "label_rotation", "9").unwrap();
+        set_setting(&conn, "label_darkness", "99").unwrap();
         let reloaded = load_label_printer_config(&conn).unwrap();
+        assert_eq!(reloaded.label_printer_name, "MOCK");
         assert_eq!(reloaded.config.width_dots, 200);
+        assert_eq!(reloaded.config.height_dots, 800);
+        assert_eq!(reloaded.config.gap_dots, 100);
+        assert_eq!(reloaded.config.x_offset_dots, -100);
+        assert_eq!(reloaded.config.y_offset_dots, 100);
+        assert_eq!(reloaded.config.rotation, 3);
         assert_eq!(reloaded.config.darkness, 15);
     }
 
@@ -2871,4 +3007,1147 @@ async fn test_label_printer_config_persistence_clamping_and_printer_grant() {
     let cal = String::from_utf8_lossy(&state.mock_label_printer.last_job().unwrap()).to_string();
     assert!(cal.contains("P1\n"));
     assert!(state.mock_printer.recorded_jobs().is_empty());
+}
+
+#[test]
+fn test_complete_products_untruncated_lcp_and_duplicate_names() {
+    let state = AppState::open_in_memory().unwrap();
+    for i in 1..=8 {
+        seed_product(
+            &state,
+            &format!("BL-{i}"),
+            &format!("Bleach Style {i}"),
+            10_000,
+            5,
+        );
+    }
+    seed_product(&state, "BL-9", "Blusa Satinada Roja", 15_000, 3);
+
+    // Display limit of 8 must not truncate LCP computation across all 9 matches
+    let res = complete_products_headless(&state, "Bl".to_string(), "description".to_string(), Some(8))
+        .unwrap();
+    assert_eq!(res.items.len(), 8);
+    assert_eq!(res.total_matches, 9);
+    assert!(res.truncated);
+    assert_eq!(res.common_prefix.as_deref(), Some("Bl"));
+    assert!(!res.unique_product);
+
+    // Duplicate product names with distinct barcodes -> unique_product == false
+    seed_product(&state, "DUP-1", "Playera Unica Repetida", 12_000, 2);
+    seed_product(&state, "DUP-2", "Playera Unica Repetida", 12_000, 4);
+    let dup = complete_products_headless(
+        &state,
+        "Playera Unica Repetida".to_string(),
+        "description".to_string(),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(dup.total_matches, 2);
+    assert!(!dup.unique_product);
+}
+
+#[test]
+fn test_complete_products_leading_zero_exact_barcode_match() {
+    let state = AppState::open_in_memory().unwrap();
+    let conn = state.conn().unwrap();
+    let now = Utc::now().to_rfc3339();
+    for (id, barcode, name) in [
+        ("prod-lz-pad", "00123", "Item Con Ceros"),
+        ("prod-lz-plain", "123", "Item Sin Ceros"),
+    ] {
+        conn.execute(
+            "INSERT INTO products (
+                id, barcode, sku, name, size, color,
+                cost_cents, price_cents, is_active,
+                price_updated_at, price_updated_by_store_id, created_at, updated_at
+             ) VALUES (?1, ?2, ?1, ?3, 'M', 'Negro', 1000, 2000, 1, ?4, ?5, ?4, ?4)",
+            params![id, barcode, name, now, DEFAULT_STORE_ID],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let padded = complete_products_headless(
+        &state,
+        "00123".to_string(),
+        "barcode_or_name".to_string(),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(
+        padded.exact_barcode_match.as_ref().map(|p| p.barcode.as_str()),
+        Some("00123")
+    );
+
+    let plain = complete_products_headless(
+        &state,
+        "123".to_string(),
+        "barcode_or_name".to_string(),
+        Some(10),
+    )
+    .unwrap();
+    assert_eq!(
+        plain.exact_barcode_match.as_ref().map(|p| p.barcode.as_str()),
+        Some("123")
+    );
+}
+
+#[tokio::test]
+async fn test_completion_grants_and_stock_local_redaction() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod_id = seed_product(&state, "SKU-GRT", "Blusa Grant Test", 20_000, 7);
+    let _cli = create_client_headless(&state, "Ana López".to_string(), Some("5551234567".to_string()), None)
+        .unwrap();
+
+    // products_read required for completion & vocab; without stock_local, stock is redacted
+    let (_id1, nonce_read_only) = install_local_session(&state, &["products_read"], 1, "t1");
+    assert!(cashier::authorize(&state, &nonce_read_only, "products_read")
+        .await
+        .is_ok());
+    let has_stock_local = {
+        let conn = state.conn().unwrap();
+        cashier::current(&conn)
+            .unwrap()
+            .unwrap()
+            .account
+            .allows("stock_local")
+    };
+    assert!(!has_stock_local);
+    let redacted = complete_products_with_stock_scope(
+        &state,
+        "Blusa Grant Test",
+        "sale_search",
+        Some(10),
+        has_stock_local,
+    )
+    .unwrap();
+    assert_eq!(redacted.items.len(), 1);
+    assert_eq!(redacted.items[0].id, prod_id);
+    assert_eq!(redacted.items[0].stock_qty, 0);
+    assert!(!redacted.items[0].stock_known);
+    assert_eq!(redacted.items[0].apartados_qty, 0);
+
+    let full = complete_products_with_stock_scope(
+        &state,
+        "Blusa Grant Test",
+        "sale_search",
+        Some(10),
+        true,
+    )
+    .unwrap();
+    assert_eq!(full.items[0].stock_qty, 7);
+    assert!(full.items[0].stock_known);
+
+    // Without products_read, completion/vocab grant check fails
+    let (_id2, nonce_no_read) = install_local_session(&state, &["sales"], 1, "t2");
+    assert!(cashier::authorize(&state, &nonce_no_read, "products_read")
+        .await
+        .is_err());
+
+    // complete_clients accepts layaways OR clients, rejects when neither is held
+    assert!(cashier::authorize(&state, &nonce_no_read, "layaways|clients")
+        .await
+        .is_err());
+    let (_id3, nonce_layaways) = install_local_session(&state, &["layaways"], 1, "t3");
+    assert!(cashier::authorize(&state, &nonce_layaways, "layaways|clients")
+        .await
+        .is_ok());
+    let (_id4, nonce_clients) = install_local_session(&state, &["clients"], 1, "t4");
+    assert!(cashier::authorize(&state, &nonce_clients, "layaways|clients")
+        .await
+        .is_ok());
+
+    let clients = complete_clients_headless(&state, "Ana".to_string(), Some(10)).unwrap();
+    assert_eq!(clients.total_matches, 1);
+    assert_eq!(clients.items[0].name, "Ana López");
+
+    let fields = complete_catalog_field_headless(&state, "color".to_string(), "Az".to_string(), Some(10))
+        .unwrap();
+    assert_eq!(fields.items, vec!["Azul".to_string()]);
+}
+
+#[test]
+fn test_catalog_parse_vocab_evidence_based_models() {
+    let state = AppState::open_in_memory().unwrap();
+    {
+        let conn = state.conn().unwrap();
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO product_groups (id, name, base_description, updated_at)
+             VALUES ('grp-1', 'Kendra', 'Pantalon Kendra Stretch', ?1)",
+            params![now],
+        )
+        .unwrap();
+    }
+    upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("M-1".to_string()),
+            barcode: "880001".to_string(),
+            name: "Pantalon Mod Z420 Negro".to_string(),
+            category: "Pantalones".to_string(),
+            size: "M".to_string(),
+            color: "Negro".to_string(),
+            price_cents: 40_000,
+            cost_cents: 20_000,
+            active: true,
+            label_text: None,
+        },
+    )
+    .unwrap();
+    // Row with empty size and no model marker should not pollute models
+    upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("NOISE-1".to_string()),
+            barcode: "880002".to_string(),
+            name: "Blusa RuidoArbitrario".to_string(),
+            category: "Blusas".to_string(),
+            size: "".to_string(),
+            color: "Blanco".to_string(),
+            price_cents: 15_000,
+            cost_cents: 7_000,
+            active: true,
+            label_text: None,
+        },
+    )
+    .unwrap();
+
+    let vocab = get_catalog_parse_vocab_headless(&state).unwrap();
+    assert!(vocab.models.contains(&"kendra".to_string()), "{:?}", vocab.models);
+    assert!(vocab.models.contains(&"z420".to_string()), "{:?}", vocab.models);
+    assert!(!vocab.models.contains(&"ruidoarbitrario".to_string()), "{:?}", vocab.models);
+    assert!(!vocab.models.contains(&"pantalon".to_string()), "{:?}", vocab.models);
+    assert!(!vocab.models.contains(&"mod".to_string()), "{:?}", vocab.models);
+    assert!(!vocab.models.contains(&"negro".to_string()), "{:?}", vocab.models);
+    assert!(!vocab.models.contains(&"m".to_string()), "{:?}", vocab.models);
+}
+
+#[test]
+fn test_numeric_bounds_and_config_range_rejections() {
+    use pos_desktop_lib::commands::{MAX_DELTA, MAX_MONEY_CENTS, MAX_QTY};
+
+    let state = AppState::open_in_memory().unwrap();
+    let prod_id = seed_product(&state, "SKU-BND", "Camisa Bounds", 10_000, 10);
+    let cli = create_client_headless(&state, "Luis Bounds".to_string(), None, None).unwrap();
+
+    // Layaway qty and money bounds
+    assert!(open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli.id.clone(),
+            items: vec![SaleItemInput {
+                product_id: prod_id.clone(),
+                qty: MAX_QTY + 1,
+                unit_price_cents: 100,
+            }],
+            deposit_cents: 0,
+            payment_method: "cash".to_string(),
+            cashier_name: "Cajero".to_string(),
+            reference: None,
+            payments: None,
+        },
+    )
+    .is_err());
+    assert!(open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli.id.clone(),
+            items: vec![SaleItemInput {
+                product_id: prod_id.clone(),
+                qty: 1,
+                unit_price_cents: MAX_MONEY_CENTS + 1,
+            }],
+            deposit_cents: 0,
+            payment_method: "cash".to_string(),
+            cashier_name: "Cajero".to_string(),
+            reference: None,
+            payments: None,
+        },
+    )
+    .is_err());
+    let valid_lay = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli.id,
+            items: vec![SaleItemInput {
+                product_id: prod_id.clone(),
+                qty: 1,
+                unit_price_cents: 10_000,
+            }],
+            deposit_cents: 1_000,
+            payment_method: "cash".to_string(),
+            cashier_name: "Cajero".to_string(),
+            reference: None,
+            payments: None,
+        },
+    )
+    .unwrap();
+    assert!(record_layaway_payment_headless(
+        &state,
+        valid_lay.id.clone(),
+        MAX_MONEY_CENTS + 1,
+        "cash".to_string(),
+        "Cajero".to_string(),
+        None,
+    )
+    .is_err());
+    assert!(record_layaway_payment_headless(
+        &state,
+        valid_lay.id,
+        -100,
+        "cash".to_string(),
+        "Cajero".to_string(),
+        None,
+    )
+    .is_err());
+
+    // Inventory delta bounds (including overflow on checked_abs)
+    assert!(adjust_inventory_headless(&state, prod_id.clone(), MAX_DELTA + 1, "x".into(), None).is_err());
+    assert!(adjust_inventory_headless(&state, prod_id.clone(), -(MAX_DELTA + 1), "x".into(), None).is_err());
+    assert!(adjust_inventory_headless(&state, prod_id.clone(), i64::MIN, "x".into(), None).is_err());
+
+    // Negative extra_payments rejected before sum even if net sum covers due amount
+    let rep_id = seed_product(&state, "SKU-REP", "Camisa Cara", 25_000, 5);
+    let sale = create_sale_headless(
+        &state,
+        CreateSaleInput {
+            items: vec![SaleItemInput {
+                product_id: prod_id.clone(),
+                qty: 1,
+                unit_price_cents: 10_000,
+            }],
+            payments: vec![PaymentInput {
+                method: "cash".to_string(),
+                amount_cents: 10_000,
+                reference: None,
+                tendered_cents: None,
+            }],
+            cashier_name: "Cajero".to_string(),
+            print_receipt: Some(false),
+        },
+    )
+    .unwrap();
+    let exch_err = complete_exchange_headless(
+        &state,
+        CompleteExchangeInput {
+            original_ticket_id: Some(sale.ticket_id),
+            returned_items: vec![ExchangeItemInput {
+                product_id: prod_id,
+                qty: 1,
+            }],
+            replacement_items: vec![ExchangeItemInput {
+                product_id: rep_id,
+                qty: 1,
+            }],
+            extra_payments: vec![
+                PaymentInput {
+                    method: "cash".to_string(),
+                    amount_cents: 20_000,
+                    reference: None,
+                    tendered_cents: None,
+                },
+                PaymentInput {
+                    method: "cash".to_string(),
+                    amount_cents: -5_000,
+                    reference: None,
+                    tendered_cents: None,
+                },
+            ],
+            supervisor_pin: Some(DEFAULT_SUPERVISOR_PIN.to_string()),
+            cashier_name: "Cajero".to_string(),
+        },
+    )
+    .unwrap_err();
+    assert!(exch_err.contains("Extra payment amount"), "{exch_err}");
+
+    // save_label_printer_config rejects out-of-range fields with explicit Spanish errors
+    let conn = state.conn().unwrap();
+    let base = LabelPrinterConfigDto {
+        label_printer_name: "Zebra".to_string(),
+        width_dots: 320,
+        height_dots: 240,
+        gap_dots: 24,
+        x_offset_dots: 0,
+        y_offset_dots: 0,
+        rotation: 0,
+        darkness: 8,
+    };
+    let cases = [
+        LabelPrinterConfigDto { width_dots: 50, ..base.clone() },
+        LabelPrinterConfigDto { height_dots: 9999, ..base.clone() },
+        LabelPrinterConfigDto { gap_dots: 500, ..base.clone() },
+        LabelPrinterConfigDto { x_offset_dots: -500, ..base.clone() },
+        LabelPrinterConfigDto { y_offset_dots: 500, ..base.clone() },
+        LabelPrinterConfigDto { rotation: 9, ..base.clone() },
+        LabelPrinterConfigDto { darkness: 99, ..base },
+    ];
+    for bad in cases {
+        let err = save_label_printer_config(&conn, &bad).unwrap_err();
+        assert!(
+            err.contains("debe estar entre"),
+            "expected Spanish range error, got: {err}"
+        );
+    }
+    drop(conn);
+
+    // columns_override outside 16..=64 rejected with Spanish error
+    for cols in [15usize, 65usize] {
+        let sk = generate_signing_keypair();
+        let mut printer = sample_printer_profile();
+        printer.columns_override = Some(cols);
+        let profile = StoreProfile {
+            profile_version: 1,
+            store_id: Uuid::new_v4(),
+            store_code: "SAT-COL".to_string(),
+            store_name: "Sucursal Cols".to_string(),
+            store_role: StoreRole::Satellite,
+            master_api_url: "http://127.0.0.1:19999".to_string(),
+            printer_config: printer,
+            scanner_config: sample_scanner_profile(),
+            issued_at: Utc::now(),
+        };
+        let signed = SignedStoreProfile::sign(profile, &sk).unwrap();
+        let vk = signed.public_key_hex.clone();
+        let json = serde_json::to_string(&signed).unwrap();
+        let err = import_store_profile_headless(&state, json, Some(vk)).unwrap_err();
+        assert!(
+            err.contains("entre 16 y 64"),
+            "expected Spanish columns_override error, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_availability_ordinary_and_migrated_layaway_lifecycle() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod_ord = seed_product(&state, "SKU-AV-ORD", "Vestido Disp", 20_000, 10);
+    let prod_mig = seed_product(&state, "SKU-AV-MIG", "Vestido Mig", 20_000, 8);
+    let cli = create_client_headless(&state, "Rosa Disp".into(), Some("5500001111".into()), None)
+        .unwrap();
+
+    // Ordinary open layaway (2 held of 10 -> 8 available)
+    let lay_ord = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli.id.clone(),
+            items: vec![SaleItemInput {
+                product_id: prod_ord.clone(),
+                qty: 2,
+                unit_price_cents: 20_000,
+            }],
+            deposit_cents: 5_000,
+            payment_method: "cash".into(),
+            cashier_name: "Ana".into(),
+            reference: None,
+            payments: None,
+        },
+    )
+    .unwrap();
+
+    let s1 = search_products_headless(&state, "Vestido Disp".into(), None).unwrap();
+    assert_eq!(s1[0].stock_qty, 10);
+    assert_eq!(s1[0].apartados_qty, 2);
+    assert_eq!(s1[0].reserved_un_deducted_qty, 2);
+    assert_eq!(s1[0].available_qty, 8);
+
+    // Selling 9 must fail against available_qty = 8
+    let oversell = create_sale_headless(
+        &state,
+        CreateSaleInput {
+            items: vec![SaleItemInput {
+                product_id: prod_ord.clone(),
+                qty: 9,
+                unit_price_cents: 20_000,
+            }],
+            payments: vec![PaymentInput {
+                method: "cash".into(),
+                amount_cents: 180_000,
+                reference: None,
+                tendered_cents: None,
+            }],
+            cashier_name: "Ana".into(),
+            print_receipt: Some(false),
+        },
+    );
+    assert!(oversell.is_err());
+
+    let cancelled_ord = cancel_layaway_headless(&state, lay_ord.id.clone()).unwrap();
+    assert_eq!(cancelled_ord.status, "cancelled");
+    assert_eq!(
+        cancelled_ord.closed_stock_effect.as_deref(),
+        Some("reservation_released")
+    );
+    let s2 = search_products_headless(&state, "Vestido Disp".into(), None).unwrap();
+    assert_eq!(s2[0].stock_qty, 10);
+    assert_eq!(s2[0].apartados_qty, 0);
+    assert_eq!(s2[0].reserved_un_deducted_qty, 0);
+    assert_eq!(s2[0].available_qty, 10);
+
+    // Migrated pre-deducted layaway (8 on hand, 2 already deducted -> 8 available, never 6)
+    let lay_mig = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli.id,
+            items: vec![SaleItemInput {
+                product_id: prod_mig.clone(),
+                qty: 2,
+                unit_price_cents: 20_000,
+            }],
+            deposit_cents: 5_000,
+            payment_method: "cash".into(),
+            cashier_name: "Ana".into(),
+            reference: None,
+            payments: None,
+        },
+    )
+    .unwrap();
+    {
+        let conn = state.conn().unwrap();
+        conn.execute(
+            "UPDATE layaways SET stock_already_deducted = 1 WHERE id = ?1",
+            params![lay_mig.id],
+        )
+        .unwrap();
+    }
+    let m1 = search_products_headless(&state, "Vestido Mig".into(), None).unwrap();
+    assert_eq!(m1[0].stock_qty, 8);
+    assert_eq!(m1[0].apartados_qty, 2);
+    assert_eq!(m1[0].reserved_un_deducted_qty, 0);
+    assert_eq!(m1[0].available_qty, 8);
+
+    let cancelled_mig = cancel_layaway_headless(&state, lay_mig.id.clone()).unwrap();
+    assert_eq!(
+        cancelled_mig.closed_stock_effect.as_deref(),
+        Some("restored_deducted_stock")
+    );
+    let m2 = search_products_headless(&state, "Vestido Mig".into(), None).unwrap();
+    assert_eq!(m2[0].stock_qty, 10);
+    assert_eq!(m2[0].available_qty, 10);
+
+    // Second cancel must fail and never inflate stock to 12
+    assert!(cancel_layaway_headless(&state, lay_mig.id.clone()).is_err());
+    let m3 = search_products_headless(&state, "Vestido Mig".into(), None).unwrap();
+    assert_eq!(m3[0].stock_qty, 10);
+
+    let conn = state.conn().unwrap();
+    let reason: String = conn
+        .query_row(
+            "SELECT reason FROM inventory_movements WHERE reference_id = ?1 LIMIT 1",
+            params![lay_mig.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(reason, "layaway_cancelled");
+}
+
+#[test]
+fn test_net_cash_sales_change_and_defensive_corte() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod = seed_product(&state, "SKU-NETCASH", "Blusa Cash", 50_000, 5);
+
+    let sale = create_sale_headless(
+        &state,
+        CreateSaleInput {
+            items: vec![SaleItemInput {
+                product_id: prod,
+                qty: 1,
+                unit_price_cents: 50_000,
+            }],
+            payments: vec![PaymentInput {
+                method: "cash".into(),
+                amount_cents: 50_000,
+                reference: None,
+                tendered_cents: Some(100_000),
+            }],
+            cashier_name: "Elena".into(),
+            print_receipt: Some(false),
+        },
+    )
+    .unwrap();
+
+    let (applied, tendered, change, cm_amt): (i64, i64, i64, i64) = {
+        let conn = state.conn().unwrap();
+        let (a, t, c) = conn
+            .query_row(
+                "SELECT amount_cents, tendered_cents, change_cents FROM sales_mixed_payments WHERE ticket_id = ?1",
+                params![sale.ticket_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let cm = conn
+            .query_row(
+                "SELECT amount_cents FROM cash_movements WHERE movement_type = 'in' AND reason = ?1 LIMIT 1",
+                params![format!("Venta {}", sale.folio)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (a, t, c, cm)
+    };
+    assert_eq!((applied, tendered, change, cm_amt), (50_000, 100_000, 50_000, 50_000));
+
+    let s1 = get_corte_summary_headless(&state, None).unwrap();
+    assert_eq!(s1.cash_cents, 50_000);
+    assert_eq!(s1.expected_drawer_cents, 50_000);
+
+    // Defensive Corte net-cash SQL against legacy gross overpayment row
+    {
+        let conn = state.conn().unwrap();
+        conn.execute(
+            "UPDATE sales_mixed_payments SET amount_cents = 100_000, tendered_cents = 100_000, change_cents = 50_000 WHERE ticket_id = ?1",
+            params![sale.ticket_id],
+        )
+        .unwrap();
+    }
+    let s2 = get_corte_summary_headless(&state, None).unwrap();
+    assert_eq!(s2.cash_cents, 50_000);
+    assert_eq!(s2.expected_drawer_cents, 50_000);
+}
+
+#[test]
+fn test_mixed_method_layaways_atomic_rollback_stale_balance_and_retry() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod = seed_product(&state, "SKU-MIXLAY", "Abrigo Mix", 100_000, 5);
+    let cli = create_client_headless(&state, "Carmen Mix".into(), Some("5599887766".into()), None)
+        .unwrap();
+
+    // Failed second leg on open must roll back completely
+    let bad_open = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli.id.clone(),
+            items: vec![SaleItemInput {
+                product_id: prod.clone(),
+                qty: 1,
+                unit_price_cents: 100_000,
+            }],
+            deposit_cents: 50_000,
+            payment_method: "cash".into(),
+            cashier_name: "Ana".into(),
+            reference: None,
+            payments: Some(vec![
+                PaymentInput {
+                    method: "card".into(),
+                    amount_cents: 20_000,
+                    reference: Some("AUTH-1".into()),
+                    tendered_cents: None,
+                },
+                PaymentInput {
+                    method: "card".into(),
+                    amount_cents: 30_000,
+                    reference: Some("AUTH-2".into()),
+                    tendered_cents: Some(40_000),
+                },
+            ]),
+        },
+    );
+    assert!(bad_open.is_err());
+    {
+        let conn = state.conn().unwrap();
+        let lay_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM layaways", [], |r| r.get(0))
+            .unwrap();
+        let lp_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM layaway_payments", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((lay_cnt, lp_cnt), (0, 0));
+    }
+
+    // Valid mixed anticipo: $200 card + $300 cash ($500 tendered -> $200 change)
+    let lay = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli.id,
+            items: vec![SaleItemInput {
+                product_id: prod.clone(),
+                qty: 1,
+                unit_price_cents: 100_000,
+            }],
+            deposit_cents: 50_000,
+            payment_method: "cash".into(),
+            cashier_name: "Ana".into(),
+            reference: None,
+            payments: Some(vec![
+                PaymentInput {
+                    method: "card".into(),
+                    amount_cents: 20_000,
+                    reference: Some("DEP-CARD".into()),
+                    tendered_cents: None,
+                },
+                PaymentInput {
+                    method: "cash".into(),
+                    amount_cents: 30_000,
+                    reference: None,
+                    tendered_cents: Some(50_000),
+                },
+            ]),
+        },
+    )
+    .unwrap();
+    assert_eq!(lay.paid_cents, 50_000);
+    assert_eq!(lay.balance_cents, 50_000);
+
+    // Abono $250 with $500 cash tender -> $250 applied, $250 change, $250 remaining
+    let after_abono = record_layaway_payments_headless(
+        &state,
+        RecordLayawayPaymentsInput {
+            layaway_id: lay.id.clone(),
+            mode: "abono".into(),
+            payments: vec![PaymentInput {
+                method: "cash".into(),
+                amount_cents: 25_000,
+                reference: None,
+                tendered_cents: Some(50_000),
+            }],
+            expected_balance_cents: Some(50_000),
+        },
+        "Ana".into(),
+    )
+    .unwrap();
+    assert_eq!(after_abono.balance_cents, 25_000);
+
+    // Stale expected_balance_cents rejected
+    let stale = record_layaway_payments_headless(
+        &state,
+        RecordLayawayPaymentsInput {
+            layaway_id: lay.id.clone(),
+            mode: "liquidation".into(),
+            payments: vec![PaymentInput {
+                method: "cash".into(),
+                amount_cents: 25_000,
+                reference: None,
+                tendered_cents: None,
+            }],
+            expected_balance_cents: Some(50_000),
+        },
+        "Ana".into(),
+    );
+    assert!(stale.is_err());
+
+    // Failed second leg on liquidation rolls back
+    let bad_liq = record_layaway_payments_headless(
+        &state,
+        RecordLayawayPaymentsInput {
+            layaway_id: lay.id.clone(),
+            mode: "liquidation".into(),
+            payments: vec![
+                PaymentInput {
+                    method: "card".into(),
+                    amount_cents: 10_000,
+                    reference: Some("LIQ-C".into()),
+                    tendered_cents: None,
+                },
+                PaymentInput {
+                    method: "cash".into(),
+                    amount_cents: 15_000,
+                    reference: None,
+                    tendered_cents: Some(10_000),
+                },
+            ],
+            expected_balance_cents: Some(25_000),
+        },
+        "Ana".into(),
+    );
+    assert!(bad_liq.is_err());
+    assert_eq!(
+        get_layaway_detail_headless(&state, lay.id.clone())
+            .unwrap()
+            .layaway
+            .balance_cents,
+        25_000
+    );
+
+    // Clean retry mixed liquidation: $100 card + $150 cash ($200 tendered -> $50 change)
+    let paid = record_layaway_payments_headless(
+        &state,
+        RecordLayawayPaymentsInput {
+            layaway_id: lay.id.clone(),
+            mode: "liquidation".into(),
+            payments: vec![
+                PaymentInput {
+                    method: "card".into(),
+                    amount_cents: 10_000,
+                    reference: Some("LIQ-CARD".into()),
+                    tendered_cents: None,
+                },
+                PaymentInput {
+                    method: "cash".into(),
+                    amount_cents: 15_000,
+                    reference: None,
+                    tendered_cents: Some(20_000),
+                },
+            ],
+            expected_balance_cents: Some(25_000),
+        },
+        "Ana".into(),
+    )
+    .unwrap();
+    assert_eq!(paid.status, "paid");
+    assert_eq!(paid.balance_cents, 0);
+
+    let detail = get_layaway_detail_headless(&state, lay.id).unwrap();
+    assert_eq!(detail.payments.len(), 5);
+    assert!(detail.payments.iter().all(|p| p.batch_id.is_some()));
+    let inv = search_products_headless(&state, "Abrigo Mix".into(), None).unwrap();
+    assert_eq!(inv[0].stock_qty, 4);
+}
+
+#[tokio::test]
+async fn test_expired_return_day_60_vs_61_and_no_pin_both_roles() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod = seed_product(&state, "SKU-EXP", "Chamarra Exp", 40_000, 10);
+    let cli = create_client_headless(&state, "Laura Exp".into(), None, None).unwrap();
+
+    let lay60 = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli.id.clone(),
+            items: vec![SaleItemInput {
+                product_id: prod.clone(),
+                qty: 1,
+                unit_price_cents: 40_000,
+            }],
+            deposit_cents: 5_000,
+            payment_method: "cash".into(),
+            cashier_name: "Ana".into(),
+            reference: None,
+            payments: None,
+        },
+    )
+    .unwrap();
+    let lay61 = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli.id,
+            items: vec![SaleItemInput {
+                product_id: prod,
+                qty: 1,
+                unit_price_cents: 40_000,
+            }],
+            deposit_cents: 5_000,
+            payment_method: "cash".into(),
+            cashier_name: "Ana".into(),
+            reference: None,
+            payments: None,
+        },
+    )
+    .unwrap();
+    {
+        let conn = state.conn().unwrap();
+        conn.execute(
+            "UPDATE layaways SET opened_at = ?1 WHERE id = ?2",
+            params![(Utc::now() - Duration::days(60)).to_rfc3339(), lay60.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE layaways SET opened_at = ?1 WHERE id = ?2",
+            params![(Utc::now() - Duration::days(61)).to_rfc3339(), lay61.id],
+        )
+        .unwrap();
+    }
+
+    // Standard cashier (layaways grant only, no PIN)
+    let (_, c_nonce) = install_local_session(&state, &["layaways"], 1, "tok-c");
+    assert!(cashier::authorize(&state, &c_nonce, "layaways").await.is_ok());
+    assert!(return_expired_layaway_headless(&state, lay60.id.clone(), None, Some("cajero".into())).is_err());
+    let ret = return_expired_layaway_headless(&state, lay61.id.clone(), None, Some("cajero".into())).unwrap();
+    assert_eq!(ret.status, "cancelled");
+    assert_eq!(ret.closed_reason.as_deref(), Some("expired_return"));
+
+    // Admin (all grants, no PIN) can cancel day-60 open layaway
+    let (_, a_nonce) = install_local_session(&state, &["layaways", "corte", "adjustments"], 2, "tok-a");
+    assert!(cashier::authorize(&state, &a_nonce, "layaways").await.is_ok());
+    let cancelled = cancel_layaway_headless(&state, lay60.id.clone()).unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    assert_eq!(cancelled.closed_reason.as_deref(), Some("cancelled"));
+
+    let conn = state.conn().unwrap();
+    let act: String = conn
+        .query_row(
+            "SELECT action FROM cashier_audit WHERE target = ?1 ORDER BY rowid DESC LIMIT 1",
+            params![lay61.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(act, "layaway_expired_return");
+}
+
+#[test]
+fn test_client_retention_on_cancel_vs_payoff_single_and_multiple() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod = seed_product(&state, "SKU-CLILIFE", "Falda Ret", 20_000, 10);
+
+    // 1) Cancel retains client
+    let cli_cancel = create_client_headless(&state, "Cli Cancel".into(), None, None).unwrap();
+    let lay_c = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli_cancel.id.clone(),
+            items: vec![SaleItemInput {
+                product_id: prod.clone(),
+                qty: 1,
+                unit_price_cents: 20_000,
+            }],
+            deposit_cents: 5_000,
+            payment_method: "cash".into(),
+            cashier_name: "Ana".into(),
+            reference: None,
+            payments: None,
+        },
+    )
+    .unwrap();
+    cancel_layaway_headless(&state, lay_c.id).unwrap();
+    let exists_after_cancel: i64 = state
+        .conn()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM clients WHERE id = ?1",
+            params![cli_cancel.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(exists_after_cancel, 1);
+
+    // 2) Multiple open layaways: payoff 1st retains client; payoff 2nd deletes client
+    let cli_multi = create_client_headless(&state, "Cli Multi".into(), None, None).unwrap();
+    let l1 = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli_multi.id.clone(),
+            items: vec![SaleItemInput {
+                product_id: prod.clone(),
+                qty: 1,
+                unit_price_cents: 20_000,
+            }],
+            deposit_cents: 5_000,
+            payment_method: "cash".into(),
+            cashier_name: "Ana".into(),
+            reference: None,
+            payments: None,
+        },
+    )
+    .unwrap();
+    let l2 = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli_multi.id.clone(),
+            items: vec![SaleItemInput {
+                product_id: prod,
+                qty: 1,
+                unit_price_cents: 20_000,
+            }],
+            deposit_cents: 5_000,
+            payment_method: "cash".into(),
+            cashier_name: "Ana".into(),
+            reference: None,
+            payments: None,
+        },
+    )
+    .unwrap();
+
+    record_layaway_payment_headless(&state, l1.id, 15_000, "cash".into(), "Ana".into(), None)
+        .unwrap();
+    let exists_after_first: i64 = state
+        .conn()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM clients WHERE id = ?1",
+            params![cli_multi.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(exists_after_first, 1);
+
+    record_layaway_payment_headless(
+        &state,
+        l2.id.clone(),
+        15_000,
+        "cash".into(),
+        "Ana".into(),
+        None,
+    )
+    .unwrap();
+    let exists_after_second: i64 = state
+        .conn()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM clients WHERE id = ?1",
+            params![cli_multi.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(exists_after_second, 0);
+
+    let detail = get_layaway_detail_headless(&state, l2.id).unwrap();
+    assert!(detail.client_record_deleted);
+    assert_eq!(detail.layaway.client_name, "Cli Multi");
+}
+
+#[test]
+fn test_corte_local_midnight_split_dates_multistore_cancelled_and_close_match() {
+    let state = AppState::open_in_memory().unwrap();
+    let prod = seed_product(&state, "SKU-CORTE2", "Saco Corte", 100_000, 10);
+    let cli = create_client_headless(&state, "Cliente Corte".into(), None, None).unwrap();
+
+    // Spec example on day 2026-06-15 local noon: $1,000 sale ($400 cash + $600 card)
+    let sale = create_sale_headless(
+        &state,
+        CreateSaleInput {
+            items: vec![SaleItemInput {
+                product_id: prod.clone(),
+                qty: 1,
+                unit_price_cents: 100_000,
+            }],
+            payments: vec![
+                PaymentInput {
+                    method: "cash".into(),
+                    amount_cents: 40_000,
+                    reference: None,
+                    tendered_cents: None,
+                },
+                PaymentInput {
+                    method: "card".into(),
+                    amount_cents: 60_000,
+                    reference: Some("C-1".into()),
+                    tendered_cents: None,
+                },
+            ],
+            cashier_name: "Ana".into(),
+            print_receipt: Some(false),
+        },
+    )
+    .unwrap();
+
+    // Layaway: $250 cash abono on target day, $100 card payoff on target day, later cancelled? No,
+    // use a separate cancelled layaway with $250 cash prior payment on target day!
+    let lay_cancel = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli.id.clone(),
+            items: vec![SaleItemInput {
+                product_id: prod.clone(),
+                qty: 1,
+                unit_price_cents: 100_000,
+            }],
+            deposit_cents: 25_000,
+            payment_method: "cash".into(),
+            cashier_name: "Ana".into(),
+            reference: None,
+            payments: None,
+        },
+    )
+    .unwrap();
+    cancel_layaway_headless(&state, lay_cancel.id.clone()).unwrap();
+
+    // Second layaway split across dates: $100 card on target day, $150 cash next day
+    let lay_split = open_layaway_headless(
+        &state,
+        OpenLayawayInput {
+            client_id: cli.id,
+            items: vec![SaleItemInput {
+                product_id: prod.clone(),
+                qty: 1,
+                unit_price_cents: 100_000,
+            }],
+            deposit_cents: 10_000,
+            payment_method: "card".into(),
+            cashier_name: "Ana".into(),
+            reference: Some("S-CARD".into()),
+            payments: None,
+        },
+    )
+    .unwrap();
+    record_layaway_payment_headless(
+        &state,
+        lay_split.id.clone(),
+        15_000,
+        "cash".into(),
+        "Ana".into(),
+        None,
+    )
+    .unwrap();
+
+    let (day1_local, day2_local): (String, String) = {
+        let conn = state.conn().unwrap();
+        let d1: String = conn
+            .query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', '2026-06-15 23:59:00', 'utc')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let d2: String = conn
+            .query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', '2026-06-16 00:00:00', 'utc')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE sales_tickets SET sold_at = ?1 WHERE id = ?2",
+            params![d1, sale.ticket_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE layaway_payments SET paid_at = ?1 WHERE layaway_id = ?2",
+            params![d1, lay_cancel.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE layaway_payments SET paid_at = ?1 WHERE layaway_id = ?2 AND payment_method = 'card'",
+            params![d1, lay_split.id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE layaway_payments SET paid_at = ?1 WHERE layaway_id = ?2 AND payment_method = 'cash'",
+            params![d2, lay_split.id],
+        )
+        .unwrap();
+
+        // Multi-store isolation: insert a sale for another store on day 1
+        conn.execute(
+            "INSERT OR IGNORE INTO stores(id,code,name,role,is_active,created_at,updated_at) VALUES ('other-store','OTH','Otra','satellite',1,?1,?1)",
+            params![d1],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sales_tickets(id,store_id,ticket_number,subtotal_cents,total_cents,status,sold_at,created_at,is_readonly_archive) VALUES ('tk-other','other-store','V-OTH',99000,99000,'completed',?1,?1,0)",
+            params![d1],
+        )
+        .unwrap();
+
+        let l1: String = conn
+            .query_row("SELECT substr(datetime(?1, 'localtime'), 1, 10)", params![d1], |r| r.get(0))
+            .unwrap();
+        let l2: String = conn
+            .query_row("SELECT substr(datetime(?1, 'localtime'), 1, 10)", params![d2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(l1, "2026-06-15");
+        assert_eq!(l2, "2026-06-16");
+        (l1, l2)
+    };
+
+    let sum1 = get_corte_summary_headless(&state, Some(day1_local.clone())).unwrap();
+    assert_eq!(sum1.sales_total_cents, 100_000);
+    assert_eq!(sum1.layaway_deposits_cents, 35_000);
+    assert_eq!(sum1.combined_receipts_cents, 135_000);
+    assert_eq!(sum1.cash_cents, 40_000);
+    assert_eq!(sum1.card_cents, 60_000);
+    assert_eq!(sum1.layaway_cash_cents, 25_000);
+    assert_eq!(sum1.layaway_card_cents, 10_000);
+    assert_eq!(sum1.total_cash_cents, 65_000);
+    assert_eq!(sum1.total_card_cents, 70_000);
+    assert_eq!(sum1.expected_drawer_cents, 65_000);
+
+    let sum2 = get_corte_summary_headless(&state, Some(day2_local)).unwrap();
+    assert_eq!(sum2.sales_total_cents, 0);
+    assert_eq!(sum2.layaway_deposits_cents, 15_000);
+    assert_eq!(sum2.expected_drawer_cents, 15_000);
+
+    // get_corte_summary matches close_corte for exact date_iso
+    let closed1 = close_corte_headless(&state, 65_000, None, "Ana".into(), Some(day1_local)).unwrap();
+    assert_eq!(closed1.expected_drawer_cents, sum1.expected_drawer_cents);
+    assert_eq!(closed1.difference_cents, 0);
 }

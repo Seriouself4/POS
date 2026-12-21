@@ -2,6 +2,7 @@ import { useCan } from '../lib/session';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   adjustInventory,
+  completeProducts,
   getRestockPreferences,
   getRestockQueue,
   resetRestockQueue,
@@ -16,6 +17,10 @@ import type {
   StoreDto,
   StoreStatusDto,
 } from '../types/pos';
+import { useTabCompletion } from '../hooks/useTabCompletion';
+import { MAX_QTY, numericErrorMessage, parseUint } from '../lib/numeric';
+import { CompletionList, completionOptionId } from './CompletionList';
+import { NumericInput } from './NumericInput';
 
 interface RestockQueuePanelProps {
   storeStatus: StoreStatusDto;
@@ -225,10 +230,33 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
     return exact ?? null;
   }
 
+  function selectScannedProduct(exact: ProductStockDto) {
+    const inQueue = queueData?.items.find((i) => i.productId === exact.id);
+    const suggestedQty =
+      inQueue && inQueue.pendingQty > 0 ? String(inQueue.pendingQty) : '1';
+    setScanBarcode(exact.barcode);
+    setScannedProduct(exact);
+    setScanQty(suggestedQty);
+    setTimeout(() => {
+      scanQtyRef.current?.focus();
+      scanQtyRef.current?.select();
+    }, 0);
+  }
+
+  const restockCompletion = useTabCompletion<ProductStockDto>({
+    query: scanBarcode,
+    fetchSuggestions: (q) => completeProducts(q, 'barcode_or_name', 20),
+    getCanonicalText: (p) => p.barcode || p.name,
+    onFillText: (text) => setScanBarcode(text),
+    onSelect: (p) => selectScannedProduct(p),
+    isBarcodeField: true,
+  });
+
   async function handleBarcodeKeyDown(
     e: React.KeyboardEvent<HTMLInputElement>,
   ) {
-    if (e.key !== 'Enter') return;
+    restockCompletion.onKeyDown(e);
+    if (e.key !== 'Enter' || e.defaultPrevented) return;
     e.preventDefault();
     const code = scanBarcode.trim();
     if (!code) return;
@@ -239,15 +267,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
         onNotify(`No se encontró prenda con código "${code}".`, true);
         return;
       }
-      const inQueue = queueData?.items.find((i) => i.productId === exact.id);
-      const suggestedQty =
-        inQueue && inQueue.pendingQty > 0 ? String(inQueue.pendingQty) : '1';
-      setScannedProduct(exact);
-      setScanQty(suggestedQty);
-      setTimeout(() => {
-        scanQtyRef.current?.focus();
-        scanQtyRef.current?.select();
-      }, 0);
+      selectScannedProduct(exact);
     } catch (err) {
       onNotify(
         err instanceof Error ? err.message : 'Error buscando código',
@@ -277,11 +297,23 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
       }
     }
 
-    const qty = Number.parseInt(scanQty, 10);
-    if (!Number.isFinite(qty) || qty <= 0) {
-      onNotify('La cantidad a surtir debe ser un entero mayor a 0.', true);
+    const parsedQty = parseUint(scanQty, {
+      allowZero: false,
+      min: 1,
+      max: MAX_QTY,
+    });
+    if (!parsedQty.ok) {
+      onNotify(
+        numericErrorMessage(
+          parsedQty.reason,
+          'Cantidad a surtir',
+          `1–${MAX_QTY}`,
+        ),
+        true,
+      );
       return;
     }
+    const qty = parsedQty.value;
 
     setSubmittingScan(true);
     try {
@@ -487,28 +519,66 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
             <label htmlFor="restock-scan-barcode">
               Escaneo rápido para surtir (Enter)
             </label>
-            <input
-              ref={scanBarcodeRef}
-              id="restock-scan-barcode"
-              type="text"
-              value={scanBarcode}
-              onChange={(e) => {
-                setScanBarcode(e.target.value);
-                setScannedProduct(null);
-              }}
-              onKeyDown={(e) => void handleBarcodeKeyDown(e)}
-              placeholder="Escanea o escribe código de barras y presiona Enter..."
-            />
+            <div className="completion-anchor" style={{ position: 'relative' }}>
+              <input
+                ref={scanBarcodeRef}
+                id="restock-scan-barcode"
+                type="text"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={restockCompletion.isOpen}
+                aria-controls="restock-scan-completion"
+                aria-activedescendant={
+                  restockCompletion.isOpen &&
+                  restockCompletion.highlightedIdx >= 0
+                    ? completionOptionId(
+                        'restock-scan-completion',
+                        restockCompletion.highlightedIdx,
+                      )
+                    : undefined
+                }
+                value={scanBarcode}
+                onChange={(e) => {
+                  setScanBarcode(e.target.value);
+                  setScannedProduct(null);
+                }}
+                onKeyDown={(e) => void handleBarcodeKeyDown(e)}
+                onBlur={restockCompletion.onBlur}
+                placeholder="Escanea o escribe código de barras y presiona Enter..."
+                style={{ width: '100%' }}
+              />
+              <CompletionList<ProductStockDto>
+                id="restock-scan-completion"
+                items={restockCompletion.items}
+                totalMatches={restockCompletion.totalMatches}
+                truncated={restockCompletion.truncated}
+                isOpen={restockCompletion.isOpen}
+                highlightedIdx={restockCompletion.highlightedIdx}
+                onHighlight={restockCompletion.setHighlightedIdx}
+                onSelect={(prod) => restockCompletion.selectItem(prod)}
+                getKey={(prod) => prod.id}
+                ariaLabel="Sugerencias de prendas para surtir"
+                renderItem={(prod) => (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, width: '100%' }}>
+                    <span>
+                      <strong>{prod.name}</strong>{' '}
+                      <span style={{ color: 'var(--text-muted)', fontSize: '0.9em' }}>
+                        {prod.barcode} · {prod.size} / {prod.color}
+                      </span>
+                    </span>
+                  </div>
+                )}
+              />
+            </div>
           </div>
           <div className="field">
             <label htmlFor="restock-scan-qty">Cantidad</label>
-            <input
+            <NumericInput
               ref={scanQtyRef}
               id="restock-scan-qty"
-              type="number"
-              min={1}
+              kind="uint"
               value={scanQty}
-              onChange={(e) => setScanQty(e.target.value)}
+              onValueChange={setScanQty}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();

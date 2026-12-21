@@ -3,6 +3,7 @@ import { useCan } from '../lib/session';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   adjustInventory,
+  completeProducts,
   getRestockPreferences,
   getRestockQueue,
   listInventory,
@@ -11,7 +12,11 @@ import {
   triggerSync,
 } from '../lib/ipc';
 import { formatCents } from '../lib/format';
+import { MAX_DELTA, numericErrorMessage, parseSint } from '../lib/numeric';
 import type { ProductStockDto, StoreDto, StoreStatusDto } from '../types/pos';
+import { useTabCompletion } from '../hooks/useTabCompletion';
+import { CompletionList, completionOptionId } from './CompletionList';
+import { NumericInput } from './NumericInput';
 import {
   getTodayLocalStartUtc,
   resolveDefaultRestockStoreId,
@@ -19,8 +24,9 @@ import {
 } from './RestockQueuePanel';
 import { SalesReportPanel } from './SalesReportPanel';
 import { StockReadout } from './StockReadout';
+import { InventorySummaryPanel } from './InventorySummaryPanel';
 
-type InventoryTab = 'stock' | 'restock' | 'reports';
+type InventoryTab = 'stock' | 'summary' | 'restock' | 'reports';
 
 interface InventoryViewProps {
   storeStatus: StoreStatusDto;
@@ -145,10 +151,51 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     await loadInventory(query, nextStoreId);
   }
 
+  async function selectScannedProduct(exact: ProductStockDto) {
+    let storeStock: number | null = null;
+    const inList = items.find((i) => i.id === exact.id);
+    if (inList) {
+      storeStock = inList.stockKnown === false ? null : inList.stockQty;
+    } else {
+      const storeItems = await listInventory({
+        query: exact.barcode,
+        storeId: selectedStoreId,
+      });
+      const foundInStore = storeItems.find((i) => i.id === exact.id);
+      if (foundInStore && foundInStore.stockKnown !== false) storeStock = foundInStore.stockQty;
+    }
+    setScanBarcode(exact.barcode);
+    setScannedProduct(exact);
+    setScannedStoreStock(storeStock);
+    setScanQty('1');
+    setTimeout(() => {
+      scanQtyRef.current?.focus();
+      scanQtyRef.current?.select();
+    }, 0);
+  }
+
+  const invCompletion = useTabCompletion<ProductStockDto>({
+    query: scanBarcode,
+    fetchSuggestions: (q) => completeProducts(q, 'barcode_or_name', 20),
+    getCanonicalText: (p) => p.barcode || p.name,
+    onFillText: (text) => setScanBarcode(text),
+    onSelect: (p) => {
+      void selectScannedProduct(p).catch((err) => {
+        onNotify(
+          err instanceof Error ? err.message : 'Error buscando código',
+          true,
+        );
+      });
+    },
+    isBarcodeField: true,
+    enabled: stock && canAdjust && activeTab === 'stock',
+  });
+
   async function handleBarcodeKeyDown(
     e: React.KeyboardEvent<HTMLInputElement>,
   ) {
-    if (e.key !== 'Enter') return;
+    invCompletion.onKeyDown(e);
+    if (e.key !== 'Enter' || e.defaultPrevented) return;
     e.preventDefault();
     const code = scanBarcode.trim();
     if (!code) return;
@@ -163,25 +210,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         onNotify(`No se encontró prenda con código "${code}".`, true);
         return;
       }
-      let storeStock: number | null = null;
-      const inList = items.find((i) => i.id === exact.id);
-      if (inList) {
-        storeStock = inList.stockKnown === false ? null : inList.stockQty;
-      } else {
-        const storeItems = await listInventory({
-          query: exact.barcode,
-          storeId: selectedStoreId,
-        });
-        const foundInStore = storeItems.find((i) => i.id === exact.id);
-        if (foundInStore && foundInStore.stockKnown !== false) storeStock = foundInStore.stockQty;
-      }
-      setScannedProduct(exact);
-      setScannedStoreStock(storeStock);
-      setScanQty('1');
-      setTimeout(() => {
-        scanQtyRef.current?.focus();
-        scanQtyRef.current?.select();
-      }, 0);
+      await selectScannedProduct(exact);
     } catch (err) {
       onNotify(
         err instanceof Error ? err.message : 'Error buscando código',
@@ -192,11 +221,23 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   async function submitQuickScan() {
     if (!canAdjust || !scannedProduct) return;
-    const qty = parseInt(scanQty, 10);
-    if (!Number.isFinite(qty) || qty === 0) {
-      onNotify('La cantidad debe ser un entero distinto de 0.', true);
+    const parsedQty = parseSint(scanQty, {
+      allowZero: false,
+      min: -MAX_DELTA,
+      max: MAX_DELTA,
+    });
+    if (!parsedQty.ok) {
+      onNotify(
+        numericErrorMessage(
+          parsedQty.reason,
+          'Cantidad',
+          `-${MAX_DELTA}–${MAX_DELTA}, ≠ 0`,
+        ),
+        true,
+      );
       return;
     }
+    const qty = parsedQty.value;
     setSubmittingScan(true);
     try {
       const updated = await adjustInventory({
@@ -241,11 +282,23 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   async function handleAdjustSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!canAdjust || !editingProduct) return;
-    const parsedDelta = parseInt(deltaQty, 10);
-    if (!Number.isFinite(parsedDelta) || parsedDelta === 0) {
-      onNotify('La cantidad de ajuste debe ser distinta de 0.', true);
+    const parsedDeltaRes = parseSint(deltaQty, {
+      allowZero: false,
+      min: -MAX_DELTA,
+      max: MAX_DELTA,
+    });
+    if (!parsedDeltaRes.ok) {
+      onNotify(
+        numericErrorMessage(
+          parsedDeltaRes.reason,
+          'Cantidad de ajuste',
+          `-${MAX_DELTA}–${MAX_DELTA}, ≠ 0`,
+        ),
+        true,
+      );
       return;
     }
+    const parsedDelta = parsedDeltaRes.value;
     setSubmitting(true);
     try {
       const updated = await adjustInventory({
@@ -279,7 +332,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-      {(restock || reports) && (
+      {(stock || restock || reports) && (
         <div className="subtabs-bar" role="tablist" aria-label="Vistas de inventario">
           {stock && <button
             type="button"
@@ -289,6 +342,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             onClick={() => setActiveTab('stock')}
           >
             Existencias
+          </button>}
+          {stock && <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'summary'}
+            className={`subtab-btn ${activeTab === 'summary' ? 'active' : ''}`}
+            onClick={() => setActiveTab('summary')}
+          >
+            Conteo / Resumen
           </button>}
           {restock && <button
             type="button"
@@ -341,6 +403,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         />
       )}
 
+      {stock && activeTab === 'summary' && (
+        <InventorySummaryPanel storeStatus={storeStatus} stores={stores} onNotify={onNotify} />
+      )}
+
       {stock && activeTab === 'stock' && (
         <>
           {canAdjust && (
@@ -354,24 +420,65 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           <div className="row" style={{ alignItems: 'flex-end' }}>
             <div className="field" style={{ flex: 1, minWidth: 220 }}>
               <label htmlFor="inv-scan-barcode">Código de barras (Enter)</label>
-              <input
-                ref={scanBarcodeRef}
-                id="inv-scan-barcode"
-                type="text"
-                value={scanBarcode}
-                onChange={(e) => setScanBarcode(e.target.value)}
-                onKeyDown={(e) => void handleBarcodeKeyDown(e)}
-                placeholder="Escanea o escribe el código y presiona Enter..."
-              />
+              <div className="completion-anchor" style={{ position: 'relative' }}>
+                <input
+                  ref={scanBarcodeRef}
+                  id="inv-scan-barcode"
+                  type="text"
+                  role="combobox"
+                  aria-autocomplete="list"
+                  aria-expanded={invCompletion.isOpen}
+                  aria-controls="inv-scan-completion"
+                  aria-activedescendant={
+                    invCompletion.isOpen && invCompletion.highlightedIdx >= 0
+                      ? completionOptionId(
+                          'inv-scan-completion',
+                          invCompletion.highlightedIdx,
+                        )
+                      : undefined
+                  }
+                  value={scanBarcode}
+                  onChange={(e) => setScanBarcode(e.target.value)}
+                  onKeyDown={(e) => void handleBarcodeKeyDown(e)}
+                  onBlur={invCompletion.onBlur}
+                  placeholder="Escanea o escribe el código y presiona Enter..."
+                  style={{ width: '100%' }}
+                />
+                <CompletionList<ProductStockDto>
+                  id="inv-scan-completion"
+                  items={invCompletion.items}
+                  totalMatches={invCompletion.totalMatches}
+                  truncated={invCompletion.truncated}
+                  isOpen={invCompletion.isOpen}
+                  highlightedIdx={invCompletion.highlightedIdx}
+                  onHighlight={invCompletion.setHighlightedIdx}
+                  onSelect={(prod) => invCompletion.selectItem(prod)}
+                  getKey={(prod) => prod.id}
+                  ariaLabel="Sugerencias de prendas para ingreso"
+                  renderItem={(prod) => (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, width: '100%' }}>
+                      <span>
+                        <strong>{prod.name}</strong>{' '}
+                        <span style={{ color: 'var(--text-muted)', fontSize: '0.9em' }}>
+                          {prod.barcode} · {prod.size} / {prod.color}
+                        </span>
+                      </span>
+                      <span style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+                        {formatCents(prod.priceCents)}
+                      </span>
+                    </div>
+                  )}
+                />
+              </div>
             </div>
             <div className="field">
               <label htmlFor="inv-scan-qty">Cantidad (Enter)</label>
-              <input
+              <NumericInput
                 ref={scanQtyRef}
                 id="inv-scan-qty"
-                type="number"
+                kind="sint"
                 value={scanQty}
-                onChange={(e) => setScanQty(e.target.value)}
+                onValueChange={setScanQty}
                 onKeyDown={(e) => void handleScanQtyKeyDown(e)}
                 style={{ width: 110 }}
               />
@@ -523,11 +630,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           <form onSubmit={handleAdjustSubmit} className="row">
             <div className="field">
               <label htmlFor="inv-delta">Delta (+/- piezas)</label>
-              <input
+              <NumericInput
                 id="inv-delta"
-                type="number"
+                kind="sint"
                 value={deltaQty}
-                onChange={(e) => setDeltaQty(e.target.value)}
+                onValueChange={setDeltaQty}
                 style={{ width: 120 }}
               />
             </div>
