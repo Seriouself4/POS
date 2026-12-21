@@ -872,6 +872,42 @@ describe('ClientsView cancel and expired return flows without PIN', () => {
       expect(mockedIpc.returnExpiredLayaway).toHaveBeenCalledWith('lay-overdue');
     });
   });
+
+  it('Cancelados y devueltos tab queries statusFilter="cancelled_all" and renders expired_return layaway', async () => {
+    const expiredReturned = makeLayaway({
+      id: 'lay-expired-returned',
+      folio: 'AP-VENCIDO',
+      status: 'cancelled',
+      daysOpen: 90,
+      isOverdue60d: true,
+      closedReason: 'expired_return',
+      closedAt: '2026-12-21T20:00:00Z',
+      closedByName: 'Cajero',
+      closedStockEffect: 'restored_deducted_stock',
+    });
+    mockedIpc.listLayaways.mockImplementation(async (filter) =>
+      filter?.statusFilter === 'cancelled_all' ? [expiredReturned] : [],
+    );
+
+    render(
+      <Grants.Provider value={admin}>
+        <ClientsView cashierName="Cajero" onNotify={vi.fn()} />
+      </Grants.Provider>,
+    );
+
+    const cancelledTab = await screen.findByRole('tab', {
+      name: 'Cancelados y devueltos',
+    });
+    fireEvent.click(cancelledTab);
+
+    await waitFor(() => {
+      expect(mockedIpc.listLayaways).toHaveBeenCalledWith(
+        expect.objectContaining({ statusFilter: 'cancelled_all' }),
+      );
+    });
+
+    expect(await screen.findByText('AP-VENCIDO')).toBeInTheDocument();
+  });
 });
 
 describe('CorteView', () => {

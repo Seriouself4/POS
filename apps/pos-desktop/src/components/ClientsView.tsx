@@ -44,7 +44,7 @@ interface DraftLayawayLine {
   qty: number;
 }
 
-type LayawayStatusTab = 'open' | 'overdue' | 'paid' | 'cancelled' | 'all';
+type LayawayStatusTab = 'open' | 'overdue' | 'paid' | 'cancelled_all' | 'all';
 
 type ConfirmActionState = {
   kind: 'cancel' | 'expired_return';
@@ -58,7 +58,7 @@ const STATUS_TABS: Array<{ id: LayawayStatusTab; label: string }> = [
   { id: 'open', label: 'Activos' },
   { id: 'overdue', label: 'Vencidos (>60 días)' },
   { id: 'paid', label: 'Liquidados' },
-  { id: 'cancelled', label: 'Cancelados y devueltos' },
+  { id: 'cancelled_all', label: 'Cancelados y devueltos' },
   { id: 'all', label: 'Todos' },
 ];
 
