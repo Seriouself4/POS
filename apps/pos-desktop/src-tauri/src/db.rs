@@ -2,12 +2,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
+use pos_core::epl::LabelPrinterConfig;
 use pos_core::escpos::{EscPosEncoding, PaperWidth, ReceiptConfig};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::hardware::{CapturingMockSink, PrinterConfig};
+use crate::hardware::{CapturingMockSink, LabelPrinterSettings, PrinterConfig};
 
 pub const DEFAULT_STORE_ID: &str = "store-master-001";
 pub const DEFAULT_STORE_NAME: &str = "Tienda Principal";
@@ -21,6 +22,7 @@ pub struct AppState {
     pub db_path: PathBuf,
     installation_lock: Option<Arc<std::fs::File>>,
     pub mock_printer: CapturingMockSink,
+    pub mock_label_printer: CapturingMockSink,
     pub last_receipt: Arc<Mutex<Option<(String, Vec<u8>)>>>,
     pub http: reqwest::Client,
 }
@@ -71,6 +73,7 @@ impl AppState {
             db_path,
             installation_lock: None,
             mock_printer: CapturingMockSink::new(),
+            mock_label_printer: CapturingMockSink::new(),
             last_receipt: Arc::new(Mutex::new(None)),
             http,
         })
@@ -124,6 +127,7 @@ pub(crate) fn seed_defaults(conn: &Connection) -> Result<(), String> {
     set_setting_if_missing(conn, "server_url", "")?;
     set_setting_if_missing(conn, "sync_token", "")?;
     set_setting_if_missing(conn, "printer_name", "MOCK")?;
+    set_setting_if_missing(conn, "label_printer_name", "MOCK")?;
     set_setting_if_missing(conn, "printer_serial_port", "")?;
     set_setting_if_missing(conn, "cash_drawer_enabled", "true")?;
     set_setting_if_missing(
@@ -279,6 +283,76 @@ pub fn load_printer_config(conn: &Connection) -> Result<PrinterConfig, String> {
         use_mock,
         receipt,
     })
+}
+
+pub fn load_label_printer_config(conn: &Connection) -> Result<LabelPrinterSettings, String> {
+    let label_printer_name = get_setting(conn, "label_printer_name")?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "MOCK".to_string());
+    let use_mock =
+        label_printer_name.eq_ignore_ascii_case("MOCK") || label_printer_name.trim().is_empty();
+    let defaults = LabelPrinterConfig::default();
+    let parse_u16 = |key: &str, def: u16, min: u16, max: u16| -> Result<u16, String> {
+        Ok(get_setting(conn, key)?
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(def)
+            .clamp(min, max))
+    };
+    let parse_i16 = |key: &str, def: i16, min: i16, max: i16| -> Result<i16, String> {
+        Ok(get_setting(conn, key)?
+            .and_then(|v| v.trim().parse::<i16>().ok())
+            .unwrap_or(def)
+            .clamp(min, max))
+    };
+    let parse_u8 = |key: &str, def: u8, min: u8, max: u8| -> Result<u8, String> {
+        Ok(get_setting(conn, key)?
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(def)
+            .clamp(min, max))
+    };
+    let config = LabelPrinterConfig {
+        width_dots: parse_u16("label_width_dots", defaults.width_dots, 200, 832)?,
+        height_dots: parse_u16("label_height_dots", defaults.height_dots, 100, 800)?,
+        gap_dots: parse_u16("label_gap_dots", defaults.gap_dots, 0, 100)?,
+        x_offset_dots: parse_i16("label_x_offset_dots", defaults.x_offset_dots, -100, 100)?,
+        y_offset_dots: parse_i16("label_y_offset_dots", defaults.y_offset_dots, -100, 100)?,
+        rotation: parse_u8("label_rotation", defaults.rotation, 0, 3)?,
+        darkness: parse_u8("label_darkness", defaults.darkness, 0, 15)?,
+    };
+    Ok(LabelPrinterSettings {
+        label_printer_name,
+        use_mock,
+        config,
+    })
+}
+
+pub fn save_label_printer_config(
+    conn: &Connection,
+    dto: &LabelPrinterConfigDto,
+) -> Result<LabelPrinterSettings, String> {
+    let clean_name = if dto.label_printer_name.trim().is_empty() {
+        "MOCK"
+    } else {
+        dto.label_printer_name.trim()
+    };
+    let width_dots = dto.width_dots.clamp(200, 832);
+    let height_dots = dto.height_dots.clamp(100, 800);
+    let gap_dots = dto.gap_dots.clamp(0, 100);
+    let x_offset_dots = dto.x_offset_dots.clamp(-100, 100);
+    let y_offset_dots = dto.y_offset_dots.clamp(-100, 100);
+    let rotation = dto.rotation.clamp(0, 3);
+    let darkness = dto.darkness.clamp(0, 15);
+
+    set_setting(conn, "label_printer_name", clean_name)?;
+    set_setting(conn, "label_width_dots", &width_dots.to_string())?;
+    set_setting(conn, "label_height_dots", &height_dots.to_string())?;
+    set_setting(conn, "label_gap_dots", &gap_dots.to_string())?;
+    set_setting(conn, "label_x_offset_dots", &x_offset_dots.to_string())?;
+    set_setting(conn, "label_y_offset_dots", &y_offset_dots.to_string())?;
+    set_setting(conn, "label_rotation", &rotation.to_string())?;
+    set_setting(conn, "label_darkness", &darkness.to_string())?;
+
+    load_label_printer_config(conn)
 }
 
 pub fn enqueue_outbox(
@@ -612,6 +686,19 @@ pub fn ensure_default_cashier(
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LabelPrinterConfigDto {
+    pub label_printer_name: String,
+    pub width_dots: u16,
+    pub height_dots: u16,
+    pub gap_dots: u16,
+    pub x_offset_dots: i16,
+    pub y_offset_dots: i16,
+    pub rotation: u8,
+    pub darkness: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StoreStatusDto {
     pub store_id: String,
     pub store_name: String,
@@ -623,6 +710,7 @@ pub struct StoreStatusDto {
     pub printer_name: String,
     pub cash_drawer_enabled: bool,
     pub has_sync_token: bool,
+    pub label_printer: LabelPrinterConfigDto,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -650,6 +738,8 @@ pub struct ProductStockDto {
     pub stock_qty: i64,
     pub stock_known: bool,
     pub apartados_qty: i64,
+    #[serde(default)]
+    pub label_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -666,6 +756,8 @@ pub struct ProductUpsertInput {
     pub price_cents: i64,
     pub cost_cents: i64,
     pub active: bool,
+    #[serde(default)]
+    pub label_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

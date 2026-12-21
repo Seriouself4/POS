@@ -9,6 +9,7 @@ default = []
 sqlite = ["dep:rusqlite"]
 postgres = ["dep:sqlx"]
 escpos = []
+epl = []
 
 [dependencies]
 argon2 = "0.5"

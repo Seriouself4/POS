@@ -6,9 +6,11 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::db::{
-    active_store_id, active_store_role, get_setting, hash_pin, load_printer_config, set_setting,
-    AppState, StoreStatusDto, SyncResultDto,
+    active_store_id, active_store_role, get_setting, hash_pin, load_label_printer_config,
+    load_printer_config, save_label_printer_config, set_setting, AppState, LabelPrinterConfigDto,
+    StoreStatusDto, SyncResultDto,
 };
+use crate::hardware::dispatch_label_bytes;
 use crate::sync_worker;
 
 #[derive(Debug, Deserialize)]
@@ -85,6 +87,7 @@ pub fn get_store_status_headless(state: &AppState) -> Result<StoreStatusDto, Str
     let last_sync_at = get_setting(&conn, "last_sync_at")?.filter(|s| !s.trim().is_empty());
     let last_sync_error = get_setting(&conn, "last_sync_error")?.filter(|s| !s.trim().is_empty());
     let printer = load_printer_config(&conn)?;
+    let label = load_label_printer_config(&conn)?;
     let has_sync_token = get_setting(&conn, "sync_token")?.is_some_and(|s| !s.trim().is_empty());
 
     let restricted = crate::cashier::current(&conn)?.is_some_and(|s| !s.account.is_admin())
@@ -114,6 +117,16 @@ pub fn get_store_status_headless(state: &AppState) -> Result<StoreStatusDto, Str
         printer_name: printer.printer_name,
         cash_drawer_enabled: printer.cash_drawer_enabled,
         has_sync_token,
+        label_printer: LabelPrinterConfigDto {
+            label_printer_name: label.label_printer_name,
+            width_dots: label.config.width_dots,
+            height_dots: label.config.height_dots,
+            gap_dots: label.config.gap_dots,
+            x_offset_dots: label.config.x_offset_dots,
+            y_offset_dots: label.config.y_offset_dots,
+            rotation: label.config.rotation,
+            darkness: label.config.darkness,
+        },
     })
 }
 
@@ -303,6 +316,26 @@ pub fn update_printer_config_headless(
     get_store_status_headless(state)
 }
 
+pub fn update_label_printer_config_headless(
+    state: &AppState,
+    config: LabelPrinterConfigDto,
+) -> Result<StoreStatusDto, String> {
+    {
+        let conn = state.conn()?;
+        save_label_printer_config(&conn, &config)?;
+    }
+    get_store_status_headless(state)
+}
+
+pub fn print_label_calibration_test_headless(state: &AppState) -> Result<(), String> {
+    let cfg = {
+        let conn = state.conn()?;
+        load_label_printer_config(&conn)?
+    };
+    let bytes = pos_core::epl::render_calibration_label(&cfg.config);
+    dispatch_label_bytes(&cfg, &state.mock_label_printer, &bytes)
+}
+
 pub fn import_seed_database_headless(
     state: &AppState,
     db_base64: String,
@@ -457,6 +490,31 @@ pub async fn update_printer_config(
         .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
     let _lock = crate::cashier::authorize(&state, nonce, "printer").await?;
     update_printer_config_headless(&state, printer_name, serial_port, cash_drawer_enabled)
+}
+
+#[tauri::command]
+pub async fn update_label_printer_config(
+    state: tauri::State<'_, AppState>,
+    config: LabelPrinterConfigDto,
+    cashier_nonce: Option<String>,
+) -> Result<StoreStatusDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "printer").await?;
+    update_label_printer_config_headless(&state, config)
+}
+
+#[tauri::command]
+pub async fn print_label_calibration_test(
+    state: tauri::State<'_, AppState>,
+    cashier_nonce: Option<String>,
+) -> Result<(), String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "printer").await?;
+    print_label_calibration_test_headless(&state)
 }
 
 #[tauri::command]

@@ -121,7 +121,7 @@ pub(crate) fn snapshot_event(
             "product_upserted",
             snapshot(
                 conn,
-                "SELECT p.id AS product_id,barcode,sku,p.name,p.department_id,d.name AS department_name,group_id,size,color,cost_cents,price_cents,wholesale_cents,wholesale_min_qty,tracks_inventory,min_stock,price_updated_at,price_updated_by_store_id,p.is_active FROM products p LEFT JOIN departments d ON d.id=p.department_id WHERE p.id=?1",
+                "SELECT p.id AS product_id,barcode,sku,p.name,p.label_text,p.department_id,d.name AS department_name,group_id,size,color,cost_cents,price_cents,wholesale_cents,wholesale_min_qty,tracks_inventory,min_stock,price_updated_at,price_updated_by_store_id,p.is_active FROM products p LEFT JOIN departments d ON d.id=p.department_id WHERE p.id=?1",
                 id,
             )?,
         ),
@@ -647,10 +647,10 @@ fn apply_typed_pull(
                 None
             };
             ensure_store(conn, p.price_updated_by_store_id, role, &now)?;
-            conn.execute("INSERT INTO products(id,department_id,sku,barcode,name,size,color,price_cents,cost_cents,wholesale_cents,wholesale_min_qty,tracks_inventory,min_stock,price_updated_at,price_updated_by_store_id,is_active,created_at,updated_at)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?17)
-                ON CONFLICT(id) DO UPDATE SET department_id=excluded.department_id,sku=excluded.sku,barcode=excluded.barcode,name=excluded.name,size=excluded.size,color=excluded.color,cost_cents=excluded.cost_cents,wholesale_min_qty=excluded.wholesale_min_qty,tracks_inventory=excluded.tracks_inventory,min_stock=excluded.min_stock,is_active=excluded.is_active,updated_at=excluded.updated_at",
-                params![id,department,p.sku,p.barcode,p.name,p.size,p.color,p.price_cents.0,p.cost_cents.0,p.wholesale_cents.0,p.wholesale_min_qty,p.tracks_inventory,p.min_stock,p.price_updated_at.to_rfc3339(),p.price_updated_by_store_id.to_string(),p.is_active,now]).map_err(|e|e.to_string())?;
+            conn.execute("INSERT INTO products(id,department_id,sku,barcode,name,label_text,size,color,price_cents,cost_cents,wholesale_cents,wholesale_min_qty,tracks_inventory,min_stock,price_updated_at,price_updated_by_store_id,is_active,created_at,updated_at)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?18)
+                ON CONFLICT(id) DO UPDATE SET department_id=excluded.department_id,sku=excluded.sku,barcode=excluded.barcode,name=excluded.name,label_text=excluded.label_text,size=excluded.size,color=excluded.color,cost_cents=excluded.cost_cents,wholesale_min_qty=excluded.wholesale_min_qty,tracks_inventory=excluded.tracks_inventory,min_stock=excluded.min_stock,is_active=excluded.is_active,updated_at=excluded.updated_at",
+                params![id,department,p.sku,p.barcode,p.name,p.label_text,p.size,p.color,p.price_cents.0,p.cost_cents.0,p.wholesale_cents.0,p.wholesale_min_qty,p.tracks_inventory,p.min_stock,p.price_updated_at.to_rfc3339(),p.price_updated_by_store_id.to_string(),p.is_active,now]).map_err(|e|e.to_string())?;
             apply_price(
                 conn,
                 &id,

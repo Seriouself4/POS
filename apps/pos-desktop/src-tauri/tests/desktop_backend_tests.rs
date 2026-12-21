@@ -12,14 +12,17 @@ use pos_core::sync::protocol::{
 use pos_desktop_lib::cashier;
 use pos_desktop_lib::commands::{
     catalog::{
-        find_product_by_barcode, list_product_store_inventories_headless, list_stores_headless,
-        query_product_stock, search_products_headless, upsert_product_headless,
+        find_product_by_barcode, generate_product_barcode_headless,
+        list_product_store_inventories_headless, list_stores_headless,
+        print_product_label_headless, query_product_stock, search_products_headless,
+        upsert_product_headless,
     },
     config::{
         decode_base64, get_store_status_headless, import_seed_database_headless,
-        import_store_credentials_headless, import_store_profile_headless, trigger_sync_headless,
-        update_printer_config_headless, update_supervisor_pin_headless,
-        update_sync_config_headless,
+        import_store_credentials_headless, import_store_profile_headless,
+        print_label_calibration_test_headless, trigger_sync_headless,
+        update_label_printer_config_headless, update_printer_config_headless,
+        update_supervisor_pin_headless, update_sync_config_headless,
     },
     corte::{close_corte_headless, get_corte_summary_headless},
     exchanges::{
@@ -43,10 +46,10 @@ use pos_desktop_lib::commands::{
     },
 };
 use pos_desktop_lib::db::{
-    active_store_id, get_setting, load_printer_config, set_setting, AppState,
-    CompleteExchangeInput, CreateSaleInput, ExchangeItemInput, ExchangePreviewInput,
-    OpenLayawayInput, PaymentInput, ProductUpsertInput, SaleItemInput, DEFAULT_STORE_ID,
-    DEFAULT_SUPERVISOR_PIN,
+    active_store_id, get_setting, load_label_printer_config, load_printer_config,
+    save_label_printer_config, set_setting, AppState, CompleteExchangeInput, CreateSaleInput,
+    ExchangeItemInput, ExchangePreviewInput, LabelPrinterConfigDto, OpenLayawayInput,
+    PaymentInput, ProductUpsertInput, SaleItemInput, DEFAULT_STORE_ID, DEFAULT_SUPERVISOR_PIN,
 };
 use pos_desktop_lib::sync_worker;
 use pos_desktop_lib::{resolve_db_path_from_env, resolve_db_path_with};
@@ -111,6 +114,7 @@ fn seed_product(state: &AppState, sku: &str, name: &str, price_cents: i64, stock
             price_cents,
             cost_cents: price_cents / 2,
             active: true,
+            label_text: None,
         },
     )
     .expect("upsert_product");
@@ -412,6 +416,7 @@ async fn test_satellite_rejects_master_inventory_and_catalog_mutations() {
             price_cents: 1000,
             cost_cents: 500,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -431,6 +436,7 @@ async fn test_satellite_rejects_master_inventory_and_catalog_mutations() {
             price_cents: 80_000,
             cost_cents: 40_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -450,6 +456,7 @@ async fn test_satellite_rejects_master_inventory_and_catalog_mutations() {
             price_cents: 85_000,
             cost_cents: 40_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -540,6 +547,7 @@ fn test_catalog_only_upsert_preserves_price_updated_at() {
             price_cents: 50_000,
             cost_cents: 25_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -715,6 +723,7 @@ fn test_upsert_product_without_sku_and_barcode_lookup() {
             price_cents: 65_000,
             cost_cents: 30_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -734,6 +743,7 @@ fn test_upsert_product_without_sku_and_barcode_lookup() {
             price_cents: 72_000,
             cost_cents: 32_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -1702,6 +1712,7 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
             price_cents: 50_000,
             cost_cents: 25_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -1718,6 +1729,7 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
             price_cents: 50_000,
             cost_cents: 25_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -1734,6 +1746,7 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
             price_cents: 20_000,
             cost_cents: 10_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -2047,6 +2060,7 @@ fn test_query_product_stock_size_color_and_stock_known() {
             price_cents: 25_000,
             cost_cents: 10_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -2063,6 +2077,7 @@ fn test_query_product_stock_size_color_and_stock_known() {
             price_cents: 30_000,
             cost_cents: 12_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -2126,6 +2141,7 @@ fn test_outbox_persists_actor_grant_version_and_hmac_auth_json() {
             price_cents: 90_000,
             cost_cents: 45_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -2209,6 +2225,7 @@ async fn test_sync_once_v2_quarantined_and_426_upgrade_required() {
             price_cents: 12_000,
             cost_cents: 5_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -2297,6 +2314,7 @@ async fn test_sync_once_v2_quarantined_and_426_upgrade_required() {
             price_cents: 18_000,
             cost_cents: 8_000,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -2351,6 +2369,7 @@ async fn test_non_uuid_legacy_outbox_event_quarantined_without_stalling_batch() 
                 price_cents: 15_000,
                 cost_cents: 6_000,
                 active: true,
+                label_text: None,
             },
         )
         .unwrap();
@@ -2444,4 +2463,412 @@ async fn test_non_uuid_legacy_outbox_event_quarantined_without_stalling_batch() 
             .sync_pending_count,
         0
     );
+}
+
+#[test]
+fn test_label_text_crud_clamping_diff_classification_and_price_update_preserves() {
+    let state = AppState::open_in_memory().unwrap();
+    let created = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("SKU-LBL-1".to_string()),
+            barcode: "750900101".to_string(),
+            name: "Playera Algodón".to_string(),
+            category: "Playeras".to_string(),
+            size: "M".to_string(),
+            color: "Blanco".to_string(),
+            price_cents: 19_900,
+            cost_cents: 8_000,
+            active: true,
+            label_text: Some("  Playera   con   texto   muy   largo  ".to_string()),
+        },
+    )
+    .unwrap();
+    let expected_clamped =
+        pos_core::epl::normalize_and_clamp_label_text("  Playera   con   texto   muy   largo  ");
+    assert_eq!(created.label_text.as_deref(), Some(expected_clamped.as_str()));
+
+    let price_only = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: Some(created.id.clone()),
+            sku: Some("SKU-LBL-1".to_string()),
+            barcode: "750900101".to_string(),
+            name: "Playera Algodón".to_string(),
+            category: "Playeras".to_string(),
+            size: "M".to_string(),
+            color: "Blanco".to_string(),
+            price_cents: 24_900,
+            cost_cents: 8_000,
+            active: true,
+            label_text: created.label_text.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(price_only.label_text, created.label_text);
+    assert_eq!(price_only.price_cents, 24_900);
+    {
+        let conn = state.conn().unwrap();
+        let event_type: String = conn
+            .query_row(
+                "SELECT event_type FROM sync_outbox ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_type, "product.price_update");
+    }
+
+    let catalog_only = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: Some(created.id.clone()),
+            sku: Some("SKU-LBL-1".to_string()),
+            barcode: "750900101".to_string(),
+            name: "Playera Algodón".to_string(),
+            category: "Playeras".to_string(),
+            size: "M".to_string(),
+            color: "Blanco".to_string(),
+            price_cents: 24_900,
+            cost_cents: 8_000,
+            active: true,
+            label_text: Some("PLAYERA CORTA".to_string()),
+        },
+    )
+    .unwrap();
+    assert_eq!(catalog_only.label_text.as_deref(), Some("PLAYERA CORTA"));
+    {
+        let conn = state.conn().unwrap();
+        let event_type: String = conn
+            .query_row(
+                "SELECT event_type FROM sync_outbox ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_type, "product.upsert");
+    }
+
+    let cleared = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: Some(created.id.clone()),
+            sku: Some("SKU-LBL-1".to_string()),
+            barcode: "750900101".to_string(),
+            name: "Playera Algodón".to_string(),
+            category: "Playeras".to_string(),
+            size: "M".to_string(),
+            color: "Blanco".to_string(),
+            price_cents: 24_900,
+            cost_cents: 8_000,
+            active: true,
+            label_text: Some("   ".to_string()),
+        },
+    )
+    .unwrap();
+    assert_eq!(cleared.label_text, None);
+    let found = find_product_by_barcode(&state.conn().unwrap(), DEFAULT_STORE_ID, "750900101")
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.label_text, None);
+}
+
+#[tokio::test]
+async fn test_label_text_roundtrip_via_sync_snapshot_and_pull() {
+    use pos_core::sync::protocol::{PullEventsResponse, ServerSyncEvent, SyncEnvelope};
+
+    let src = AppState::open_in_memory().unwrap();
+    use_wire_store(&src);
+    install_local_session(&src, &["catalog", "prices"], 1, "hmac-secret-key");
+    let prod = upsert_product_headless(
+        &src,
+        ProductUpsertInput {
+            id: None,
+            sku: Some("SKU-SYNC-LBL".to_string()),
+            barcode: "750900202".to_string(),
+            name: "Sudadera Sync".to_string(),
+            category: "Sudaderas".to_string(),
+            size: "G".to_string(),
+            color: "Azul".to_string(),
+            price_cents: 45_000,
+            cost_cents: 20_000,
+            active: true,
+            label_text: Some("SUDADERA AZUL".to_string()),
+        },
+    )
+    .unwrap();
+    let price_prod = upsert_product_headless(
+        &src,
+        ProductUpsertInput {
+            id: Some(prod.id.clone()),
+            sku: Some("SKU-SYNC-LBL".to_string()),
+            barcode: "750900202".to_string(),
+            name: "Sudadera Sync".to_string(),
+            category: "Sudaderas".to_string(),
+            size: "G".to_string(),
+            color: "Azul".to_string(),
+            price_cents: 49_900,
+            cost_cents: 20_000,
+            active: true,
+            label_text: Some("SUDADERA AZUL".to_string()),
+        },
+    )
+    .unwrap();
+    assert_eq!(price_prod.label_text.as_deref(), Some("SUDADERA AZUL"));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut pushed_envelopes: Vec<SyncEnvelope> = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_http_request(&mut stream).await;
+            let first = headers.lines().next().unwrap_or("");
+            let resp_body = if first.starts_with("POST /api/v1/sync/push") {
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let mut results = Vec::new();
+                for (i, ev) in parsed["events"].as_array().unwrap().iter().enumerate() {
+                    let env: SyncEnvelope = serde_json::from_value(ev.clone()).unwrap();
+                    results.push(PushEventResult {
+                        event_id: env.event_id,
+                        status: PushEventStatus::Accepted,
+                        server_seq: Some((i + 1) as i64),
+                        error: None,
+                    });
+                    pushed_envelopes.push(env);
+                }
+                serde_json::to_string(&PushEventsResponse {
+                    results,
+                    server_time: Utc::now(),
+                })
+                .unwrap()
+            } else {
+                r#"{"events":[],"latest_seq":2,"has_more":false}"#.to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        }
+        pushed_envelopes
+    });
+    {
+        let conn = src.conn().unwrap();
+        set_setting(&conn, "server_url", &format!("http://{addr}")).unwrap();
+        set_setting(&conn, "sync_token", "test-sync-token").unwrap();
+    }
+    let push_res = sync_worker::sync_once(&src).await.unwrap();
+    assert!(push_res.error.is_none(), "{:?}", push_res.error);
+    let pushed = server.await.unwrap();
+    assert_eq!(pushed.len(), 2);
+
+    let dst = AppState::open_in_memory().unwrap();
+    use_wire_store(&dst);
+    let pull_events: Vec<ServerSyncEvent> = pushed
+        .into_iter()
+        .enumerate()
+        .map(|(i, env)| ServerSyncEvent {
+            server_seq: (i + 1) as i64,
+            envelope: env,
+            received_at: Utc::now(),
+        })
+        .collect();
+    let pull_payload = serde_json::to_string(&PullEventsResponse {
+        events: pull_events,
+        latest_seq: 2,
+        has_more: false,
+    })
+    .unwrap();
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let server2 = tokio::spawn(async move {
+        let (mut stream, _) = listener2.accept().await.unwrap();
+        let _ = read_http_request(&mut stream).await;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pull_payload}",
+            pull_payload.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    });
+    {
+        let conn = dst.conn().unwrap();
+        set_setting(&conn, "server_url", &format!("http://{addr2}")).unwrap();
+        set_setting(&conn, "sync_token", "test-sync-token").unwrap();
+    }
+    let pull_res = sync_worker::sync_once(&dst).await.unwrap();
+    server2.await.unwrap();
+    assert!(pull_res.error.is_none(), "{:?}", pull_res.error);
+    assert_eq!(pull_res.pulled, 2);
+
+    let pulled = find_product_by_barcode(&dst.conn().unwrap(), DEFAULT_STORE_ID, "750900202")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pulled.label_text.as_deref(), Some("SUDADERA AZUL"));
+    assert_eq!(pulled.price_cents, 49_900);
+}
+
+#[test]
+fn test_generate_product_barcode_headless_unique_and_collision_safe() {
+    let state = AppState::open_in_memory().unwrap();
+    let first = generate_product_barcode_headless(&state, Some("38".to_string())).unwrap();
+    assert_eq!(first.symbology, "upc_e");
+    assert!(pos_core::epl::barcode::is_valid_upce(&first.barcode));
+
+    // Exact collision
+    upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: None,
+            barcode: first.barcode.clone(),
+            name: "Exacto".to_string(),
+            category: "General".to_string(),
+            size: "38".to_string(),
+            color: "Negro".to_string(),
+            price_cents: 10_000,
+            cost_cents: 5_000,
+            active: true,
+            label_text: None,
+        },
+    )
+    .unwrap();
+    let second = generate_product_barcode_headless(&state, Some("38".to_string())).unwrap();
+    assert_ne!(second.barcode, first.barcode);
+    assert!(pos_core::epl::barcode::is_valid_upce(&second.barcode));
+
+    // Normalized (leading-zero stripped) collision
+    let normalized = pos_core::epl::barcode::normalize_barcode_key(&second.barcode);
+    upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: None,
+            barcode: normalized,
+            name: "Normalizado".to_string(),
+            category: "General".to_string(),
+            size: "38".to_string(),
+            color: "Negro".to_string(),
+            price_cents: 10_000,
+            cost_cents: 5_000,
+            active: true,
+            label_text: None,
+        },
+    )
+    .unwrap();
+    let third = generate_product_barcode_headless(&state, Some("38".to_string())).unwrap();
+    assert_ne!(third.barcode, first.barcode);
+    assert_ne!(third.barcode, second.barcode);
+    assert!(pos_core::epl::barcode::is_valid_upce(&third.barcode));
+}
+
+#[tokio::test]
+async fn test_print_product_label_headless_validation_grant_and_sink_isolation() {
+    let state = AppState::open_in_memory().unwrap();
+    let generated = generate_product_barcode_headless(&state, Some("32".to_string())).unwrap();
+    let prod = upsert_product_headless(
+        &state,
+        ProductUpsertInput {
+            id: None,
+            sku: None,
+            barcode: generated.barcode.clone(),
+            name: "Pantalón Stretch".to_string(),
+            category: "Pantalones".to_string(),
+            size: "32".to_string(),
+            color: "Negro".to_string(),
+            price_cents: 39_900,
+            cost_cents: 15_000,
+            active: true,
+            label_text: Some("PANT STRETCH 32".to_string()),
+        },
+    )
+    .unwrap();
+
+    // Grant check: products_read allowed, catalog alone denied
+    let (_id, nonce) = install_local_session(&state, &["products_read"], 1, "evt-tok");
+    assert!(cashier::authorize(&state, &nonce, "products_read").await.is_ok());
+    assert!(cashier::authorize(&state, &nonce, "printer").await.is_err());
+
+    // Copies bounds rejected
+    assert!(print_product_label_headless(&state, prod.id.clone(), 0).is_err());
+    assert!(print_product_label_headless(&state, prod.id.clone(), 101).is_err());
+    assert!(state.mock_label_printer.recorded_jobs().is_empty());
+
+    let res = print_product_label_headless(&state, prod.id, 3).unwrap();
+    assert_eq!(res.copies, 3);
+    assert_eq!(res.symbology, "upc_e");
+    assert_eq!(res.effective_label_text, "PANT STRETCH 32");
+    assert_eq!(state.mock_label_printer.recorded_jobs().len(), 1);
+    let epl = String::from_utf8_lossy(&state.mock_label_printer.last_job().unwrap()).to_string();
+    assert!(epl.contains("N\n"));
+    assert!(epl.contains("P3\n"));
+    assert!(epl.contains("PANT STRETCH 32"));
+    assert!(state.mock_printer.recorded_jobs().is_empty());
+}
+
+#[tokio::test]
+async fn test_label_printer_config_persistence_clamping_and_printer_grant() {
+    let state = AppState::open_in_memory().unwrap();
+    {
+        let conn = state.conn().unwrap();
+        let saved = save_label_printer_config(
+            &conn,
+            &LabelPrinterConfigDto {
+                label_printer_name: "   ".to_string(),
+                width_dots: 50,
+                height_dots: 9999,
+                gap_dots: 500,
+                x_offset_dots: -500,
+                y_offset_dots: 500,
+                rotation: 9,
+                darkness: 99,
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.label_printer_name, "MOCK");
+        assert_eq!(saved.config.width_dots, 200);
+        assert_eq!(saved.config.height_dots, 800);
+        assert_eq!(saved.config.gap_dots, 100);
+        assert_eq!(saved.config.x_offset_dots, -100);
+        assert_eq!(saved.config.y_offset_dots, 100);
+        assert_eq!(saved.config.rotation, 3);
+        assert_eq!(saved.config.darkness, 15);
+        let reloaded = load_label_printer_config(&conn).unwrap();
+        assert_eq!(reloaded.config.width_dots, 200);
+        assert_eq!(reloaded.config.darkness, 15);
+    }
+
+    // "printer" grant required
+    let (_id, no_printer_nonce) = install_local_session(&state, &["products_read"], 1, "tok-1");
+    assert!(cashier::authorize(&state, &no_printer_nonce, "printer").await.is_err());
+
+    let (_id2, printer_nonce) = install_local_session(&state, &["printer"], 1, "tok-2");
+    assert!(cashier::authorize(&state, &printer_nonce, "printer").await.is_ok());
+
+    let status = update_label_printer_config_headless(
+        &state,
+        LabelPrinterConfigDto {
+            label_printer_name: "Zebra-LP2824".to_string(),
+            width_dots: 320,
+            height_dots: 240,
+            gap_dots: 24,
+            x_offset_dots: 4,
+            y_offset_dots: -6,
+            rotation: 1,
+            darkness: 8,
+        },
+    )
+    .unwrap();
+    assert_eq!(status.label_printer.label_printer_name, "Zebra-LP2824");
+    assert_eq!(status.label_printer.width_dots, 320);
+    assert_eq!(status.label_printer.height_dots, 240);
+    assert_eq!(status.label_printer.x_offset_dots, 4);
+    assert_eq!(status.label_printer.y_offset_dots, -6);
+
+    print_label_calibration_test_headless(&state).unwrap();
+    assert_eq!(state.mock_label_printer.recorded_jobs().len(), 1);
+    let cal = String::from_utf8_lossy(&state.mock_label_printer.last_job().unwrap()).to_string();
+    assert!(cal.contains("P1\n"));
+    assert!(state.mock_printer.recorded_jobs().is_empty());
 }

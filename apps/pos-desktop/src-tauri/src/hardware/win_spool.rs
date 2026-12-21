@@ -7,13 +7,19 @@ use pos_core::escpos::{EscPosError, PrinterSink};
 #[cfg(windows)]
 pub struct WinSpoolSink {
     printer_name: String,
+    doc_name: String,
 }
 
 #[cfg(windows)]
 impl WinSpoolSink {
     pub fn new(printer_name: impl Into<String>) -> Self {
+        Self::with_doc_name(printer_name, "POS Receipt")
+    }
+
+    pub fn with_doc_name(printer_name: impl Into<String>, doc_name: impl Into<String>) -> Self {
         Self {
             printer_name: printer_name.into(),
+            doc_name: doc_name.into(),
         }
     }
 }
@@ -43,7 +49,7 @@ impl PrinterSink for WinSpoolSink {
             )));
         }
 
-        let mut doc_name: Vec<u16> = OsStr::new("POS Receipt")
+        let mut doc_name: Vec<u16> = OsStr::new(&self.doc_name)
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
@@ -104,13 +110,19 @@ impl PrinterSink for WinSpoolSink {
 #[cfg(not(windows))]
 pub struct WinSpoolSink {
     printer_name: String,
+    doc_name: String,
 }
 
 #[cfg(not(windows))]
 impl WinSpoolSink {
     pub fn new(printer_name: impl Into<String>) -> Self {
+        Self::with_doc_name(printer_name, "POS Receipt")
+    }
+
+    pub fn with_doc_name(printer_name: impl Into<String>, doc_name: impl Into<String>) -> Self {
         Self {
             printer_name: printer_name.into(),
+            doc_name: doc_name.into(),
         }
     }
 }
@@ -119,8 +131,8 @@ impl WinSpoolSink {
 impl PrinterSink for WinSpoolSink {
     fn send(&mut self, _bytes: &[u8]) -> Result<(), EscPosError> {
         Err(EscPosError::SinkError(format!(
-            "WinSpool is only supported on Windows (printer '{}')",
-            self.printer_name
+            "WinSpool is only supported on Windows (printer '{}', doc '{}')",
+            self.printer_name, self.doc_name
         )))
     }
 }

@@ -1,11 +1,22 @@
+use std::collections::HashSet;
+
 use chrono::Utc;
+use pos_core::epl::barcode::{
+    classify_symbology, generate_next_upce, normalize_barcode_key, LabelSymbology,
+};
+use pos_core::epl::{
+    effective_label_text, format_label_price, normalize_and_clamp_label_text, render_label_epl,
+    LabelData,
+};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::db::{
-    active_store_id, enqueue_outbox, ensure_default_department, AppState, ProductStockDto,
-    ProductStoreStockDto, ProductUpsertInput, StoreDto,
+    active_store_id, enqueue_outbox, ensure_default_department, load_label_printer_config,
+    AppState, ProductStockDto, ProductStoreStockDto, ProductUpsertInput, StoreDto,
 };
+use crate::hardware::dispatch_label_bytes;
 
 const DENIED: &str = "Sesión vencida o sin permiso. Inicia sesión de nuevo.";
 
@@ -53,7 +64,8 @@ const PRODUCT_STOCK_SELECT: &str = "SELECT
           AND l.store_id = ?1
           AND l.status = 'open'
     ), 0) AS apartados_qty,
-    CASE WHEN si.quantity IS NOT NULL THEN 1 ELSE 0 END AS stock_known
+    CASE WHEN si.quantity IS NOT NULL THEN 1 ELSE 0 END AS stock_known,
+    p.label_text
  FROM products p
  LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
  LEFT JOIN store_inventory si ON si.product_id = p.id AND si.store_id = ?1";
@@ -75,6 +87,7 @@ fn map_product_stock_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProductStock
         stock_qty: r.get(10)?,
         apartados_qty: r.get(11)?,
         stock_known: stock_known_int != 0,
+        label_text: r.get(13)?,
     })
 }
 
@@ -307,6 +320,7 @@ struct ExistingProductRow {
     sku: String,
     barcode: String,
     name: String,
+    label_text: Option<String>,
     category: String,
     size: String,
     color: String,
@@ -334,7 +348,8 @@ fn find_existing_product(
         p.cost_cents,
         p.is_active,
         COALESCE(p.price_updated_at, ''),
-        COALESCE(p.price_updated_by_store_id, '')
+        COALESCE(p.price_updated_by_store_id, ''),
+        p.label_text
      FROM products p
      LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL";
 
@@ -345,6 +360,7 @@ fn find_existing_product(
             sku: r.get(1)?,
             barcode: r.get(2)?,
             name: r.get(3)?,
+            label_text: r.get(12)?,
             category: r.get(4)?,
             size: r.get(5)?,
             color: r.get(6)?,
@@ -399,6 +415,7 @@ struct NormalizedProductInput {
     sku: String,
     barcode: String,
     name: String,
+    label_text: Option<String>,
     category: String,
     size: String,
     color: String,
@@ -430,6 +447,11 @@ fn normalize_product_input(input: ProductUpsertInput) -> Result<NormalizedProduc
     } else {
         input.category.trim().to_string()
     };
+    let label_text = input
+        .label_text
+        .as_deref()
+        .map(normalize_and_clamp_label_text)
+        .filter(|s| !s.is_empty());
     let clean_id = input
         .id
         .as_deref()
@@ -441,6 +463,7 @@ fn normalize_product_input(input: ProductUpsertInput) -> Result<NormalizedProduc
         sku,
         barcode,
         name,
+        label_text,
         category,
         size,
         color,
@@ -468,6 +491,7 @@ fn classify_upsert(
     let metadata_changed = existing.sku.trim() != norm.sku
         || existing.barcode.trim() != norm.barcode
         || existing.name.trim() != norm.name
+        || existing.label_text.as_deref() != norm.label_text.as_deref()
         || existing.category.trim() != norm.category
         || existing.size.trim() != norm.size
         || existing.color.trim() != norm.color
@@ -584,16 +608,17 @@ fn upsert_product_with_account(
     let is_active_int: i64 = if norm.active { 1 } else { 0 };
     tx.execute(
         "INSERT INTO products (
-            id, department_id, sku, barcode, name, size, color,
+            id, department_id, sku, barcode, name, label_text, size, color,
             price_cents, cost_cents, price_updated_at, price_updated_by_store_id,
             is_active, created_at, updated_at
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
          ON CONFLICT(id) DO UPDATE SET
            department_id = excluded.department_id,
            sku = excluded.sku,
            barcode = excluded.barcode,
            name = excluded.name,
+           label_text = excluded.label_text,
            size = excluded.size,
            color = excluded.color,
            price_cents = excluded.price_cents,
@@ -608,6 +633,7 @@ fn upsert_product_with_account(
             norm.sku,
             norm.barcode,
             norm.name,
+            norm.label_text,
             norm.size,
             norm.color,
             norm.price_cents,
@@ -640,6 +666,7 @@ fn upsert_product_with_account(
         "sku": norm.sku,
         "barcode": norm.barcode,
         "name": norm.name,
+        "labelText": norm.label_text,
         "category": norm.category,
         "size": norm.size,
         "color": norm.color,
@@ -743,6 +770,136 @@ pub async fn upsert_product(
     upsert_product_with_account(&state, norm, Some(&account))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedBarcodeDto {
+    pub barcode: String,
+    pub symbology: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintLabelResultDto {
+    pub copies: u16,
+    pub symbology: String,
+    pub printer_name: String,
+    pub effective_label_text: String,
+    pub formatted_price: String,
+}
+
+pub fn generate_product_barcode_headless(
+    state: &AppState,
+    size: Option<String>,
+) -> Result<GeneratedBarcodeDto, String> {
+    let conn = state.conn()?;
+    let mut exact = HashSet::new();
+    let mut normalized = HashSet::new();
+    let mut stmt = conn
+        .prepare("SELECT barcode FROM products")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let raw = row.map_err(|e| e.to_string())?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            exact.insert(trimmed.to_string());
+            let key = normalize_barcode_key(trimmed);
+            if !key.is_empty() {
+                normalized.insert(key);
+            }
+        }
+    }
+    let barcode = generate_next_upce(size.as_deref(), |upce, key| {
+        let upce_norm = normalize_barcode_key(upce);
+        let key_norm = normalize_barcode_key(key);
+        Ok(exact.contains(upce)
+            || exact.contains(key)
+            || normalized.contains(&upce_norm)
+            || normalized.contains(&key_norm))
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(GeneratedBarcodeDto {
+        barcode,
+        symbology: "upc_e".to_string(),
+    })
+}
+
+pub fn print_product_label_headless(
+    state: &AppState,
+    product_id: String,
+    copies: u16,
+) -> Result<PrintLabelResultDto, String> {
+    if !(1..=100).contains(&copies) {
+        return Err("La cantidad de etiquetas debe ser entre 1 y 100.".to_string());
+    }
+    let (data, cfg) = {
+        let conn = state.conn()?;
+        let row: (String, String, Option<String>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT barcode, name, label_text, size, price_cents FROM products WHERE id = ?1 LIMIT 1",
+                params![product_id.trim()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Producto no encontrado.".to_string())?;
+        let cfg = load_label_printer_config(&conn)?;
+        (
+            LabelData {
+                barcode: row.0,
+                product_name: row.1,
+                label_text: row.2,
+                size: row.3,
+                price_cents: row.4,
+            },
+            cfg,
+        )
+    };
+    let symbology = match classify_symbology(&data.barcode).map_err(|e| e.to_string())? {
+        LabelSymbology::UpcE => "upc_e",
+        LabelSymbology::Code128 => "code128",
+    };
+    let bytes = render_label_epl(&data, &cfg.config, copies).map_err(|e| e.to_string())?;
+    dispatch_label_bytes(&cfg, &state.mock_label_printer, &bytes)?;
+    let effective = effective_label_text(
+        data.label_text.as_deref(),
+        &data.product_name,
+        data.size.as_deref(),
+    );
+    Ok(PrintLabelResultDto {
+        copies,
+        symbology: symbology.to_string(),
+        printer_name: cfg.label_printer_name,
+        effective_label_text: effective,
+        formatted_price: format_label_price(data.price_cents),
+    })
+}
+
+#[tauri::command]
+pub async fn generate_product_barcode(
+    state: tauri::State<'_, AppState>,
+    size: Option<String>,
+    cashier_nonce: Option<String>,
+) -> Result<GeneratedBarcodeDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "catalog").await?;
+    generate_product_barcode_headless(&state, size)
+}
+
+#[tauri::command]
+pub async fn print_product_label(
+    state: tauri::State<'_, AppState>,
+    product_id: String,
+    copies: u16,
+    cashier_nonce: Option<String>,
+) -> Result<PrintLabelResultDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "products_read").await?;
+    print_product_label_headless(&state, product_id, copies)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,6 +920,7 @@ mod tests {
                 price_cents: 10_000,
                 cost_cents: 5_000,
                 active: true,
+                label_text: None,
             },
         )
         .expect("upsert_product_headless")

@@ -744,15 +744,16 @@ async fn project_product_upserted(
     };
     sqlx::query(
         "INSERT INTO products (
-            id, barcode, sku, name, department_id, group_id, size, color,
+            id, barcode, sku, name, label_text, department_id, group_id, size, color,
             cost_cents, price_cents, wholesale_cents, wholesale_min_qty,
             tracks_inventory, min_stock, price_updated_at, price_updated_by_store_id, is_active
          )
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
          ON CONFLICT (id) DO UPDATE SET
             barcode = EXCLUDED.barcode,
             sku = EXCLUDED.sku,
             name = EXCLUDED.name,
+            label_text = EXCLUDED.label_text,
             department_id = EXCLUDED.department_id,
             group_id = EXCLUDED.group_id,
             size = EXCLUDED.size,
@@ -772,6 +773,7 @@ async fn project_product_upserted(
     .bind(&p.barcode)
     .bind(&p.sku)
     .bind(&p.name)
+    .bind(&p.label_text)
     .bind(department)
     .bind(p.group_id)
     .bind(&p.size)

@@ -3,13 +3,15 @@ import { getTextScale, setTextScale, textScales } from '../lib/textScale';
 import React, { useEffect, useState } from 'react';
 import {
   importStoreCredentials,
+  printLabelCalibrationTest,
   triggerSync,
+  updateLabelPrinterConfig,
   updatePrinterConfig,
   updateSupervisorPin,
   updateSyncConfig,
 } from '../lib/ipc';
 import { useCan } from '../lib/session';
-import type { StoreStatusDto } from '../types/pos';
+import type { LabelPrinterConfigDto, StoreStatusDto } from '../types/pos';
 
 interface ConfigViewProps {
   storeStatus: StoreStatusDto;
@@ -57,12 +59,49 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
   );
   const [savingPrinter, setSavingPrinter] = useState(false);
 
+  const [labelPrinterName, setLabelPrinterName] = useState(
+    storeStatus.labelPrinter?.labelPrinterName ?? '',
+  );
+  const [labelWidthDots, setLabelWidthDots] = useState(
+    String(storeStatus.labelPrinter?.widthDots ?? 400),
+  );
+  const [labelHeightDots, setLabelHeightDots] = useState(
+    String(storeStatus.labelPrinter?.heightDots ?? 200),
+  );
+  const [labelGapDots, setLabelGapDots] = useState(
+    String(storeStatus.labelPrinter?.gapDots ?? 24),
+  );
+  const [labelXOffsetDots, setLabelXOffsetDots] = useState(
+    String(storeStatus.labelPrinter?.xOffsetDots ?? 0),
+  );
+  const [labelYOffsetDots, setLabelYOffsetDots] = useState(
+    String(storeStatus.labelPrinter?.yOffsetDots ?? 0),
+  );
+  const [labelRotation, setLabelRotation] = useState(
+    String(storeStatus.labelPrinter?.rotation ?? 0),
+  );
+  const [labelDarkness, setLabelDarkness] = useState(
+    String(storeStatus.labelPrinter?.darkness ?? 8),
+  );
+  const [savingLabelPrinter, setSavingLabelPrinter] = useState(false);
+  const [testingLabelPrinter, setTestingLabelPrinter] = useState(false);
+
   const [syncing, setSyncing] = useState(false);
 
   useEffect(() => {
     setPrinterName(storeStatus.printerName ?? '');
     setCashDrawerEnabled(storeStatus.cashDrawerEnabled);
     setServerUrl(storeStatus.serverUrl ?? '');
+    if (storeStatus.labelPrinter) {
+      setLabelPrinterName(storeStatus.labelPrinter.labelPrinterName ?? '');
+      setLabelWidthDots(String(storeStatus.labelPrinter.widthDots));
+      setLabelHeightDots(String(storeStatus.labelPrinter.heightDots));
+      setLabelGapDots(String(storeStatus.labelPrinter.gapDots));
+      setLabelXOffsetDots(String(storeStatus.labelPrinter.xOffsetDots));
+      setLabelYOffsetDots(String(storeStatus.labelPrinter.yOffsetDots));
+      setLabelRotation(String(storeStatus.labelPrinter.rotation));
+      setLabelDarkness(String(storeStatus.labelPrinter.darkness));
+    }
   }, [storeStatus]);
 
   async function handleCredentialsSelected(
@@ -165,6 +204,60 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
       );
     } finally {
       setSavingPrinter(false);
+    }
+  }
+
+  async function handleSaveLabelPrinter(e: React.FormEvent) {
+    e.preventDefault();
+    if (!canPrinter) return;
+    setSavingLabelPrinter(true);
+    try {
+      const toInt = (raw: string, fallback: number) => {
+        const parsed = parseInt(raw, 10);
+        return Number.isFinite(parsed) ? parsed : fallback;
+      };
+      const rotationVal = Math.min(3, Math.max(0, toInt(labelRotation, 0)));
+      const darknessVal = Math.min(15, Math.max(0, toInt(labelDarkness, 8)));
+      const config: LabelPrinterConfigDto = {
+        labelPrinterName: labelPrinterName.trim(),
+        widthDots: Math.max(1, toInt(labelWidthDots, 400)),
+        heightDots: Math.max(1, toInt(labelHeightDots, 200)),
+        gapDots: Math.max(0, toInt(labelGapDots, 24)),
+        xOffsetDots: toInt(labelXOffsetDots, 0),
+        yOffsetDots: toInt(labelYOffsetDots, 0),
+        rotation: rotationVal,
+        darkness: darknessVal,
+      };
+      const updated = await updateLabelPrinterConfig({ config });
+      onStatusUpdated(updated);
+      onNotify('Configuración de impresora de etiquetas guardada.');
+    } catch (err) {
+      onNotify(
+        err instanceof Error
+          ? err.message
+          : 'Error guardando impresora de etiquetas',
+        true,
+      );
+    } finally {
+      setSavingLabelPrinter(false);
+    }
+  }
+
+  async function handleTestLabelPrinter() {
+    if (!canPrinter) return;
+    setTestingLabelPrinter(true);
+    try {
+      await printLabelCalibrationTest();
+      onNotify('Etiqueta de prueba de calibración enviada.');
+    } catch (err) {
+      onNotify(
+        err instanceof Error
+          ? err.message
+          : 'Error enviando prueba de calibración',
+        true,
+      );
+    } finally {
+      setTestingLabelPrinter(false);
     }
   }
 
@@ -368,7 +461,8 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
         </div>
 
         </>}
-        {canPrinter && <div className="panel">
+        {canPrinter && <>
+        <div className="panel">
           <div className="panel-header">
             <h2>Impresora Térmica y Cajón de Dinero</h2>
           </div>
@@ -418,7 +512,137 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               </button>
             </div>
           </form>
-        </div>}
+        </div>
+
+        <div className="panel">
+          <div className="panel-header">
+            <h2>Impresora de etiquetas (50×25 mm)</h2>
+          </div>
+
+          <form
+            onSubmit={handleSaveLabelPrinter}
+            style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+          >
+            <div className="field">
+              <label htmlFor="cfg-label-printer-name">
+                Nombre de impresora de etiquetas
+              </label>
+              <input
+                id="cfg-label-printer-name"
+                type="text"
+                value={labelPrinterName}
+                onChange={(e) => setLabelPrinterName(e.target.value)}
+                placeholder="Ej. ZEBRA-LP2824"
+              />
+            </div>
+
+            <div className="grid-3">
+              <div className="field">
+                <label htmlFor="cfg-label-width-dots">Ancho (puntos)</label>
+                <input
+                  id="cfg-label-width-dots"
+                  type="number"
+                  min={1}
+                  value={labelWidthDots}
+                  onChange={(e) => setLabelWidthDots(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="cfg-label-height-dots">Alto (puntos)</label>
+                <input
+                  id="cfg-label-height-dots"
+                  type="number"
+                  min={1}
+                  value={labelHeightDots}
+                  onChange={(e) => setLabelHeightDots(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="cfg-label-gap-dots">Separación (puntos)</label>
+                <input
+                  id="cfg-label-gap-dots"
+                  type="number"
+                  min={0}
+                  value={labelGapDots}
+                  onChange={(e) => setLabelGapDots(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="cfg-label-x-offset">
+                  Desplazamiento X (puntos)
+                </label>
+                <input
+                  id="cfg-label-x-offset"
+                  type="number"
+                  value={labelXOffsetDots}
+                  onChange={(e) => setLabelXOffsetDots(e.target.value)}
+                />
+              </div>
+              <div className="field">
+                <label htmlFor="cfg-label-y-offset">
+                  Desplazamiento Y (puntos)
+                </label>
+                <input
+                  id="cfg-label-y-offset"
+                  type="number"
+                  value={labelYOffsetDots}
+                  onChange={(e) => setLabelYOffsetDots(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="field">
+                <label htmlFor="cfg-label-rotation">Rotación</label>
+                <select
+                  id="cfg-label-rotation"
+                  value={labelRotation}
+                  onChange={(e) => setLabelRotation(e.target.value)}
+                >
+                  <option value="0">0°</option>
+                  <option value="1">90°</option>
+                  <option value="2">180°</option>
+                  <option value="3">270°</option>
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="cfg-label-darkness">Densidad (0–15)</label>
+                <input
+                  id="cfg-label-darkness"
+                  type="number"
+                  min={0}
+                  max={15}
+                  value={labelDarkness}
+                  onChange={(e) => setLabelDarkness(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="row">
+              <button
+                type="submit"
+                className="btn btn-success"
+                disabled={savingLabelPrinter}
+              >
+                {savingLabelPrinter
+                  ? 'Guardando...'
+                  : 'Guardar impresora de etiquetas'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handleTestLabelPrinter()}
+                disabled={testingLabelPrinter}
+              >
+                {testingLabelPrinter ? 'Enviando...' : 'Probar calibración'}
+              </button>
+            </div>
+          </form>
+        </div>
+        </>}
       </div>
     </div>
   );

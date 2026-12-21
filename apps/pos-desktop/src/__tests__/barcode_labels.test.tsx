@@ -1,0 +1,394 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { CatalogView } from '../components/CatalogView';
+import { ConfigView } from '../components/ConfigView';
+import { BarcodeLabelPreview } from '../components/BarcodeLabelPreview';
+import {
+  buildBarcodeLabelLayout,
+  classifySymbology,
+  computeUpceCheckDigit,
+  effectiveLabelText,
+  encodeCode128AutoBars,
+  expandUpceToUpca,
+  formatLabelPrice,
+  isValidUpce,
+  MAX_LABEL_TEXT_CHARS,
+} from '../lib/barcodeSvg';
+import * as ipc from '../lib/ipc';
+import { Grant, Grants, labels } from '../lib/session';
+import type { ProductStockDto, StoreStatusDto } from '../types/pos';
+
+vi.mock('../lib/ipc', () => ({
+  getStoreStatus: vi.fn(),
+  listStores: vi.fn(),
+  importStoreProfile: vi.fn(),
+  importSeedDatabase: vi.fn(),
+  importStoreCredentials: vi.fn(),
+  updateSyncConfig: vi.fn(),
+  updateSupervisorPin: vi.fn(),
+  triggerSync: vi.fn(),
+  updatePrinterConfig: vi.fn(),
+  generateProductBarcode: vi.fn(),
+  printProductLabel: vi.fn(),
+  updateLabelPrinterConfig: vi.fn(),
+  printLabelCalibrationTest: vi.fn(),
+  searchProducts: vi.fn(),
+  upsertProduct: vi.fn(),
+  listInventory: vi.fn(),
+  listProductStoreInventories: vi.fn(),
+  adjustInventory: vi.fn(),
+  quickAddZeroStock: vi.fn(),
+  createSale: vi.fn(),
+  listSalesHistory: vi.fn(),
+  getSaleDetail: vi.fn(),
+  reprintLastReceipt: vi.fn(),
+  verifyExchangePin: vi.fn(),
+  previewExchange: vi.fn(),
+  completeExchange: vi.fn(),
+  listClients: vi.fn(),
+  createClient: vi.fn(),
+  listActiveLayaways: vi.fn(),
+  getOverdue60dLayaways: vi.fn(),
+  openLayaway: vi.fn(),
+  recordLayawayPayment: vi.fn(),
+  cancelLayaway: vi.fn(),
+  getCorteSummary: vi.fn(),
+  closeCorte: vi.fn(),
+  getSalesReport: vi.fn(),
+  getRestockQueue: vi.fn(),
+  resetRestockQueue: vi.fn(),
+  getRestockPreferences: vi.fn(),
+  setRestockPinnedStore: vi.fn(),
+  exportSalesReportCsv: vi.fn(),
+  listPendingConflicts: vi.fn(),
+  resolveConflict: vi.fn(),
+}));
+
+const mockedIpc = vi.mocked(ipc);
+const ALL_GRANTS = Object.keys(labels) as Grant[];
+
+const STORE_STATUS: StoreStatusDto = {
+  storeId: 'suc-master',
+  storeName: 'Matriz Centro',
+  role: 'master',
+  serverUrl: 'http://192.168.1.10:8080',
+  syncPendingCount: 0,
+  lastSyncAt: '2026-12-14T00:00:00Z',
+  lastSyncError: null,
+  printerName: 'EPSON-TM',
+  cashDrawerEnabled: true,
+  hasSyncToken: true,
+  labelPrinter: {
+    labelPrinterName: 'ZEBRA-LP2824',
+    widthDots: 400,
+    heightDots: 200,
+    gapDots: 24,
+    xOffsetDots: 4,
+    yOffsetDots: 2,
+    rotation: 0,
+    darkness: 9,
+  },
+};
+
+const SAVED_PRODUCT: ProductStockDto = {
+  id: 'prod-1',
+  sku: '00285360',
+  barcode: '00285360',
+  name: 'Camisa Oxford Azul',
+  labelText: 'CAMISA OXFORD M',
+  category: 'Camisas',
+  size: 'M',
+  color: 'Azul',
+  priceCents: 49900,
+  costCents: 25000,
+  active: true,
+  stockQty: 12,
+  apartadosQty: 1,
+};
+
+describe('barcodeSvg helpers and layouts', () => {
+  it('validates and expands canonical UPC-E codes', () => {
+    expect(isValidUpce('00285360')).toBe(true);
+    expect(isValidUpce('02884200')).toBe(true);
+    expect(isValidUpce('01000328')).toBe(true);
+    expect(computeUpceCheckDigit('0028536')).toBe('0');
+    expect(computeUpceCheckDigit('0288420')).toBe('0');
+    expect(computeUpceCheckDigit('0100032')).toBe('8');
+    expect(expandUpceToUpca('00285360')).toHaveLength(12);
+    expect(classifySymbology('00285360')).toBe('upc_e');
+    expect(classifySymbology('AS070601')).toBe('code128');
+  });
+
+  it('encodes AS070601 with 101 modules, narrow 3, and bx 48', () => {
+    const encoded = encodeCode128AutoBars('AS070601');
+    expect(encoded).not.toBeNull();
+    expect(encoded?.modules).toBe(101);
+    expect(encoded?.narrow).toBe(3);
+
+    const layout = buildBarcodeLabelLayout({
+      barcode: 'AS070601',
+      name: 'Blusa Casual',
+      size: 'M',
+      priceCents: 35000,
+    });
+    expect(layout.symbology).toBe('code128');
+    expect(layout.bars.moduleWidth).toBe(3);
+    expect(layout.bars.x).toBe(48);
+  });
+
+  it('renders A1 and A2 layouts without PRECIO label or inverted price box', () => {
+    const upceLayout = buildBarcodeLabelLayout({
+      barcode: '00285360',
+      name: 'Camisa Oxford',
+      size: 'M',
+      priceCents: 49900,
+    });
+    expect(upceLayout.price.text).toBe('$499');
+    expect(upceLayout.price.text).not.toMatch(/PRECIO/i);
+    expect(upceLayout.desc.text).not.toMatch(/PRECIO/i);
+    expect(upceLayout.hairline).not.toBeNull();
+
+    const code128Layout = buildBarcodeLabelLayout({
+      barcode: 'AS070601',
+      name: 'Pantalon Mezclilla',
+      size: '32',
+      priceCents: 69950,
+    });
+    expect(code128Layout.price.text).toBe('$699.50');
+    expect(code128Layout.hairline).toBeNull();
+
+    const { container } = render(
+      <BarcodeLabelPreview
+        barcode="00285360"
+        name="Camisa Oxford"
+        size="M"
+        priceCents={49900}
+      />,
+    );
+    const svg = container.querySelector('svg');
+    expect(svg).not.toBeNull();
+    expect(svg?.textContent).not.toMatch(/PRECIO/i);
+    const rects = Array.from(container.querySelectorAll('rect'));
+    const invertedPriceRect = rects.find(
+      (r) =>
+        r.getAttribute('fill') === '#000000' &&
+        Number(r.getAttribute('y')) >= 40 &&
+        Number(r.getAttribute('height')) >= 40 &&
+        Number(r.getAttribute('x')) >= 240,
+    );
+    expect(invertedPriceRect).toBeUndefined();
+  });
+
+  it('formats label prices cleanly', () => {
+    expect(formatLabelPrice(49900)).toBe('$499');
+    expect(formatLabelPrice(125000)).toBe('$1,250');
+    expect(formatLabelPrice(49950)).toBe('$499.50');
+    expect(formatLabelPrice(1905)).toBe('$19.05');
+  });
+
+  it('derives effectiveLabelText with fallback, size suffix, and clamping', () => {
+    expect(
+      effectiveLabelText({
+        labelText: '  Etiqueta Propia  ',
+        name: 'Camisa Larga',
+        size: 'XL',
+      }),
+    ).toBe('Etiqueta Propia');
+
+    expect(
+      effectiveLabelText({
+        labelText: null,
+        name: 'Camisa Oxford',
+        size: 'M',
+      }),
+    ).toBe('CAMISA OXFORD M');
+
+    const longText = effectiveLabelText({
+      labelText: '',
+      name: 'Camisa Muy Larga Con Descripcion Extensa',
+      size: 'XL',
+    });
+    expect(longText.length).toBeLessThanOrEqual(MAX_LABEL_TEXT_CHARS);
+    expect(longText.endsWith(' XL')).toBe(true);
+  });
+});
+
+describe('CatalogView label panel', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockedIpc.searchProducts.mockResolvedValue([SAVED_PRODUCT]);
+    mockedIpc.listProductStoreInventories.mockResolvedValue([]);
+    mockedIpc.generateProductBarcode.mockResolvedValue({
+      barcode: '02884200',
+      symbology: 'upc_e',
+    });
+    mockedIpc.printProductLabel.mockResolvedValue({
+      copies: 3,
+      symbology: 'upc_e',
+      printerName: 'ZEBRA-LP2824',
+      effectiveLabelText: 'CAMISA OXFORD M',
+      formattedPrice: '$499',
+    });
+  });
+
+  it('supports generating barcode, editing labelText counter, printing saved product, and keeps #prod-sku absent', async () => {
+    const onNotify = vi.fn();
+    const { container } = render(
+      <Grants.Provider value={ALL_GRANTS}>
+        <CatalogView storeStatus={STORE_STATUS} onNotify={onNotify} />
+      </Grants.Provider>,
+    );
+
+    expect(container.querySelector('#prod-sku')).toBeNull();
+    expect(screen.getByText('Etiqueta térmica (50×25 mm)')).toBeInTheDocument();
+    expect(screen.getByText('0/28')).toBeInTheDocument();
+    expect(screen.getByText('ZEBRA-LP2824')).toBeInTheDocument();
+
+    const printBtn = screen.getByRole('button', { name: 'Imprimir etiqueta' });
+    expect(printBtn).toBeDisabled();
+    expect(
+      screen.getByText('Guarda la prenda para imprimir su etiqueta.'),
+    ).toBeInTheDocument();
+
+    const labelTextInput = container.querySelector(
+      '#prod-label-text',
+    ) as HTMLInputElement;
+    fireEvent.change(labelTextInput, { target: { value: 'CAMISA TEST' } });
+    expect(screen.getByText('11/28')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Generar código' }));
+    await waitFor(() =>
+      expect(mockedIpc.generateProductBarcode).toHaveBeenCalledWith({
+        size: 'M',
+      }),
+    );
+    expect(
+      (container.querySelector('#prod-barcode') as HTMLInputElement).value,
+    ).toBe('02884200');
+
+    // Load saved product via exact barcode blur
+    const barcodeInput = container.querySelector(
+      '#prod-barcode',
+    ) as HTMLInputElement;
+    fireEvent.change(barcodeInput, { target: { value: '00285360' } });
+    fireEvent.blur(barcodeInput);
+
+    await waitFor(() => expect(printBtn).toBeEnabled());
+
+    const copiesInput = container.querySelector(
+      '#prod-label-copies',
+    ) as HTMLInputElement;
+    fireEvent.change(copiesInput, { target: { value: '3' } });
+    fireEvent.click(printBtn);
+
+    await waitFor(() =>
+      expect(mockedIpc.printProductLabel).toHaveBeenCalledWith({
+        productId: 'prod-1',
+        copies: 3,
+      }),
+    );
+    expect(
+      await screen.findByText(/3 etiquetas a ZEBRA-LP2824/i),
+    ).toBeInTheDocument();
+  });
+
+  it('hides Generar código without catalog grant while keeping Imprimir etiqueta available', async () => {
+    render(
+      <Grants.Provider value={['checkout']}>
+        <CatalogView storeStatus={STORE_STATUS} onNotify={vi.fn()} />
+      </Grants.Provider>,
+    );
+
+    expect(
+      screen.queryByRole('button', { name: 'Generar código' }),
+    ).toBeNull();
+    expect(
+      screen.getByRole('button', { name: 'Imprimir etiqueta' }),
+    ).toBeInTheDocument();
+  });
+});
+
+describe('ConfigView label printer section', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockedIpc.updateLabelPrinterConfig.mockResolvedValue({
+      ...STORE_STATUS,
+      labelPrinter: {
+        ...STORE_STATUS.labelPrinter,
+        labelPrinterName: 'TSC-TE200',
+        rotation: 2,
+        darkness: 12,
+      },
+    });
+    mockedIpc.printLabelCalibrationTest.mockResolvedValue(undefined);
+  });
+
+  it('is hidden when grant is only checkout', () => {
+    render(
+      <Grants.Provider value={['checkout']}>
+        <ConfigView
+          storeStatus={STORE_STATUS}
+          onStatusUpdated={vi.fn()}
+          onNotify={vi.fn()}
+        />
+      </Grants.Provider>,
+    );
+    expect(screen.queryByText('Impresora de etiquetas (50×25 mm)')).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: 'Probar calibración' }),
+    ).toBeNull();
+  });
+
+  it('is visible with printer grant, saves config, and triggers calibration test', async () => {
+    const onStatusUpdated = vi.fn();
+    const onNotify = vi.fn();
+    render(
+      <Grants.Provider value={['printer']}>
+        <ConfigView
+          storeStatus={STORE_STATUS}
+          onStatusUpdated={onStatusUpdated}
+          onNotify={onNotify}
+        />
+      </Grants.Provider>,
+    );
+
+    expect(
+      screen.getByText('Impresora de etiquetas (50×25 mm)'),
+    ).toBeInTheDocument();
+
+    fireEvent.change(
+      screen.getByLabelText('Nombre de impresora de etiquetas'),
+      { target: { value: 'TSC-TE200' } },
+    );
+    fireEvent.change(screen.getByLabelText('Rotación'), {
+      target: { value: '2' },
+    });
+    fireEvent.change(screen.getByLabelText('Densidad (0–15)'), {
+      target: { value: '12' },
+    });
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Guardar impresora de etiquetas' }),
+    );
+    await waitFor(() =>
+      expect(mockedIpc.updateLabelPrinterConfig).toHaveBeenCalledWith({
+        config: {
+          labelPrinterName: 'TSC-TE200',
+          widthDots: 400,
+          heightDots: 200,
+          gapDots: 24,
+          xOffsetDots: 4,
+          yOffsetDots: 2,
+          rotation: 2,
+          darkness: 12,
+        },
+      }),
+    );
+    expect(onStatusUpdated).toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Probar calibración' }));
+    await waitFor(() =>
+      expect(mockedIpc.printLabelCalibrationTest).toHaveBeenCalledTimes(1),
+    );
+  });
+});

@@ -11,10 +11,13 @@ import type {
   ExchangePreviewDto,
   ExchangePreviewInput,
   ExchangeResultDto,
+  GeneratedBarcodeDto,
+  LabelPrinterConfigDto,
   LayawayDto,
   OpenLayawayInput,
   PaymentMethod,
   PendingConflictDto,
+  PrintLabelResultDto,
   ProductStockDto,
   ProductStoreStockDto,
   ProductUpsertInput,
@@ -84,6 +87,29 @@ export function updatePrinterConfig(args: {
   cashDrawerEnabled: boolean;
 }): Promise<StoreStatusDto> {
   return invoke<StoreStatusDto>('update_printer_config', args);
+}
+
+export function generateProductBarcode(args: {
+  size?: string | null;
+}): Promise<GeneratedBarcodeDto> {
+  return invoke<GeneratedBarcodeDto>('generate_product_barcode', args);
+}
+
+export function printProductLabel(args: {
+  productId: string;
+  copies: number;
+}): Promise<PrintLabelResultDto> {
+  return invoke<PrintLabelResultDto>('print_product_label', args);
+}
+
+export function updateLabelPrinterConfig(args: {
+  config: LabelPrinterConfigDto;
+}): Promise<StoreStatusDto> {
+  return invoke<StoreStatusDto>('update_label_printer_config', args);
+}
+
+export function printLabelCalibrationTest(): Promise<void> {
+  return invoke<void>('print_label_calibration_test');
 }
 
 // 2. Catalog & Inventory

@@ -198,12 +198,13 @@ fn apply_envelope_to_sqlite(conn: &Connection, envelope: &SyncEnvelope) {
             .expect("ensure sqlite store for product");
             conn.execute(
                 "INSERT INTO products (
-                        id, barcode, sku, name, cost_cents, price_cents, wholesale_cents,
+                        id, barcode, sku, name, label_text, cost_cents, price_cents, wholesale_cents,
                         wholesale_min_qty, tracks_inventory, min_stock,
                         price_updated_at, price_updated_by_store_id, is_active,
                         created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
                     ON CONFLICT(id) DO UPDATE SET
+                        label_text = excluded.label_text,
                         price_cents = excluded.price_cents,
                         wholesale_cents = excluded.wholesale_cents,
                         price_updated_at = excluded.price_updated_at,
@@ -214,6 +215,7 @@ fn apply_envelope_to_sqlite(conn: &Connection, envelope: &SyncEnvelope) {
                     p.barcode,
                     p.sku,
                     p.name,
+                    p.label_text,
                     p.cost_cents.0,
                     p.price_cents.0,
                     p.wholesale_cents.0,
@@ -451,6 +453,7 @@ async fn bidirectional_price_sync_and_sqlite_projection() {
                 barcode: "750100000001".to_string(),
                 sku: Some("BLUSA-01".to_string()),
                 name: "Blusa Floral".to_string(),
+                label_text: None,
                 department_id: None,
                 department_name: None,
                 group_id: None,
@@ -661,6 +664,7 @@ async fn cashier_inventory_authority_and_convergence() {
                 barcode: "750200000002".to_string(),
                 sku: None,
                 name: "Pantalon Mezclilla".to_string(),
+                label_text: None,
                 department_id: None,
                 department_name: None,
                 group_id: None,
@@ -1234,6 +1238,7 @@ async fn encrypted_backup_verify_rotate_and_restore() {
                         barcode: "750300000003".to_string(),
                         sku: Some("VEST-03".to_string()),
                         name: "Vestido Largo".to_string(),
+                        label_text: None,
                         department_id: None,
                         department_name: None,
                         group_id: None,
@@ -2405,6 +2410,7 @@ async fn test_step3_protocol_disputes_actor_dedup_layaway_cancel_and_account_par
                 barcode: "750900000001".to_string(),
                 sku: Some("S3-01".to_string()),
                 name: "Camisa Step 3".to_string(),
+                label_text: None,
                 department_id: None,
                 department_name: None,
                 group_id: None,
@@ -3529,6 +3535,7 @@ async fn test_post_logout_offline_event_quarantined_in_disputed_events() {
                     barcode: "750LOGOUT01".to_string(),
                     sku: Some("SKU-LO".to_string()),
                     name: "Producto Post Logout".to_string(),
+                    label_text: None,
                     department_id: None,
                     department_name: Some("General".to_string()),
                     group_id: None,
@@ -3566,5 +3573,99 @@ async fn test_post_logout_offline_event_quarantined_in_disputed_events() {
         .await
         .unwrap();
     assert_eq!(count, 1);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn product_label_text_syncs_bidirectionally_and_survives_price_update() {
+    let db = TestDb::create().await;
+    let state = AppState::new(db.pool.clone()).with_admin_token("admin-tok-label");
+    let server = spawn_server(state).await;
+    let http = reqwest::Client::new();
+
+    let store_a = Uuid::new_v4();
+    let store_b = Uuid::new_v4();
+    register_store(&http, &server.base_url, "admin-tok-label", store_a, "STORE-A", "Tienda A", StoreRole::Master, "tok-a").await;
+    register_store(&http, &server.base_url, "admin-tok-label", store_b, "STORE-B", "Tienda B", StoreRole::Satellite, "tok-b").await;
+    let admin = enroll(&db.pool, &server.base_url, "tok-a").await;
+
+    let prod_id = Uuid::new_v4();
+    let t0 = Utc::now() - Duration::seconds(10);
+    let t1 = Utc::now();
+
+    let upsert = signed(&admin, &PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
+        store_id: store_a,
+        events: vec![SyncEnvelope {
+            auth: None,
+            event_id: Uuid::new_v4(),
+            origin_store_id: store_a,
+            origin_role: StoreRole::Master,
+            occurred_at: t0,
+            event: SyncEvent::ProductUpserted(ProductUpsertPayload {
+                product_id: prod_id,
+                barcode: "01000328".to_string(),
+                sku: Some("LBL-01".to_string()),
+                name: "Pantalón Niño Mezclilla".to_string(),
+                label_text: Some("PANTALON NIÑO 32".to_string()),
+                department_id: None,
+                department_name: None,
+                group_id: None,
+                size: Some("32".to_string()),
+                color: None,
+                cost_cents: Money(10_000),
+                price_cents: Money(32_000),
+                wholesale_cents: Money(28_000),
+                wholesale_min_qty: 3,
+                tracks_inventory: true,
+                min_stock: 1,
+                price_updated_at: t0,
+                price_updated_by_store_id: store_a,
+                is_active: true,
+            }),
+        }],
+    });
+    let r: PushEventsResponse = http.post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-a").json(&upsert).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r.results[0].status, PushEventStatus::Accepted);
+
+    let price_upd = signed(&admin, &PushEventsRequest {
+        protocol_version: SYNC_PROTOCOL_VERSION,
+        store_id: store_a,
+        events: vec![SyncEnvelope {
+            auth: None,
+            event_id: Uuid::new_v4(),
+            origin_store_id: store_a,
+            origin_role: StoreRole::Master,
+            occurred_at: t1,
+            event: SyncEvent::PriceUpdated(PriceUpdatePayload {
+                product_id: prod_id,
+                old_price_cents: Money(32_000),
+                new_price_cents: Money(39_900),
+                old_wholesale_cents: Money(28_000),
+                new_wholesale_cents: Money(35_000),
+                changed_by_store_id: store_a,
+                changed_by_cashier_id: None,
+                changed_at: t1,
+            }),
+        }],
+    });
+    let r2: PushEventsResponse = http.post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-a").json(&price_upd).send().await.unwrap().json().await.unwrap();
+    assert_eq!(r2.results[0].status, PushEventStatus::Accepted);
+
+    let pg_label: Option<String> = sqlx::query_scalar("SELECT label_text FROM products WHERE id = $1")
+        .bind(prod_id).fetch_one(&db.pool).await.unwrap();
+    assert_eq!(pg_label.as_deref(), Some("PANTALON NIÑO 32"));
+
+    let pull: PullEventsResponse = http.get(format!("{}/api/v1/sync/pull?since_seq=0", server.base_url))
+        .bearer_auth("tok-b").send().await.unwrap().json().await.unwrap();
+    let sqlite_b = init_sqlite_store();
+    apply_pull_events_to_sqlite(&sqlite_b, &pull.events);
+    let (lbl, price): (Option<String>, i64) = sqlite_b
+        .query_row("SELECT label_text, price_cents FROM products WHERE id = ?1", params![prod_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    assert_eq!(lbl.as_deref(), Some("PANTALON NIÑO 32"));
+    assert_eq!(price, 39_900);
     db.drop_db().await;
 }

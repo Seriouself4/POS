@@ -93,6 +93,7 @@ async fn desktop_push_pull_ack_round_trip() {
             price_cents: 100,
             cost_cents: 25,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();
@@ -250,6 +251,7 @@ fn exchange_preview_and_completion_check_remaining_receipt_quantity() {
             price_cents: 100,
             cost_cents: 25,
             active: true,
+            label_text: None,
         },
     )
     .unwrap();

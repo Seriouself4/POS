@@ -37,6 +37,16 @@ const DEFAULT_STORE_STATUS: StoreStatusDto = {
   printerName: null,
   cashDrawerEnabled: false,
   hasSyncToken: false,
+  labelPrinter: {
+    labelPrinterName: '',
+    widthDots: 400,
+    heightDots: 200,
+    gapDots: 24,
+    xOffsetDots: 0,
+    yOffsetDots: 0,
+    rotation: 0,
+    darkness: 8,
+  },
 };
 
 export const App: React.FC = () => {

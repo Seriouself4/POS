@@ -1,4 +1,4 @@
-//! CLI entrypoint for `fdb-migrator` (`inspect` and `apply` subcommands).
+//! CLI entrypoint for `fdb-migrator` (`inspect`, `apply`, and `reconcile-labels` subcommands).
 
 use std::path::PathBuf;
 
@@ -6,6 +6,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use fdb_migrator::loader::{apply_plan, apply_plan_sqlite_only, inspect_stores, parse_store_spec};
+use fdb_migrator::reconcile_labels::{self, ReconcileArgs};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,6 +46,44 @@ enum Commands {
         /// Master server URL written to exported SQLite `app_settings` and credential sidecars.
         #[arg(long = "server-url", default_value = "")]
         server_url: String,
+    },
+    /// Reconcile legacy barcode GIF/PNG labels against active products and optionally update `label_text`.
+    ReconcileLabels {
+        /// ZIP archive containing legacy `.gif`/`.png` barcode images.
+        #[arg(long = "zip", required_unless_present = "from_csv")]
+        zip: Option<PathBuf>,
+        /// Target PostgreSQL connection URL.
+        #[arg(
+            long = "postgres-url",
+            required_unless_present = "sqlite",
+            conflicts_with = "sqlite"
+        )]
+        postgres_url: Option<String>,
+        /// Target SQLite database path.
+        #[arg(
+            long = "sqlite",
+            required_unless_present = "postgres_url",
+            conflicts_with = "postgres_url"
+        )]
+        sqlite: Option<PathBuf>,
+        /// Output directory for `reconcile-*.csv` and `reconcile-summary.json`.
+        #[arg(long = "out-dir")]
+        out_dir: PathBuf,
+        /// Apply unambiguous matched non-empty `proposed_label_text` updates in a single transaction.
+        #[arg(long = "apply", default_value_t = false)]
+        apply: bool,
+        /// Import a reviewed CSV instead of re-decoding the ZIP archive.
+        #[arg(long = "from-csv")]
+        from_csv: Option<PathBuf>,
+        /// Optional OCR command override (auto-detects `tesseract` when omitted).
+        #[arg(long = "ocr-cmd")]
+        ocr_cmd: Option<String>,
+        /// Skip OCR completely.
+        #[arg(long = "no-ocr", default_value_t = false)]
+        no_ocr: bool,
+        /// Allow `--apply` to overwrite existing non-empty `label_text`.
+        #[arg(long = "overwrite-existing", default_value_t = false)]
+        overwrite_existing: bool,
     },
 }
 
@@ -98,6 +137,45 @@ async fn main() -> Result<()> {
                 report.layaways_written_off,
                 report.sales_tickets_loaded,
                 report.sqlite_files.len(),
+            );
+        }
+        Commands::ReconcileLabels {
+            zip,
+            postgres_url,
+            sqlite,
+            out_dir,
+            apply,
+            from_csv,
+            ocr_cmd,
+            no_ocr,
+            overwrite_existing,
+        } => {
+            let summary = reconcile_labels::run(&ReconcileArgs {
+                zip_path: zip,
+                postgres_url,
+                sqlite_path: sqlite,
+                out_dir,
+                apply,
+                from_csv,
+                ocr_cmd,
+                no_ocr,
+                overwrite_existing,
+            })
+            .await?;
+            println!(
+                "Reconcile complete -> {} (total: {}, exact: {}, normalized: {}, ambiguous: {}, dead: {}, unreadable: {}, applied: {}, updated: {}, skipped_existing: {}, skipped_empty: {}, ocr: {})",
+                summary.out_dir.display(),
+                summary.total_images,
+                summary.matched_exact,
+                summary.matched_normalized,
+                summary.ambiguous,
+                summary.dead_code,
+                summary.unreadable,
+                summary.applied,
+                summary.updated_rows,
+                summary.skipped_existing,
+                summary.skipped_empty_label,
+                summary.ocr_backend,
             );
         }
     }

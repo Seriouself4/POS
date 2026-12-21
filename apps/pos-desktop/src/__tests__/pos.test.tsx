@@ -30,6 +30,10 @@ vi.mock('../lib/ipc', () => ({
   updateSupervisorPin: vi.fn(),
   triggerSync: vi.fn(),
   updatePrinterConfig: vi.fn(),
+  generateProductBarcode: vi.fn(),
+  printProductLabel: vi.fn(),
+  updateLabelPrinterConfig: vi.fn(),
+  printLabelCalibrationTest: vi.fn(),
   searchProducts: vi.fn(),
   upsertProduct: vi.fn(),
   listInventory: vi.fn(),
@@ -106,6 +110,16 @@ const MASTER_STATUS: StoreStatusDto = {
   printerName: 'EPSON-TM',
   cashDrawerEnabled: true,
   hasSyncToken: true,
+  labelPrinter: {
+    labelPrinterName: 'ZEBRA-LP2824',
+    widthDots: 400,
+    heightDots: 200,
+    gapDots: 24,
+    xOffsetDots: 0,
+    yOffsetDots: 0,
+    rotation: 0,
+    darkness: 8,
+  },
 };
 
 const SATELLITE_STATUS: StoreStatusDto = {

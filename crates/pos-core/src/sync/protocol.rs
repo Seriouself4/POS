@@ -65,6 +65,8 @@ pub struct ProductUpsertPayload {
     pub barcode: String,
     pub sku: Option<String>,
     pub name: String,
+    #[serde(default)]
+    pub label_text: Option<String>,
     pub department_id: Option<Uuid>,
     pub department_name: Option<String>,
     pub group_id: Option<Uuid>,

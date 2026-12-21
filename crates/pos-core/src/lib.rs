@@ -4,6 +4,8 @@ pub mod accounts;
 pub mod crypto;
 pub mod db;
 pub mod domain;
+#[cfg(feature = "epl")]
+pub mod epl;
 pub mod escpos;
 pub mod money;
 pub mod profile;
@@ -42,5 +44,46 @@ mod sqlite_tests {
             )
             .unwrap();
         assert_eq!(table_count, 23);
+    }
+
+    #[test]
+    fn sqlite_product_label_text_migration_is_idempotent_for_fresh_and_legacy_dbs() {
+        // Fresh DB + re-run
+        let fresh = Connection::open_in_memory().unwrap();
+        crate::db::sqlite::apply_migrations(&fresh).unwrap();
+        crate::db::sqlite::apply_migrations(&fresh).unwrap();
+        let has_col: bool = fresh
+            .prepare("PRAGMA table_info(products)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .any(|name| name.unwrap() == "label_text");
+        assert!(has_col);
+
+        // Legacy DB (0001 + 0002 only, without 0003) upgraded in place
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy
+            .execute_batch(crate::db::SQLITE_INITIAL_MIGRATION)
+            .unwrap();
+        legacy
+            .execute_batch(include_str!("../migrations/sqlite/0002_accounts.sql"))
+            .unwrap();
+        let before: bool = legacy
+            .prepare("PRAGMA table_info(products)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .any(|name| name.unwrap() == "label_text");
+        assert!(!before);
+
+        crate::db::sqlite::apply_migrations(&legacy).unwrap();
+        let after: bool = legacy
+            .prepare("PRAGMA table_info(products)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .any(|name| name.unwrap() == "label_text");
+        assert!(after);
+        crate::db::sqlite::apply_migrations(&legacy).unwrap();
     }
 }

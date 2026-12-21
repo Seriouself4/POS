@@ -10,8 +10,10 @@ chrono.workspace = true
 clap.workspace = true
 csv.workspace = true
 encoding_rs.workspace = true
-pos-core = { path = "../../crates/pos-core", features = ["sqlite", "postgres"] }
+pos-core = { path = "../../crates/pos-core", features = ["sqlite", "postgres", "epl"] }
+image = { version = "0.25", default-features = false, features = ["gif", "png"] }
 rusqlite.workspace = true
+rxing = { version = "0.7", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
@@ -21,3 +23,4 @@ tokio.workspace = true
 tracing.workspace = true
 unicode-normalization.workspace = true
 uuid = { workspace = true, features = ["v4", "v5"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }

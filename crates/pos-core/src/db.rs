@@ -35,6 +35,16 @@ pub mod sqlite {
                 ))?;
             }
         }
+        let mut prod_stmt = conn.prepare("PRAGMA table_info(products)")?;
+        let product_cols: std::collections::HashSet<String> = prod_stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_, _>>()?;
+        drop(prod_stmt);
+        if !product_cols.contains("label_text") {
+            conn.execute_batch(include_str!(
+                "../migrations/sqlite/0003_product_label_text.sql"
+            ))?;
+        }
         Ok(())
     }
 }
@@ -52,6 +62,11 @@ pub mod postgres {
             .execute(pool)
             .await?;
         sqlx::raw_sql(include_str!("../migrations/postgres/0002_accounts.sql")).execute(pool).await?;
+        sqlx::raw_sql(include_str!(
+            "../migrations/postgres/0003_product_label_text.sql"
+        ))
+        .execute(pool)
+        .await?;
         Ok(())
     }
 }

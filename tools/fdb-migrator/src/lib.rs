@@ -6,5 +6,6 @@ pub mod epoch;
 pub mod firebird;
 pub mod layaway_reconcile;
 pub mod loader;
+pub mod reconcile_labels;
 mod variant;
 mod outcomes;

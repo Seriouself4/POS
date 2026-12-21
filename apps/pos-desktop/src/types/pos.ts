@@ -28,6 +28,30 @@ export interface ProductStoreStockDto {
   apartadosQty: number;
 }
 
+export interface LabelPrinterConfigDto {
+  labelPrinterName: string;
+  widthDots: number;
+  heightDots: number;
+  gapDots: number;
+  xOffsetDots: number;
+  yOffsetDots: number;
+  rotation: number;
+  darkness: number;
+}
+
+export interface GeneratedBarcodeDto {
+  barcode: string;
+  symbology: string;
+}
+
+export interface PrintLabelResultDto {
+  copies: number;
+  symbology: string;
+  printerName: string;
+  effectiveLabelText: string;
+  formattedPrice: string;
+}
+
 export interface StoreStatusDto {
   storeId: string;
   storeName: string;
@@ -39,6 +63,7 @@ export interface StoreStatusDto {
   printerName: string | null;
   cashDrawerEnabled: boolean;
   hasSyncToken: boolean;
+  labelPrinter: LabelPrinterConfigDto;
 }
 
 export interface SyncResultDto {
@@ -53,6 +78,7 @@ export interface ProductStockDto {
   sku: string;
   barcode: string;
   name: string;
+  labelText?: string | null;
   category: string;
   size: string;
   color: string;
@@ -69,6 +95,7 @@ export interface ProductUpsertInput {
   sku?: string | null;
   barcode: string;
   name: string;
+  labelText?: string | null;
   category: string;
   size: string;
   color: string;

@@ -3,11 +3,15 @@ import { useCan } from '../lib/session';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   adjustInventory,
+  generateProductBarcode,
   listProductStoreInventories,
+  printProductLabel,
   searchProducts,
   upsertProduct,
 } from '../lib/ipc';
+import { MAX_LABEL_TEXT_CHARS } from '../lib/barcodeSvg';
 import { formatCents, parsePesosToCents } from '../lib/format';
+import { BarcodeLabelPreview } from './BarcodeLabelPreview';
 import type {
   ProductStockDto,
   ProductStoreStockDto,
@@ -24,6 +28,7 @@ const EMPTY_FORM: {
   id: string | null;
   barcode: string;
   name: string;
+  labelText: string;
   category: string;
   size: string;
   color: string;
@@ -34,6 +39,7 @@ const EMPTY_FORM: {
   id: null,
   barcode: '',
   name: '',
+  labelText: '',
   category: 'Ropa',
   size: 'M',
   color: 'Negro',
@@ -54,6 +60,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [storeDeltas, setStoreDeltas] = useState<Record<string, string>>({});
   const [adjustingStoreId, setAdjustingStoreId] = useState<string | null>(null);
+  const [generatingBarcode, setGeneratingBarcode] = useState(false);
+  const [copiesInput, setCopiesInput] = useState('1');
+  const [printingLabel, setPrintingLabel] = useState(false);
+  const [labelFeedback, setLabelFeedback] = useState<{
+    text: string;
+    isError: boolean;
+  } | null>(null);
 
   const lookupSeqRef = useRef(0);
   const loadedProductIdRef = useRef<string | null>(null);
@@ -85,6 +98,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       id: p.id,
       barcode: p.barcode,
       name: p.name,
+      labelText: p.labelText ?? '',
       category: p.category,
       size: p.size,
       color: p.color,
@@ -94,6 +108,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     });
     setBarcodeSuggestions([]);
     setNameSuggestions([]);
+    setLabelFeedback(null);
     onNotify('Prenda existente encontrada — modo actualización');
     await loadStoreStocks(p.id);
   }
@@ -108,6 +123,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     setBarcodeSuggestions([]);
     setNameSuggestions([]);
     setStoreDeltas({});
+    setCopiesInput('1');
+    setLabelFeedback(null);
   }
 
   async function runSuggestions(
@@ -204,6 +221,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         sku: loadedProduct ? loadedProduct.sku : form.barcode.trim(),
         barcode: form.barcode.trim(),
         name: form.name.trim(),
+        labelText: form.labelText.trim() || null,
         category: form.category.trim() || 'General',
         size: form.size.trim(),
         color: form.color.trim(),
@@ -218,6 +236,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         id: saved.id,
         barcode: saved.barcode,
         name: saved.name,
+        labelText: saved.labelText ?? '',
         category: saved.category,
         size: saved.size,
         color: saved.color,
@@ -274,6 +293,74 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     }
   }
 
+  function clampCopies(raw: string): number {
+    const parsed = Math.round(Number(raw));
+    if (!Number.isFinite(parsed) || parsed < 1) return 1;
+    if (parsed > 100) return 100;
+    return parsed;
+  }
+
+  async function handleGenerateBarcode() {
+    if (!canEdit) return;
+    setGeneratingBarcode(true);
+    setLabelFeedback(null);
+    try {
+      const result = await generateProductBarcode({
+        size: form.size.trim() || null,
+      });
+      setForm((prev) => ({ ...prev, barcode: result.barcode }));
+      const msg = `Código generado: ${result.barcode}.`;
+      setLabelFeedback({ text: msg, isError: false });
+      onNotify(msg);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Error generando código';
+      setLabelFeedback({ text: msg, isError: true });
+      onNotify(msg, true);
+    } finally {
+      setGeneratingBarcode(false);
+    }
+  }
+
+  async function handlePrintLabel() {
+    if (!form.id) {
+      const msg = 'Guarda la prenda antes de imprimir la etiqueta.';
+      setLabelFeedback({ text: msg, isError: true });
+      onNotify(msg, true);
+      return;
+    }
+    const copies = clampCopies(copiesInput);
+    setCopiesInput(String(copies));
+    setPrintingLabel(true);
+    setLabelFeedback(null);
+    try {
+      const result = await printProductLabel({
+        productId: form.id,
+        copies,
+      });
+      const msg = `Enviada${result.copies === 1 ? '' : 's'} ${result.copies} etiqueta${result.copies === 1 ? '' : 's'} a ${result.printerName}.`;
+      setLabelFeedback({ text: msg, isError: false });
+      onNotify(msg);
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Error imprimiendo etiqueta';
+      setLabelFeedback({ text: msg, isError: true });
+      onNotify(msg, true);
+    } finally {
+      setPrintingLabel(false);
+    }
+  }
+
+  let previewPriceCents = 0;
+  try {
+    previewPriceCents = parsePesosToCents(form.pricePesos);
+  } catch {
+    previewPriceCents = 0;
+  }
+
+  const labelPrinterName =
+    storeStatus?.labelPrinter?.labelPrinterName?.trim() || '';
+
   const nonPriceDisabled = !canEdit && Boolean(form.id);
   const metadataDisabled = !canEdit;
 
@@ -293,6 +380,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         </div>
       )}
 
+      <div className="catalog-layout-grid">
       <div className="panel">
         <div className="panel-header">
           <h2>
@@ -519,6 +607,106 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             </button>
           </div>}
         </form>
+      </div>
+
+      <div className="panel label-card">
+        <div className="panel-header">
+          <h2>Etiqueta térmica (50×25 mm)</h2>
+        </div>
+
+        <div className="label-preview-frame">
+          <BarcodeLabelPreview
+            barcode={form.barcode}
+            labelText={form.labelText}
+            name={form.name}
+            size={form.size}
+            priceCents={previewPriceCents}
+          />
+        </div>
+
+        <div className="label-controls">
+          <div className="field">
+            <div className="label-counter-row">
+              <label htmlFor="prod-label-text">Texto de etiqueta</label>
+              <span className="label-counter" aria-live="polite">
+                {form.labelText.length}/{MAX_LABEL_TEXT_CHARS}
+              </span>
+            </div>
+            <input
+              id="prod-label-text"
+              type="text"
+              maxLength={MAX_LABEL_TEXT_CHARS}
+              value={form.labelText}
+              onChange={(e) =>
+                setForm((prev) => ({
+                  ...prev,
+                  labelText: e.target.value.slice(0, MAX_LABEL_TEXT_CHARS),
+                }))
+              }
+              disabled={metadataDisabled}
+              placeholder="Ej. CAMISA OXFORD M"
+              autoComplete="off"
+            />
+          </div>
+
+          <div className="label-actions-row">
+            <div className="field" style={{ width: 92 }}>
+              <label htmlFor="prod-label-copies">Copias</label>
+              <input
+                id="prod-label-copies"
+                type="number"
+                min={1}
+                max={100}
+                value={copiesInput}
+                onChange={(e) => setCopiesInput(e.target.value)}
+                onBlur={() => setCopiesInput(String(clampCopies(copiesInput)))}
+              />
+            </div>
+
+            {canEdit && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void handleGenerateBarcode()}
+                disabled={generatingBarcode}
+              >
+                {generatingBarcode ? 'Generando...' : 'Generar código'}
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void handlePrintLabel()}
+              disabled={printingLabel || !form.id}
+            >
+              {printingLabel ? 'Imprimiendo...' : 'Imprimir etiqueta'}
+            </button>
+          </div>
+
+          <div className="label-printer-status">
+            <span>Impresora de etiquetas:</span>{' '}
+            <strong>{labelPrinterName || 'No configurada'}</strong>
+          </div>
+
+          {!form.id && (
+            <div className="label-hint" role="note">
+              Guarda la prenda para imprimir su etiqueta.
+            </div>
+          )}
+
+          {labelFeedback && (
+            <div
+              className={
+                labelFeedback.isError ? 'notice-error' : 'notice-success'
+              }
+              role="status"
+            >
+              {labelFeedback.text}
+            </div>
+          )}
+        </div>
+      </div>
       </div>
 
       {form.id && (can('stock_local') || can('stock_other')) && (

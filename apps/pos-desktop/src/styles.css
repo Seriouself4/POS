@@ -718,3 +718,67 @@ table.pos-table td.cant-col {
 .account-card [role=alert] { color: var(--text-danger); }
 
 .nav-btn:disabled { opacity: .55; cursor: not-allowed; }
+
+/* Catalog Layout 1 — Label Card */
+.catalog-layout-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+
+@media (max-width: 980px) {
+  .catalog-layout-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.label-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.label-preview-frame {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 10px;
+}
+
+.label-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.label-counter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.label-counter {
+  font-size: calc(11px * var(--pos-text-scale, 1));
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.label-actions-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.label-printer-status {
+  font-size: calc(12px * var(--pos-text-scale, 1));
+  color: var(--text-muted);
+}
+
+.label-hint {
+  font-size: calc(12px * var(--pos-text-scale, 1));
+  color: var(--text-muted);
+  font-style: italic;
+}

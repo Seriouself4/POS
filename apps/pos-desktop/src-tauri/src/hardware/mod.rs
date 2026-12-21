@@ -76,3 +76,46 @@ pub fn dispatch_bytes(
         sink.send(bytes).map_err(|e| e.to_string())
     }
 }
+
+#[derive(Clone, Debug)]
+pub struct LabelPrinterSettings {
+    pub label_printer_name: String,
+    pub use_mock: bool,
+    pub config: pos_core::epl::LabelPrinterConfig,
+}
+
+impl Default for LabelPrinterSettings {
+    fn default() -> Self {
+        Self {
+            label_printer_name: "MOCK".to_string(),
+            use_mock: true,
+            config: pos_core::epl::LabelPrinterConfig::default(),
+        }
+    }
+}
+
+pub fn dispatch_label_bytes(
+    cfg: &LabelPrinterSettings,
+    mock: &CapturingMockSink,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if cfg.use_mock
+        || cfg.label_printer_name.eq_ignore_ascii_case("MOCK")
+        || cfg.label_printer_name.trim().is_empty()
+    {
+        let mut sink = mock.clone();
+        return sink.send(bytes).map_err(|e| e.to_string());
+    }
+
+    #[cfg(windows)]
+    {
+        let mut sink = WinSpoolSink::with_doc_name(&cfg.label_printer_name, "POS Barcode Label");
+        return sink.send(bytes).map_err(|e| e.to_string());
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut sink = mock.clone();
+        sink.send(bytes).map_err(|e| e.to_string())
+    }
+}
