@@ -189,7 +189,10 @@ pub async fn download_file(
     }
 }
 
-async fn resolve_signature(updater_dir: &Path, platform: &PlatformRelease) -> Result<String, String> {
+async fn resolve_signature(
+    updater_dir: &Path,
+    platform: &PlatformRelease,
+) -> Result<String, String> {
     if let Some(sig) = &platform.signature {
         let trimmed = sig.trim().to_string();
         if !trimmed.is_empty() {
@@ -212,10 +215,7 @@ async fn resolve_signature(updater_dir: &Path, platform: &PlatformRelease) -> Re
 }
 
 fn is_safe_filename(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
+    !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..")
 }
 
 fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {

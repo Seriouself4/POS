@@ -1,15 +1,15 @@
 use chrono::{Local, Utc};
+use pos_core::escpos::{receipt_location, ReceiptDocument, ReceiptLineItem};
 use pos_core::Money;
-use pos_core::escpos::{ReceiptDocument, ReceiptLineItem, receipt_location};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{params, OptionalExtension};
 use uuid::Uuid;
 
 use crate::db::{
-    AppState, CreateSaleInput, DrawerOpenedDto, PaymentInput, ReprintDto, SaleDetailDto,
-    SaleDetailItemDto, SaleReceiptDto, SaleReceiptItemDto, SaleSummaryDto, active_store_id,
-    enqueue_outbox, ensure_default_cashier, get_setting, load_printer_config, next_folio,
+    active_store_id, enqueue_outbox, ensure_default_cashier, get_setting, load_printer_config,
+    next_folio, AppState, CreateSaleInput, PaymentInput, ReprintDto, SaleDetailDto,
+    SaleDetailItemDto, SaleReceiptDto, SaleReceiptItemDto, SaleSummaryDto,
 };
-use crate::hardware::{dispatch_bytes, render_drawer_kick, render_receipt};
+use crate::hardware::{dispatch_bytes, render_receipt};
 
 fn normalize_payment_method(raw: &str) -> Result<&'static str, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -108,10 +108,14 @@ pub fn create_sale_headless(
     let (ticket_id, folio, created_at, date_label, receipt_items, store_name, printer_cfg) = {
         let mut conn = state.conn()?;
         let store_id = active_store_id(&conn)?;
-        let store_name = get_setting(&conn, "active_store_name")?
-            .unwrap_or_else(|| "Tienda".to_string());
+        let store_name =
+            get_setting(&conn, "active_store_name")?.unwrap_or_else(|| "Tienda".to_string());
         let store_code: String = conn
-            .query_row("SELECT code FROM stores WHERE id = ?1", params![store_id], |r| r.get(0))
+            .query_row(
+                "SELECT code FROM stores WHERE id = ?1",
+                params![store_id],
+                |r| r.get(0),
+            )
             .map_err(|e| e.to_string())?;
         let store_name = receipt_location(&store_name, &store_code).to_owned();
         let printer_cfg = load_printer_config(&conn)?;
@@ -132,7 +136,14 @@ pub fn create_sale_headless(
                 id, store_id, ticket_number, cashier_id, subtotal_cents, discount_cents,
                 total_cents, status, is_readonly_archive, sold_at, created_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?5, 'completed', 0, ?6, ?6)",
-            params![ticket_id, store_id, folio, cashier_id, total_cents, created_at],
+            params![
+                ticket_id,
+                store_id,
+                folio,
+                cashier_id,
+                total_cents,
+                created_at
+            ],
         )
         .map_err(|e| e.to_string())?;
 
@@ -269,7 +280,14 @@ pub fn create_sale_headless(
             "payments": normalized_payments,
             "createdAt": created_at,
         });
-        enqueue_outbox(&tx, &store_id, "sale", &ticket_id, "insert", &outbox_payload)?;
+        enqueue_outbox(
+            &tx,
+            &store_id,
+            "sale",
+            &ticket_id,
+            "insert",
+            &outbox_payload,
+        )?;
         tx.commit().map_err(|e| e.to_string())?;
 
         (
@@ -316,7 +334,10 @@ pub fn create_sale_headless(
     let open_drawer = printer_cfg.cash_drawer_enabled && has_cash_payment;
     let bytes = render_receipt(&receipt_doc, &printer_cfg.receipt, open_drawer)?;
     if let Ok(mut guard) = state.last_receipt.lock() {
-        *guard = Some((ticket_id.clone(), bytes.clone()));
+        *guard = Some((
+            ticket_id.clone(),
+            render_receipt(&receipt_doc, &printer_cfg.receipt, false)?,
+        ));
     }
 
     let should_print = input.print_receipt.unwrap_or(true);
@@ -352,13 +373,13 @@ pub fn list_sales_history_headless(
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(10).collect::<String>());
 
-    let mut where_parts: Vec<&str> = Vec::new();
+    let mut where_parts = vec!["st.store_id = ?1"];
     if !include_arch {
         where_parts.push("st.is_readonly_archive = 0");
     }
     if date_filter.is_some() {
         where_parts.push(
-            "COALESCE(substr(datetime(st.sold_at, 'localtime'), 1, 10), substr(st.sold_at, 1, 10)) = ?1",
+            "COALESCE(substr(datetime(st.sold_at, 'localtime'), 1, 10), substr(st.sold_at, 1, 10)) = ?2",
         );
     }
     let where_clause = if where_parts.is_empty() {
@@ -367,9 +388,9 @@ pub fn list_sales_history_headless(
         format!("WHERE {}", where_parts.join(" AND "))
     };
     let (order_by, limit_placeholder) = if date_filter.is_some() {
-        ("ORDER BY st.sold_at ASC, st.ticket_number ASC", "?2")
+        ("ORDER BY st.sold_at ASC, st.ticket_number ASC", "?3")
     } else {
-        ("ORDER BY st.sold_at DESC", "?1")
+        ("ORDER BY st.sold_at DESC", "?2")
     };
 
     let sql = format!(
@@ -401,12 +422,16 @@ pub fn list_sales_history_headless(
 
     let mut out = Vec::new();
     if let Some(d) = date_filter {
-        let rows = stmt.query_map(params![d, lim], map_row).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![active_store_id(&conn)?, d, lim], map_row)
+            .map_err(|e| e.to_string())?;
         for row in rows {
             out.push(row.map_err(|e| e.to_string())?);
         }
     } else {
-        let rows = stmt.query_map(params![lim], map_row).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![active_store_id(&conn)?, lim], map_row)
+            .map_err(|e| e.to_string())?;
         for row in rows {
             out.push(row.map_err(|e| e.to_string())?);
         }
@@ -437,9 +462,18 @@ pub fn get_sale_detail_headless(
                 st.is_readonly_archive
              FROM sales_tickets st
              LEFT JOIN cashiers c ON c.id = st.cashier_id
-             WHERE st.id = ?1",
-            params![ticket_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+             WHERE st.id = ?1 AND st.store_id = ?2",
+            params![ticket_id, active_store_id(&conn)?],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(|e| e.to_string())?
@@ -534,19 +568,6 @@ pub fn reprint_last_receipt_headless(state: &AppState) -> Result<ReprintDto, Str
     })
 }
 
-pub fn open_cash_drawer_headless(state: &AppState) -> Result<DrawerOpenedDto, String> {
-    let printer_cfg = {
-        let conn = state.conn()?;
-        load_printer_config(&conn)?
-    };
-    if !printer_cfg.cash_drawer_enabled {
-        return Ok(DrawerOpenedDto { opened: false });
-    }
-    let bytes = render_drawer_kick();
-    dispatch_bytes(&printer_cfg, &state.mock_printer, &bytes)?;
-    Ok(DrawerOpenedDto { opened: true })
-}
-
 #[tauri::command]
 pub async fn create_sale(
     state: tauri::State<'_, AppState>,
@@ -596,18 +617,6 @@ pub async fn reprint_last_receipt(
     let nonce = cashier_nonce
         .as_deref()
         .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
-    let _lock = crate::cashier::authorize(&state, nonce, "history").await?;
+    let _lock = crate::cashier::authorize(&state, nonce, "reprint").await?;
     reprint_last_receipt_headless(&state)
-}
-
-#[tauri::command]
-pub async fn open_cash_drawer(
-    state: tauri::State<'_, AppState>,
-    cashier_nonce: Option<String>,
-) -> Result<DrawerOpenedDto, String> {
-    let nonce = cashier_nonce
-        .as_deref()
-        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
-    let _lock = crate::cashier::authorize(&state, nonce, "history").await?;
-    open_cash_drawer_headless(&state)
 }

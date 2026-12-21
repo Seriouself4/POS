@@ -76,6 +76,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
   refreshSignal = 0,
 }) => {
   const can = useCan();
+  const otherStock = can("stock_other");
   const [selectedStoreId, setSelectedStoreId] = useState<string>('');
   const [isPinned, setIsPinned] = useState(false);
   const [prefsLoaded, setPrefsLoaded] = useState(false);
@@ -107,7 +108,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
     async function loadPrefs() {
       let pinned: string | null = null;
       try {
-        const prefs = await getRestockPreferences();
+        const prefs = otherStock ? await getRestockPreferences() : { pinnedStoreId: null };
         pinned = prefs.pinnedStoreId ?? null;
       } catch {
         pinned = null;
@@ -120,11 +121,11 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [otherStock]);
 
   useEffect(() => {
     if (!prefsLoaded || userChangedStoreRef.current) return;
-    const resolved = resolveDefaultRestockStoreId(
+    const resolved = !otherStock ? storeStatus.storeId : resolveDefaultRestockStoreId(
       stores,
       pinnedPrefId,
       storeStatus.storeId,
@@ -133,7 +134,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
       setSelectedStoreId(resolved);
       setIsPinned(Boolean(pinnedPrefId && pinnedPrefId === resolved));
     }
-  }, [prefsLoaded, pinnedPrefId, stores, storeStatus.storeId]);
+  }, [prefsLoaded, pinnedPrefId, stores, storeStatus.storeId, otherStock]);
 
   const loadQueue = useCallback(
     async (storeId: string, silent = false) => {
@@ -378,7 +379,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
   }, [queueData, searchFilter]);
 
   const storeOptions =
-    stores.length > 0
+    otherStock && stores.length > 0
       ? stores
       : [
           {
@@ -401,7 +402,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
       <div className="panel">
         <div className="panel-header">
           <h2>Por surtir a sucursal</h2>
-          <div className="row" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+          <div className="row" style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
             <span>
               Última actualización: {formatLocalHms(queueData?.refreshedAtUtc)}
             </span>
@@ -432,9 +433,9 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
             </select>
           </div>
 
-          <label
+          {otherStock && <label
             className="row"
-            style={{ fontSize: 12, paddingBottom: 6, cursor: 'pointer' }}
+            style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', paddingBottom: 6, cursor: 'pointer' }}
           >
             <input
               type="checkbox"
@@ -442,7 +443,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
               onChange={(e) => void handleTogglePin(e.target.checked)}
             />
             Fijar sucursal
-          </label>
+          </label>}
 
           <div style={{ marginLeft: 'auto', display: 'flex', gap: 8 }}>
             {!confirmResetOpen ? (
@@ -456,7 +457,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
               </button>
             ) : (
               <div className="row" role="group" aria-label="Confirmar reinicio de corte">
-                <span style={{ fontSize: 12, fontWeight: 600 }}>
+                <span style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', fontWeight: 600 }}>
                   ¿Reiniciar corte de pendientes?
                 </span>
                 <button
@@ -536,7 +537,7 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
             style={{ flex: 1 }}
             aria-label="Filtrar cola por surtir"
           />
-          <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+          <span style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
             Total por surtir: <strong>{queueData?.totalPendingQty ?? 0}</strong> pzas
           </span>
         </div>
@@ -574,13 +575,13 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
                   <tr key={item.productId}>
                     <td>
                       <div>{item.barcode}</div>
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      <div style={{ fontSize: 'calc(11px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
                         {item.sku}
                       </div>
                     </td>
                     <td>
                       <div style={{ fontWeight: 600 }}>{item.name}</div>
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      <div style={{ fontSize: 'calc(11px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
                         {item.category}
                       </div>
                     </td>

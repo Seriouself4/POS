@@ -1,6 +1,6 @@
 # Guía de Migración y Corte a Producción (3 Sucursales) / 3-Store Cutover Runbook
 
-> **Idioma / Language:** Bilingüe (**Español / English**) — Despliegue de producción en Windows 10/11 (64-bit) mediante paquete **1-ZIP (`POS-Production-Kit.zip`)**, scripts numerados `.bat`, instalador NSIS `.exe` de `POS Boutique` e importación en 1 clic dentro de **`F8 Config`** (sin copiar manualmente a `%APPDATA%` ni ejecutar `mkdir` manual).
+> **Idioma / Language:** Bilingüe (**Español / English**) — Despliegue de producción en Windows 10/11 (64-bit) mediante paquete **1-ZIP (`POS-Production-Kit.zip`)**, scripts numerados `.bat`, instalador NSIS `.exe` de `POS Boutique` e asistente de configuración inicial (sin copiar manualmente a `%APPDATA%` ni ejecutar `mkdir` manual).
 >
 > **¿Nuevo en la arquitectura del sistema? / New to how the pieces fit together?** Consulte [`docs/architecture-and-components.md`](./architecture-and-components.md) para una explicación visual en lenguaje sencillo.
 
@@ -229,41 +229,44 @@ Run **`3-Instalar-Servidor-Master.bat`** (`setup-master-production.ps1`) as Admi
 
 ---
 
-## 6. Paso 4 — Instalador NSIS `.exe` y Configuración In-App en `F8 Config` (3 PCs)
+## 6. Paso 4 — Instalador NSIS `.exe` y Configuración inicial (3 PCs)
 
 ### Español
 En **Master**, **Sucursal 2** y **Sucursal 3** (sin tocar `%APPDATA%` ni usar `mkdir` manual):
 1. Ejecute el **instalador NSIS `.exe`** de `POS Boutique` ubicado en `POS-Production-Kit\installer\` (acepte SmartScreen si aparece).
 2. Abra **`POS Boutique`**.
-3. Presione **`F8`** (**`F8 Config`**):
-   - En **Importar Perfil de Sucursal (1 clic)**, seleccione el archivo `store-profile-<master|store2|store3>.json` correspondiente a esa PC.
-   - Importe/sincronice la semilla inicial de la sucursal (`pos-master.db`, `pos-store2.db`, `pos-store3.db` o mediante **Sincronizar Ahora** contra el Master).
-   - Confirme en la cabecera y en `F8 Config` el **Rol** (`Master` o `Satélite`), el **Servidor Sync** (`http://<MASTER_TAILSCALE_IP>:8080`), el inicio de sesión del cajero con **permisos compartidos** y que **Sincronizar Ahora** responde sin errores.
+3. En una instalación nueva, cree el administrador inicial y siga el asistente de configuración.
+   - Seleccione el perfil firmado correspondiente a esa PC y la semilla de la misma sucursal. Para una instalación legítimamente vacía, confirme la opción de finalizar sin semilla e importe las credenciales de la sucursal.
+   - Si se interrumpe el asistente, abra la aplicación y continúe con la misma autoridad inicial. Una base operativa queda cerrada a reemplazos.
+   - Inicie sesión en línea y confirme el rol y el estado de conexión en **F6 Configuración**. Los administradores pueden importar credenciales, corregir el servidor Sync y solicitar la sincronización manual.
 4. **Secuencia de actualización a protocolo v2 (HTTP `426 Upgrade Required`):**
    - Actualice **primero** `master-server.exe` en la PC Master (con la migración PostgreSQL de `sync_events`/`disputed_events` y cuentas de cajero).
    - Actualice **después** `POS Boutique` en las 3 PCs (Master, Sucursal 2 y Sucursal 3). Cualquier cliente antiguo que envíe `protocol_version < 2` recibe **HTTP `426 Upgrade Required`** hasta actualizarse.
 5. **Política de sesión offline (24 h), revocación y reloj:**
    - En producción, cada sucursal opera offline con una **concesión (*lease*) de 24 h**; al expirar o si el reloj retrocede (`cashier_clock` monótono), falla de forma cerrada (*fail-closed*) exigiendo reconexión/revalidación.
+   - Sin conexión se permiten ventas, consultas locales necesarias, clientes y apartados conforme a sus permisos. Cambios, historial, corte, reportes, reimpresión, configuración de impresora y administración requieren autorización en línea.
    - Si un evento llega con permiso revocado, versión obsoleta o firma/actor inválido, `master-server` lo pone en **cuarentena** (`disputed_events`) para revisión y conciliación administrativa (sin perder el evento).
 
 ### English
-On Master, Store 2, and Store 3: run the NSIS `.exe` installer in `installer\`, launch **`POS Boutique`**, open **`F8 Config`**, import that store's `store-profile.json` in 1 click, load/sync the store's seeded data, sign in with shared cashier grants, and click **Sincronizar Ahora** (no manual `%APPDATA%` copying or `mkdir`).
+On Master, Store 2, and Store 3, run NSIS and launch POS Boutique. Create the initial administrator on a fresh installation and stage the signed store profile, matching seed and credentials in first setup. An intentionally empty installation can explicitly finish without a seed. If interrupted, reopen setup using the same initial authority. Operational databases are closed to replacement. Sign in online and verify connectivity in F6 Configuración. Administrators can recover credentials and the server URL there.
+- **Account review:** Before the grant policy upgrade, drain or inventory queued events. An administrator must review each account whose grants match the old cashier preset, then explicitly convert it to the standard cashier preset or retain it as custom. Resolve partial administrator access with the owner before upgrade.
+- **Revisión de cuentas:** Antes de actualizar los permisos, envíe o inventaríe los eventos pendientes. El administrador confirma individualmente qué cuentas con los permisos del antiguo Cajero se convierten al perfil estándar y cuáles conservan sus permisos personalizados. Resuelva con el propietario las cuentas administrativas parciales antes de actualizar.
 - **Protocol v2 upgrade order:** Upgrade `master-server.exe` **first**, then upgrade all 3 `POS Boutique` clients; older clients sending `protocol_version < 2` receive **HTTP `426 Upgrade Required`**.
-- **Offline lease & quarantine:** Production grants carry a **24 h offline lease** with fail-closed expiry, revocation, and monotonic clock rollback protection (`cashier_clock`). Unauthorized/revoked sync events are quarantined in `disputed_events` for admin reconciliation.
+- **Offline lease & quarantine:** Production grants carry a **24 h offline lease** with fail-closed expiry, revocation, and monotonic clock rollback protection (`cashier_clock`). Offline sessions permit selling, necessary local lookups, clients and layaways according to grants. Exchanges, history, closeout, reports, reprints, printer changes and administration require online authorization. Unauthorized/revoked sync events are quarantined in `disputed_events` for admin reconciliation.
 
 ---
 
 ## 7. Lista de Verificación Día 1 y Reversión / Day-1 Verification Checklist & Rollback
 
 ### Español — Verificación Día 1
-Atajos exactos (`App.tsx`): `F1 Venta` · `F2 Clientes` (`F5`) · `F3 Productos` · `F4 Inventario` · `F6 Corte` · `F7` Historial · `F8 Config` · `F9 Cambio` · `F10`/`Ctrl+P` Reimprimir · `F11 Cajón` · `F12 Cobrar`.
+Barra principal: `F1 Venta` · `F2 Clientes` · `F3 Productos` · `F4 Inventario` · `F5 Corte` · `F6 Configuración` · `F7 Historial` · `Cobrar`. En Venta use `F9 Cambio`, `F10 Reimprimir` (con permiso) y `F12 Cobrar`. Delete quita la línea seleccionada y Escape cierra el modal.
 
 - [ ] **Venta con código de barras (`F1 Venta` -> `F12 Cobrar`):** Escanear prenda, validar datos y cobrar con **`F12 Cobrar`**.
-- [ ] **Impresión ESC/POS y cajón:** Ticket completo con acentos/`ñ`, apertura automática de cajón, **`F11 Cajón`** y reimpresión con **`F10`** / **`Ctrl+P`**.
-- [ ] **Modo offline y reconexión:** Desconectar red/Tailscale en Sucursal 2, realizar 1 venta (sube *Pendientes sync*), reconectar, pulsar **Sincronizar Ahora** en **`F8 Config`** y confirmar que llega a Master.
+- [ ] **Impresión ESC/POS y cajón:** Ticket completo con acentos/`ñ`, apertura automática de cajón, reimpresión con **`F10`** en Venta (con permiso).
+- [ ] **Modo offline y reconexión:** Desconectar red/Tailscale en Sucursal 2, realizar 1 venta (sube *Pendientes sync*), reconectar, esperar sincronización automática o pulsar **Sincronizar Ahora** como administrador en **`F6 Configuración`** y confirmar que llega a Master.
 - [ ] **Precios bidireccionales (`F3 Productos`):** Cambiar un precio de prueba en Sucursal 2, sincronizar y verificar que se refleja en Master y Sucursal 3 (luego restaurar precio real).
 - [ ] **Permisos compartidos y ajuste de inventario (`F4 Inventario`):** Confirmar que un cajero autorizado con permiso compartido puede ajustar inventario en **Master**, Sucursal 2 o Sucursal 3, y que una cuenta sin ese permiso queda bloqueada (además de validar que un evento revocado/no autorizado entra a `disputed_events` para conciliación).
-- [ ] **Liquidación de apartado migrado (`F2 Clientes` / `F5`):** Confirmar que liquidar un apartado con `stock_already_deducted = true` **no vuelve a descontar stock**, y que el cliente se **elimina** al no quedar otros apartados abiertos.
+- [ ] **Liquidación de apartado migrado (`F2 Clientes`):** Confirmar que liquidar un apartado con `stock_already_deducted = true` **no vuelve a descontar stock**, y que el cliente se **elimina** al no quedar otros apartados abiertos.
 - [ ] **Prueba de respaldo cifrado y restauración:**
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File C:\POS\scripts\verify-backup.ps1 `
@@ -283,10 +286,10 @@ Si ocurre un incidente bloqueante el Día 1:
 4. Conserve los tickets emitidos en `POS Boutique` durante la prueba para conciliarlos y mantenga `C:\POS\backups\` para diagnóstico.
 
 ### English — Day-1 Verification & Rollback Summary
-- [ ] Barcode sale (`F1 Venta` -> `F12 Cobrar`), ESC/POS receipt + drawer (`F11 Cajón`, `F10`/`Ctrl+P`), and `F7` history.
-- [ ] Offline sale on Store 2 -> reconnect Tailscale -> **Sincronizar Ahora** in `F8 Config` drains to Master.
+- [ ] Barcode sale (`F1 Venta` -> `F12 Cobrar`), ESC/POS receipt + drawer (automatic drawer, `F10` reprint with permission in Sale), and `F7` history.
+- [ ] Offline sale on Store 2 -> reconnect Tailscale -> wait for background sync or use admin **Sincronizar Ahora** in `F6 Configuración` drains to Master.
 - [ ] Bidirectional price sync (`F3 Productos`) and shared cashier grants across all 3 stores (authorized adjustments in `F4 Inventario`, unauthorized/revoked events quarantined in `disputed_events`).
-- [ ] Migrated layaway payoff (`F2 Clientes` / `F5`): `stock_already_deducted = true` prevents double stock deduction and deletes client when no open layaways remain.
+- [ ] Migrated layaway payoff (`F2 Clientes`): `stock_already_deducted = true` prevents double stock deduction and deletes client when no open layaways remain.
 - [ ] Run `C:\POS\scripts\verify-backup.ps1` with `-AgeIdentityFile C:\POS\keys\backup-age-key.txt` and confirm Google Drive sync (`G:\Mi unidad\POS-Backups`).
 - **Rollback:** Close `POS Boutique` on all 3 PCs, run `Stop-Service PosMasterServer` on Master, restart legacy Firebird if stopped, and launch *Abarrotes PDV* against the untouched original `PDVDATA.FDB` files.
 

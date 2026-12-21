@@ -1,3 +1,4 @@
+import { actions } from '../lib/actions';
 import { useCan } from '../lib/session';
 import React, { useEffect, useRef, useState } from 'react';
 import {
@@ -33,7 +34,9 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const can = useCan();
   const canAdjust = can('adjustments');
   const restock = can('restock');
-  const reports = can('reports');
+  const reports = can('reports') || can('reports_local');
+  const otherStock = can('stock_other');
+  const stock = can('stock_local') || otherStock;
 
   const [activeTab, setActiveTab] = useState<InventoryTab>('stock');
   const [pendingRestockCount, setPendingRestockCount] = useState<number | null>(
@@ -65,16 +68,19 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   );
   const [submittingScan, setSubmittingScan] = useState(false);
 
+  const inventoryRequest = useRef(0);
   const scanBarcodeRef = useRef<HTMLInputElement | null>(null);
   const scanQtyRef = useRef<HTMLInputElement | null>(null);
 
   async function loadInventory(q: string, storeId?: string) {
+    if (!stock) return;
+    const request = ++inventoryRequest.current;
     try {
       const list = await listInventory({
         query: q.trim() || undefined,
-        storeId: canAdjust ? storeId : undefined,
+        storeId: otherStock ? storeId : storeStatus.storeId,
       });
-      setItems(list);
+      if (request === inventoryRequest.current) setItems(list);
     } catch (err) {
       onNotify(
         err instanceof Error ? err.message : 'Error cargando inventario',
@@ -85,24 +91,26 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   useEffect(() => {
     setSelectedStoreId(storeStatus.storeId);
-    void loadInventory('', storeStatus.storeId);
-    if (canAdjust || restock || reports) {
+    if (stock) void loadInventory('', storeStatus.storeId);
+    else setActiveTab(reports ? 'reports' : 'restock');
+    if (otherStock || restock || can('reports')) {
       let cancelled = false;
       void Promise.all([
         listStores(),
-        !restock ? { pinnedStoreId: null } : getRestockPreferences().catch(() => ({ pinnedStoreId: null })),
+        !restock || !otherStock ? { pinnedStoreId: null } : getRestockPreferences().catch(() => ({ pinnedStoreId: null })),
       ])
         .then(([storeList, prefs]) => {
           if (cancelled) return;
-          setStores(storeList);
+          const scopedStores = otherStock || can("reports") ? storeList : storeList.filter(store => store.id === storeStatus.storeId);
+          setStores(scopedStores);
           const defaultRestockStore = resolveDefaultRestockStoreId(
-            storeList,
-            prefs.pinnedStoreId,
+            scopedStores,
+            otherStock ? prefs.pinnedStoreId : null,
             storeStatus.storeId,
           );
           if (restock && defaultRestockStore) {
             void getRestockQueue({
-              storeId: defaultRestockStore,
+              storeId: otherStock ? defaultRestockStore : storeStatus.storeId,
               todayStartUtc: getTodayLocalStartUtc(),
             })
               .then((q) => {
@@ -126,9 +134,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       setActiveTab('stock');
       setPendingRestockCount(null);
     }
-  }, [canAdjust, restock, reports, storeStatus.storeId]);
+  }, [otherStock, stock, restock, reports, storeStatus.storeId]);
 
   async function handleStoreChange(nextStoreId: string) {
+    setItems([]);
     setSelectedStoreId(nextStoreId);
     setEditingProduct(null);
     setScannedProduct(null);
@@ -272,7 +281,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       {(restock || reports) && (
         <div className="subtabs-bar" role="tablist" aria-label="Vistas de inventario">
-          <button
+          {stock && <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'stock'}
@@ -280,7 +289,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             onClick={() => setActiveTab('stock')}
           >
             Existencias
-          </button>
+          </button>}
           {restock && <button
             type="button"
             role="tab"
@@ -332,13 +341,13 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         />
       )}
 
-      {activeTab === 'stock' && (
+      {stock && activeTab === 'stock' && (
         <>
           {canAdjust && (
         <div className="panel">
           <div className="panel-header">
             <h2>Ingreso Rápido por Escáner</h2>
-            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+            <span style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
               Destino: {selectedStoreLabel}
             </span>
           </div>
@@ -380,7 +389,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             <div
               style={{
                 marginTop: 8,
-                fontSize: 13,
+                fontSize: 'calc(13px * var(--pos-text-scale, 1))',
                 display: 'flex',
                 gap: 12,
                 alignItems: 'center',
@@ -401,14 +410,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
       <div className="panel">
         <div className="panel-header">
-          <h2>Inventario de Sucursal (F4 Inventario)</h2>
-          <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+          <h2>Inventario de Sucursal ({actions.F4})</h2>
+          <span style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
             Sucursal: {selectedStoreLabel}
           </span>
         </div>
 
         <div className="row" style={{ marginBottom: 8 }}>
-          {canAdjust && (
+          {otherStock && (
             <div className="field" style={{ minWidth: 220 }}>
               <label htmlFor="inv-store-select">Sucursal destino</label>
               <select
@@ -466,7 +475,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 <tr key={item.id}>
                   <td>
                     <div>{item.barcode}</div>
-                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    <div style={{ fontSize: 'calc(11px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
                       {item.sku}
                     </div>
                   </td>

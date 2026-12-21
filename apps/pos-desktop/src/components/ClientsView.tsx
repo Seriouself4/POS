@@ -1,3 +1,4 @@
+import { actions } from '../lib/actions';
 import { useCan } from '../lib/session';
 import React, { useEffect, useState } from 'react';
 import {
@@ -314,7 +315,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div className="panel">
           <div className="panel-header">
-            <h2>Clientes (F2 Clientes)</h2>
+            <h2>Clientes ({actions.F2})</h2>
             <button
               type="button"
               className="btn btn-primary"
@@ -484,7 +485,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
           </div>
 
           {!selectedClient ? (
-            <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+            <div style={{ color: 'var(--text-muted)', fontSize: 'calc(13px * var(--pos-text-scale, 1))' }}>
               Selecciona un cliente de la lista o registra uno nuevo con &quot;+ Nuevo Cliente&quot; para abrir un apartado.
             </div>
           ) : (
@@ -523,7 +524,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                       <tr key={prod.id}>
                         <td>
                           <div style={{ fontWeight: 600 }}>{prod.name}</div>
-                          <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                          <div style={{ fontSize: 'calc(11px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
                             {prod.size} / {prod.color}
                           </div>
                         </td>
@@ -653,7 +654,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
         <div className="panel">
           <div className="panel-header">
             <h2>Apartados Activos</h2>
-            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+            <span style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
               {filteredLayaways.length} apartados
             </span>
           </div>
@@ -669,7 +670,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
               placeholder="Buscar por folio, cliente o teléfono..."
               style={{ flex: 1 }}
             />
-            <label className="row" style={{ fontSize: 12 }}>
+            <label className="row" style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))' }}>
               <input
                 type="checkbox"
                 checked={onlyOverdue}
@@ -719,7 +720,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                       <td style={{ fontWeight: 700 }}>{l.folio}</td>
                       <td>
                         <div>{l.clientName}</div>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        <div style={{ fontSize: 'calc(11px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
                           {l.clientPhone ?? 'Sin teléfono'} · {l.items.length}{' '}
                           prenda(s)
                         </div>

@@ -51,13 +51,11 @@ pub fn validate_event_authority(
     event: &SyncEvent,
 ) -> Result<(), AuthorityError> {
     match event {
-        SyncEvent::ExchangeCompleted(payload) => {
-            validate_exchange_authorization(
-                payload.no_receipt,
-                payload.pin_authorized_by.as_deref(),
-            )
-            .map_err(|e| AuthorityError::UnauthorizedExchange(e.to_string()))
-        }
+        SyncEvent::ExchangeCompleted(payload) => validate_exchange_authorization(
+            payload.no_receipt,
+            payload.pin_authorized_by.as_deref(),
+        )
+        .map_err(|e| AuthorityError::UnauthorizedExchange(e.to_string())),
         _ => Ok(()),
     }
 }
@@ -103,7 +101,7 @@ mod tests {
     use super::*;
     use crate::domain::exchange::ExchangeSettlementType;
     use crate::money::Money;
-    use crate::sync::protocol::{ExchangeCompletedPayload};
+    use crate::sync::protocol::ExchangeCompletedPayload;
 
     #[test]
     fn delta_convergence_deduplicates_replayed_events() {
@@ -133,6 +131,7 @@ mod tests {
             difference_cents: Money::ZERO,
             returned_items: vec![],
             replacement_items: vec![],
+            replacement_sale: None,
         });
         assert!(matches!(
             validate_event_authority(StoreRole::Satellite, &bad),

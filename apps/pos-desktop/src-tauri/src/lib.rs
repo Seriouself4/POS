@@ -45,18 +45,9 @@ pub fn run() {
             if let Ok(profile_path) = std::env::var("POS_DESKTOP_AUTO_PROFILE") {
                 let trimmed = profile_path.trim();
                 if !trimmed.is_empty() && std::path::Path::new(trimmed).exists() {
-                    let should_apply = state
-                        .conn()
-                        .ok()
-                        .and_then(|conn| db::get_setting(&conn, "printer_name").ok().flatten())
-                        .is_some_and(|p| p.trim().eq_ignore_ascii_case("MOCK"));
-                    if should_apply {
-                        if let Ok(json) = std::fs::read_to_string(trimmed) {
-                            if let Err(err) =
-                                commands::config::import_store_profile_headless(&state, json, None)
-                            {
-                                eprintln!("POS_DESKTOP_AUTO_PROFILE ignored ({trimmed}): {err}");
-                            }
+                    if let Ok(json) = std::fs::read_to_string(trimmed) {
+                        if let Err(err) = commands::setup::stage_profile(&state, json, None, true) {
+                            eprintln!("Perfil automático omitido: {err}");
                         }
                     }
                 }
@@ -66,7 +57,18 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            cashier::cashier_status, cashier::cashier_login, cashier::cashier_logout, cashier::cashier_bootstrap, cashier::cashier_save, cashier::cashier_list, cashier::cashier_list_conflicts, cashier::cashier_resolve_conflict,
+            cashier::cashier_review_candidates,
+            cashier::cashier_review,
+            cashier::cashier_status,
+            cashier::cashier_login,
+            cashier::cashier_logout,
+            cashier::cashier_bootstrap,
+            cashier::cashier_save,
+            cashier::cashier_list,
+            cashier::cashier_list_conflicts,
+            cashier::cashier_resolve_conflict,
+            commands::setup::finish_setup,
+            commands::setup::recover_connection,
             commands::config::get_store_status,
             commands::config::import_store_profile,
             commands::config::import_seed_database,
@@ -86,7 +88,6 @@ pub fn run() {
             commands::sales::list_sales_history,
             commands::sales::get_sale_detail,
             commands::sales::reprint_last_receipt,
-            commands::sales::open_cash_drawer,
             commands::exchanges::verify_exchange_pin,
             commands::exchanges::preview_exchange,
             commands::exchanges::complete_exchange,

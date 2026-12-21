@@ -1,3 +1,4 @@
+import { actions } from '../lib/actions';
 import { useCan } from '../lib/session';
 import React, { useEffect, useRef, useState } from 'react';
 import {
@@ -42,7 +43,7 @@ const EMPTY_FORM: {
 };
 
 export const CatalogView: React.FC<CatalogViewProps> = ({
-  onNotify,
+  onNotify, storeStatus,
 }) => {
   const can = useCan();
   const [form, setForm] = useState(EMPTY_FORM);
@@ -60,9 +61,11 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const canEdit = can('catalog');
 
   async function loadStoreStocks(productId: string) {
+    if (!can("stock_local") && !can("stock_other")) return;
     try {
       const stocks = await listProductStoreInventories({ productId });
-      setStoreInventories(stocks);
+      if (loadedProductIdRef.current !== productId) return;
+      setStoreInventories(can('stock_other') ? stocks : stocks.filter(stock => stock.storeId === storeStatus?.storeId));
     } catch (err) {
       onNotify(
         err instanceof Error
@@ -76,6 +79,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   async function selectExistingProduct(p: ProductStockDto) {
     if (loadedProductIdRef.current === p.id) return;
     loadedProductIdRef.current = p.id;
+    setStoreInventories([]);
     setLoadedProduct(p);
     setForm({
       id: p.id,
@@ -181,6 +185,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
+    if (!canEdit && !can('prices')) return;
     if ((!canEdit || !can('prices')) && !form.id) {
       onNotify(
         'Necesitas permiso para crear prendas.',
@@ -284,7 +289,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       {!canEdit && (
         <div className="notice-readonly" role="status">
-          Solo puedes cambiar precios. Busca una prenda existente por código o descripción para actualizar su precio.
+          {can('prices') ? 'Solo puedes cambiar precios. Busca una prenda existente por código o descripción.' : 'Solo lectura. Busca una prenda existente por código o descripción.'}
         </div>
       )}
 
@@ -293,12 +298,12 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           <h2>
             {form.id
               ? canEdit
-                ? 'Actualizar Prenda (F3 Productos)'
-                : 'Actualizar Precio (F3 Productos)'
-              : 'Nueva Prenda (F3 Productos)'}
+                ? `Actualizar Prenda (${actions.F3})`
+                : `Actualizar Precio (${actions.F3})`
+              : !canEdit ? `Buscar Prenda (${actions.F3})` : `Nueva Prenda (${actions.F3})`}
           </h2>
           <button type="button" className="btn" onClick={handleReset}>
-            Limpiar / Nueva Prenda
+            {canEdit ? 'Limpiar / Nueva Prenda' : 'Buscar otra prenda'}
           </button>
         </div>
 
@@ -492,7 +497,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             </div>
           </div>
 
-          <label className="row" style={{ fontSize: 12 }}>
+          <label className="row" style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))' }}>
             <input
               type="checkbox"
               checked={form.active}
@@ -504,7 +509,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             Prenda activa para venta
           </label>
 
-          <div className="row">
+          {(canEdit || can('prices')) && <div className="row">
             <button
               type="submit"
               className="btn btn-primary"
@@ -512,15 +517,15 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             >
               {submitLabel}
             </button>
-          </div>
+          </div>}
         </form>
       </div>
 
-      {form.id && (
+      {form.id && (can('stock_local') || can('stock_other')) && (
         <div className="panel">
           <div className="panel-header">
             <h2>Existencias por Sucursal</h2>
-            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+            <span style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
               {loadedProduct?.barcode} — {loadedProduct?.name}
             </span>
           </div>

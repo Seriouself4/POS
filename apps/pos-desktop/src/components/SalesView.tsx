@@ -1,3 +1,4 @@
+import { actions } from '../lib/actions';
 import { useCan } from '../lib/session';
 import React, { useEffect, useRef, useState } from 'react';
 import { createSale, quickAddZeroStock, searchProducts } from '../lib/ipc';
@@ -55,7 +56,6 @@ export interface SalesViewProps {
   onCloseCheckout: () => void;
   onOpenExchange: () => void;
   onReprintLast: () => void;
-  onOpenDrawer: () => void;
   historyOpen: boolean;
   onSetHistoryOpen: (open: boolean) => void;
   cashierName: string;
@@ -77,7 +77,6 @@ export const SalesView: React.FC<SalesViewProps> = ({
   onCloseCheckout,
   onOpenExchange,
   onReprintLast,
-  onOpenDrawer,
   historyOpen,
   onSetHistoryOpen,
   cashierName,
@@ -108,6 +107,18 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const referenceInputRef = useRef<HTMLInputElement | null>(null);
   const amountEditedSinceAutoFillRef = useRef(false);
 
+  useEffect(() => {
+    if (!zeroStockProduct) return;
+    const close = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !zeroStockSubmitting) {
+        setZeroStockProduct(null);
+        searchInputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, [zeroStockProduct, zeroStockSubmitting, searchInputRef]);
+
   const totalItemQty = cart.reduce((sum, line) => sum + line.qty, 0);
   const totalCents = cart.reduce(
     (sum, line) => sum + line.qty * line.unitPriceCents,
@@ -129,7 +140,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
         // ignore initial load errors when offline/mocked selectively
       }
     }
-    void loadInitial();
+    if (can("products_read")) void loadInitial();
     return () => {
       cancelled = true;
     };
@@ -465,19 +476,22 @@ export const SalesView: React.FC<SalesViewProps> = ({
               onChange={(e) => void handleQueryChange(e.target.value)}
               aria-label="Código de barras, SKU o prenda (Enter para buscar/agregar)"
               placeholder="Escanear código de barras o escribir nombre/talla/color..."
+              disabled={!can("products_read")}
               autoFocus
             />
-            <button type="submit" className="btn btn-primary" disabled={loading}>
+            <button type="submit" className="btn btn-primary" disabled={!can("checkout") || loading}>
               Buscar / Agregar
             </button>
             <button
               type="button"
               className="btn"
+              disabled={!can("checkout")}
               onClick={handleInsertAction}
-              title="Atajo: INS"
             >
-              INS Agregar
+              Agregar prenda
             </button>
+            <button type="button" className="btn" disabled={!can('checkout') || cart.length === 0}
+              onClick={onIncrementSelected}>+1 prenda seleccionada</button>
             <button
               type="button"
               className="btn"
@@ -494,36 +508,18 @@ export const SalesView: React.FC<SalesViewProps> = ({
               className="btn"
               disabled={!can('exchanges')}
               onClick={onOpenExchange}
-              title="Atajo: F9"
+              title={actions.F9}
             >
-              F9 Cambio
+              {actions.F9}
             </button>
             <button
               type="button"
               className="btn"
-              disabled={!can('history')}
+              disabled={!can('reprint')}
               onClick={onReprintLast}
-              title="Atajo: F10 o CTRL+P"
+              title={actions.F10}
             >
-              F10 Reimprimir
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={!can('history')}
-              onClick={() => onSetHistoryOpen(true)}
-              title="Atajo: F7"
-            >
-              Historial
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={!can('history')}
-              onClick={onOpenDrawer}
-              title="Atajo: F11"
-            >
-              F11 Cajón
+              {actions.F10}
             </button>
           </div>
         </form>
@@ -537,7 +533,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
         >
           <div className="panel-header">
             <h2>Ticket de Venta Actual</h2>
-            <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>
+            <span style={{ color: 'var(--text-muted)', fontSize: 'calc(12px * var(--pos-text-scale, 1))' }}>
               Artículos: {cart.reduce((sum, l) => sum + l.qty, 0)}
             </span>
           </div>
@@ -607,7 +603,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
         >
           <div className="panel-header">
             <h2>Catálogo Rápido</h2>
-            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+            <span style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
               {results.length} prendas
             </span>
           </div>
@@ -630,7 +626,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   >
                     <td>
                       <div style={{ fontWeight: 600 }}>{prod.name}</div>
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      <div style={{ fontSize: 'calc(11px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
                         {prod.barcode} · {prod.size} · {prod.color}
                       </div>
                     </td>
@@ -645,6 +641,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                       <button
                         type="button"
                         className="btn btn-primary"
+                        disabled={!can("checkout")}
                         onClick={(e) => {
                           e.stopPropagation();
                           handleAttemptAddProduct(prod);
@@ -665,7 +662,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
       <div className="sales-total-box">
         <div>
           <div
-            style={{ fontSize: 12, color: 'var(--text-muted)', fontWeight: 600 }}
+            style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)', fontWeight: 600 }}
           >
             TOTAL A PAGAR{' '}
             <span data-testid="sales-total-qty">
@@ -680,19 +677,19 @@ export const SalesView: React.FC<SalesViewProps> = ({
           <button
             type="button"
             className="btn"
-            onClick={onClearCart}
-            disabled={cart.length === 0}
+            onClick={() => onSetHistoryOpen(true)}
+            disabled={!can("history")}
           >
-            Limpiar Ticket
+            {actions.F7}
           </button>
           <button
             type="button"
             className="btn btn-success"
-            style={{ fontSize: 15, padding: '10px 20px' }}
-            disabled={cart.length === 0}
+            style={{ fontSize: 'calc(15px * var(--pos-text-scale, 1))', padding: '10px 20px' }}
+            disabled={!can("checkout") || cart.length === 0}
             onClick={onOpenCheckout}
           >
-            F12 Cobrar
+            {actions.F12}
           </button>
         </div>
       </div>
@@ -707,7 +704,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
         >
           <div className="modal-card narrow">
             <div className="panel-header">
-              <h2>Cobrar Venta (F12 Cobrar)</h2>
+              <h2>Cobrar Venta ({actions.F12})</h2>
               <button type="button" className="btn" onClick={onCloseCheckout}>
                 ESC Cancelar
               </button>
@@ -724,7 +721,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   </div>
                   <div
                     data-testid="checkout-total-qty"
-                    style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}
+                    style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)', marginTop: 2 }}
                   >
                     {totalItemQty} {totalItemQty === 1 ? 'artículo' : 'artículos'}
                   </div>
@@ -750,7 +747,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'space-between',
-                          fontSize: 12,
+                          fontSize: 'calc(12px * var(--pos-text-scale, 1))',
                           gap: 8,
                         }}
                       >
@@ -842,7 +839,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                 </div>
               )}
 
-              <label className="row" style={{ fontSize: 12 }}>
+              <label className="row" style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))' }}>
                 <input
                   type="checkbox"
                   checked={printReceipt}
@@ -894,7 +891,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
             >
               <div className="kpi-card">
                 <div style={{ fontWeight: 700 }}>{zeroStockProduct.name}</div>
-                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                <div style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
                   Código: {zeroStockProduct.barcode} · {zeroStockProduct.size} ·{' '}
                   {zeroStockProduct.color}
                 </div>

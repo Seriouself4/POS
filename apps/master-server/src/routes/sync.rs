@@ -74,45 +74,280 @@ impl IntoResponse for SyncApiError {
 }
 
 impl From<sqlx::Error> for SyncApiError {
-    fn from(e: sqlx::Error) -> Self { Self::internal(format!("sync database error: {e}")) }
+    fn from(e: sqlx::Error) -> Self {
+        Self::internal(format!("sync database error: {e}"))
+    }
 }
-async fn authorize(tx:&mut Transaction<'_,Postgres>,env:&mut SyncEnvelope)->Result<bool,sqlx::Error>{
-    let Some(auth)=env.auth.as_ref() else{return Ok(false)};
-    let store=env.origin_store_id;
+async fn authorize(
+    tx: &mut Transaction<'_, Postgres>,
+    env: &mut SyncEnvelope,
+) -> Result<bool, sqlx::Error> {
+    let Some(auth) = env.auth.as_ref() else {
+        return Ok(false);
+    };
+    let store = env.origin_store_id;
     let rows=sqlx::query("SELECT s.event_key,a.grants, s.refreshed_at > now()-interval '2 minutes' AND s.logged_out IS NULL AND s.expires_at>now() AS online
       FROM cashier_sessions s JOIN cashier_accounts a ON a.id=s.account_id
       WHERE a.enabled AND a.version=s.version AND s.account_id=$1 AND s.store_id=$2 AND s.version=$3
+      AND (s.logged_out IS NULL OR $4 <= s.logged_out)
       AND $4 BETWEEN s.issued_at-interval '30 seconds' AND least(s.expires_at,now()+interval '30 seconds')
       FOR SHARE OF a,s").bind(auth.actor_id).bind(store).bind(auth.version).bind(env.occurred_at).fetch_all(&mut **tx).await?;
-    let Some(row)=rows.iter().find(|r|auth.verify(r.get("event_key"),env)) else{return Ok(false)};
-    let grants:Vec<String>=row.get("grants");
-    let allowed=|g:&str|grants.iter().any(|v|v==g);
-    let stamp=|slot:&mut Option<Uuid>|{
-        if slot.is_some_and(|id|id!=auth.actor_id){return false}
-        *slot=Some(auth.actor_id);true
+    let Some(row) = rows.iter().find(|r| auth.verify(r.get("event_key"), env)) else {
+        return Ok(false);
     };
-    if !matches!(env.event,SyncEvent::ClientUpserted(_)|SyncEvent::LayawayCancelled(_)|SyncEvent::SaleCompleted(_)|SyncEvent::LayawayOpened(_)|SyncEvent::LayawayPaymentRecorded(_)) && !row.get::<bool,_>("online"){return Ok(false)}
-    Ok(match &mut env.event{
-        SyncEvent::ProductUpserted(p)=>allowed("catalog") && allowed("prices") && p.price_updated_by_store_id==store,
-        SyncEvent::DepartmentUpserted(_)|SyncEvent::PromotionUpserted(_)=>allowed("catalog"),
-        SyncEvent::PriceUpdated(p)=>allowed("prices") && p.changed_by_store_id==store && stamp(&mut p.changed_by_cashier_id),
-        SyncEvent::InventoryAdjusted(p)=>allowed("adjustments") && p.delta!=0 && stamp(&mut p.cashier_id) &&
-            sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM stores WHERE id=$1 AND is_active)").bind(p.store_id).fetch_one(&mut **tx).await?,
-        SyncEvent::CorteClosed(p)=>allowed("corte") && p.store_id==store && stamp(&mut p.cashier_id),
-        SyncEvent::CashMovementRecorded(p)=>allowed("corte") && p.store_id==store && stamp(&mut p.cashier_id),
-        SyncEvent::ExchangeCompleted(p)=>allowed("exchanges") && p.store_id==store,
-        SyncEvent::SaleCompleted(p)=>allowed("checkout") && p.store_id==store && stamp(&mut p.cashier_id) && !p.items.is_empty() && p.items.iter().all(|i|i.quantity>0),
-        SyncEvent::ClientUpserted(p)=>allowed("layaways") && p.store_id==store && !p.full_name.trim().is_empty() && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM clients WHERE id=$1 AND (store_id<>$2 OR NOT $3))").bind(p.client_id).bind(store).bind(allowed("clients")).fetch_one(&mut **tx).await?,
-        SyncEvent::LayawayCancelled(p)=>allowed("layaways") && p.store_id==store && sqlx::query_scalar::<_,Uuid>("SELECT id FROM layaways WHERE id=$1 AND store_id=$2 AND status='open' FOR UPDATE").bind(p.layaway_id).bind(store).fetch_optional(&mut **tx).await?.is_some(),
-        SyncEvent::LayawayOpened(p)=>allowed("layaways") && p.store_id==store && stamp(&mut p.cashier_id) && !p.items.is_empty() && p.items.iter().all(|i|i.quantity>0) &&
-          !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM clients WHERE id=$1 AND store_id<>$2)").bind(p.client_id).bind(store).fetch_one(&mut **tx).await?,
-        SyncEvent::LayawayPaymentRecorded(p)=>{
-            if !allowed("layaways") || p.store_id!=store || !stamp(&mut p.cashier_id) || p.amount_cents.0<=0{return Ok(false)}
+    let grants: Vec<String> = row.get("grants");
+    let account = pos_core::accounts::Account {
+        id: auth.actor_id,
+        username: String::new(),
+        grants,
+        enabled: true,
+        version: auth.version,
+    };
+    let allowed = |g: &str| account.allows(g);
+    let stamp = |slot: &mut Option<Uuid>| {
+        if slot.is_some_and(|id| id != auth.actor_id) {
+            return false;
+        }
+        *slot = Some(auth.actor_id);
+        true
+    };
+    if !matches!(
+        env.event,
+        SyncEvent::ClientUpserted(_)
+            | SyncEvent::LayawayCancelled(_)
+            | SyncEvent::SaleCompleted(_)
+            | SyncEvent::LayawayOpened(_)
+            | SyncEvent::LayawayPaymentRecorded(_)
+    ) && !row.get::<bool, _>("online")
+    {
+        return Ok(false);
+    }
+    Ok(match &mut env.event {
+        SyncEvent::UnverifiableLegacy(_) => false,
+        SyncEvent::ProductUpserted(p) => {
+            if !allowed("catalog") || p.price_updated_by_store_id != store {
+                return Ok(false);
+            }
+            let current=sqlx::query("SELECT price_cents,wholesale_cents,price_updated_at,price_updated_by_store_id FROM products WHERE id=$1 FOR UPDATE")
+                .bind(p.product_id).fetch_optional(&mut **tx).await?;
+            match current {
+                Some(row) => {
+                    let price_changed = p.price_cents.0 != row.get::<i64, _>("price_cents")
+                        || p.wholesale_cents.0 != row.get::<i64, _>("wholesale_cents");
+                    if price_changed && !allowed("prices") {
+                        return Ok(false);
+                    }
+                    if !price_changed
+                        || !should_apply_price_lww(
+                            row.get("price_updated_at"),
+                            row.get("price_updated_by_store_id"),
+                            p.price_updated_at,
+                            p.price_updated_by_store_id,
+                        )
+                    {
+                        p.price_cents.0 = row.get("price_cents");
+                        p.wholesale_cents.0 = row.get("wholesale_cents");
+                        p.price_updated_at = row.get("price_updated_at");
+                        p.price_updated_by_store_id = row.get("price_updated_by_store_id");
+                    }
+                    true
+                }
+                None => allowed("prices"),
+            }
+        }
+        SyncEvent::DepartmentUpserted(_) | SyncEvent::PromotionUpserted(_) => allowed("catalog"),
+        SyncEvent::PriceUpdated(p) => {
+            allowed("prices")
+                && p.changed_by_store_id == store
+                && stamp(&mut p.changed_by_cashier_id)
+        }
+        SyncEvent::InventoryAdjusted(p) => {
+            allowed("adjustments")
+                && (p.store_id == store || allowed("stock_other"))
+                && p.delta != 0
+                && stamp(&mut p.cashier_id)
+                && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM stores WHERE id=$1 AND is_active)",
+                )
+                .bind(p.store_id)
+                .fetch_one(&mut **tx)
+                .await?
+        }
+        SyncEvent::CorteClosed(p) => {
+            allowed("corte") && p.store_id == store && stamp(&mut p.cashier_id)
+        }
+        SyncEvent::CashMovementRecorded(p) => {
+            allowed("corte") && p.store_id == store && stamp(&mut p.cashier_id)
+        }
+        SyncEvent::ExchangeCompleted(p) => {
+            if !allowed("exchanges")
+                || p.store_id != store
+                || p.no_receipt != p.original_ticket_id.is_none()
+                || (p.no_receipt
+                    && !account.is_admin()
+                    && p.pin_authorized_by
+                        .as_deref()
+                        .is_none_or(|name| name.trim().is_empty()))
+                || (!p.no_receipt && p.pin_authorized_by.is_some())
+                || p.returned_items.is_empty()
+                || p.returned_items.iter().any(|i| {
+                    i.quantity <= 0
+                        || i.unit_price_cents.0 < 0
+                        || i.quantity.checked_mul(i.unit_price_cents.0)
+                            != Some(i.line_total_cents.0)
+                })
+                || p.replacement_items.iter().any(|i| {
+                    i.quantity <= 0
+                        || i.unit_price_cents.0 < 0
+                        || i.quantity.checked_mul(i.unit_price_cents.0)
+                            != Some(i.line_total_cents.0)
+                })
+            {
+                return Ok(false);
+            }
+            let returned = p
+                .returned_items
+                .iter()
+                .try_fold(0i64, |n, i| n.checked_add(i.line_total_cents.0));
+            let replacement = p
+                .replacement_items
+                .iter()
+                .try_fold(0i64, |n, i| n.checked_add(i.line_total_cents.0));
+            if returned != Some(p.returned_total_cents.0)
+                || replacement != Some(p.replacement_total_cents.0)
+                || p.replacement_total_cents
+                    .0
+                    .checked_sub(p.returned_total_cents.0)
+                    .map(|n| n.max(0))
+                    != Some(p.difference_cents.0)
+            {
+                return Ok(false);
+            }
+            let expected_settlement = if p.difference_cents.0 > 0 {
+                pos_core::domain::exchange::ExchangeSettlementType::ChargeDiff
+            } else if p.replacement_total_cents.0 < p.returned_total_cents.0 {
+                pos_core::domain::exchange::ExchangeSettlementType::EvenWaivedCredit
+            } else {
+                pos_core::domain::exchange::ExchangeSettlementType::AppliedToExtraItem
+            };
+            if p.settlement_type != expected_settlement {
+                return Ok(false);
+            }
+            if let Some(id) = p.new_ticket_id {
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM sales_tickets WHERE id=$1)",
+                )
+                .bind(id)
+                .fetch_one(&mut **tx)
+                .await?
+                {
+                    return Ok(false);
+                }
+            }
+            match (&mut p.replacement_sale, p.new_ticket_id) {
+                (Some(sale), Some(id))
+                    if sale.ticket_id == id
+                        && sale.store_id == store
+                        && sale.items == p.replacement_items
+                        && sale.total_cents == p.replacement_total_cents =>
+                {
+                    if !stamp(&mut sale.cashier_id) {
+                        return Ok(false);
+                    }
+                }
+                (None, None) if p.replacement_items.is_empty() => {}
+                _ => return Ok(false),
+            }
+            if let Some(id) = p.original_ticket_id {
+                if sqlx::query_scalar::<_,Uuid>("SELECT id FROM sales_tickets WHERE id=$1 AND store_id=$2 AND status='completed' FOR UPDATE").bind(id).bind(store).fetch_optional(&mut **tx).await?.is_none(){return Ok(false)}
+                let mut quantities = std::collections::BTreeMap::<(Uuid, i64), i64>::new();
+                for item in &p.returned_items {
+                    let entry = quantities
+                        .entry((item.product_id, item.unit_price_cents.0))
+                        .or_default();
+                    let Some(qty) = entry.checked_add(item.quantity) else {
+                        return Ok(false);
+                    };
+                    *entry = qty;
+                }
+                for ((product, price), qty) in quantities {
+                    let available=sqlx::query_scalar::<_,i64>("SELECT (COALESCE((SELECT SUM(quantity) FROM sales_ticket_items WHERE ticket_id=$1 AND product_id=$2 AND unit_price_cents=$3),0)-COALESCE((SELECT SUM(r.quantity) FROM exchange_returned_items r JOIN exchanges e ON e.id=r.exchange_id WHERE e.original_ticket_id=$1 AND r.product_id=$2 AND r.unit_price_cents=$3),0))::bigint").bind(id).bind(product).bind(price).fetch_one(&mut **tx).await?;
+                    if qty > available {
+                        return Ok(false);
+                    }
+                }
+            }
+            true
+        }
+        SyncEvent::SaleCompleted(p) => {
+            allowed("checkout")
+                && p.store_id == store
+                && stamp(&mut p.cashier_id)
+                && !p.items.is_empty()
+                && p.items.iter().all(|i| i.quantity > 0)
+        }
+        SyncEvent::ClientUpserted(p) => {
+            (allowed("layaways") || allowed("clients"))
+                && p.store_id == store
+                && !p.full_name.trim().is_empty()
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM clients WHERE id=$1 AND (store_id<>$2 OR NOT $3))",
+                )
+                .bind(p.client_id)
+                .bind(store)
+                .bind(allowed("clients"))
+                .fetch_one(&mut **tx)
+                .await?
+        }
+        SyncEvent::LayawayCancelled(p) => allowed("layaways")
+            && p.store_id == store
+            && sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM layaways WHERE id=$1 AND store_id=$2 AND status='open' FOR UPDATE",
+            )
+            .bind(p.layaway_id)
+            .bind(store)
+            .fetch_optional(&mut **tx)
+            .await?
+            .is_some(),
+        SyncEvent::LayawayOpened(p) => {
+            allowed("layaways")
+                && p.store_id == store
+                && stamp(&mut p.cashier_id)
+                && p.initial_payment_cents.0 >= 0
+                && p.remaining_cents.0 >= 0
+                && p.initial_payment_cents.0.checked_add(p.remaining_cents.0)
+                    == Some(p.total_cents.0)
+                && (p.initial_payment.is_none() || p.initial_payment_cents.0 > 0)
+                && !p.items.is_empty()
+                && p.items.iter().all(|i| i.quantity > 0)
+                && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM clients WHERE id=$1 AND store_id<>$2)",
+                )
+                .bind(p.client_id)
+                .bind(store)
+                .fetch_one(&mut **tx)
+                .await?
+        }
+        SyncEvent::LayawayPaymentRecorded(p) => {
+            if !allowed("layaways")
+                || p.store_id != store
+                || !stamp(&mut p.cashier_id)
+                || p.amount_cents.0 <= 0
+            {
+                return Ok(false);
+            }
             let Some(l)=sqlx::query("SELECT paid_cents, remaining_cents, stock_already_deducted,client_id FROM layaways WHERE id=$1 AND store_id=$2 AND status='open' FOR UPDATE").bind(p.layaway_id).bind(store).fetch_optional(&mut **tx).await? else{return Ok(false)};
-            let remaining:i64=l.get("remaining_cents");
-            if p.amount_cents.0>remaining || p.new_remaining_cents.0!=remaining-p.amount_cents.0 || l.get::<i64,_>("paid_cents").checked_add(p.amount_cents.0)!=Some(p.new_paid_cents.0){return Ok(false)}
-            p.client_id=l.get("client_id"); p.completed=p.new_remaining_cents.0==0;
-            p.deduct_stock=p.completed && !l.get::<bool,_>("stock_already_deducted");
+            let remaining: i64 = l.get("remaining_cents");
+            if p.amount_cents.0 > remaining
+                || p.new_remaining_cents.0 != remaining - p.amount_cents.0
+                || l.get::<i64, _>("paid_cents").checked_add(p.amount_cents.0)
+                    != Some(p.new_paid_cents.0)
+            {
+                return Ok(false);
+            }
+            p.client_id = l.get("client_id");
+            p.completed = p.new_remaining_cents.0 == 0;
+            p.deduct_stock = p.completed && !l.get::<bool, _>("stock_already_deducted");
             p.delete_client=p.completed && !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM layaways WHERE client_id=$1 AND id<>$2 AND status='open')").bind(p.client_id).bind(p.layaway_id).fetch_one(&mut **tx).await?;
             true
         }
@@ -147,8 +382,10 @@ pub async fn push_events(
                 "event origin_role does not match authenticated store role",
             ));
         }
-        if let Err(err) = validate_event_authority(auth.role, &envelope.event) {
-            return Err(SyncApiError::forbidden(err.to_string()));
+        if !matches!(envelope.event, SyncEvent::ExchangeCompleted(_)) {
+            if let Err(err) = validate_event_authority(auth.role, &envelope.event) {
+                return Err(SyncApiError::forbidden(err.to_string()));
+            }
         }
     }
 
@@ -160,23 +397,41 @@ pub async fn push_events(
 
     let mut results = Vec::with_capacity(req.events.len());
     for mut envelope in req.events {
-        let actor=envelope.auth.as_ref().map(|a|a.actor_id);
-        let version=envelope.auth.as_ref().map(|a|a.version);
-        let id=envelope.event_id;
+        let actor = envelope.auth.as_ref().map(|a| a.actor_id);
+        let version = envelope.auth.as_ref().map(|a| a.version);
+        let id = envelope.event_id;
         let existing=sqlx::query_scalar::<_,i64>("SELECT server_seq FROM sync_events WHERE event_id=$1 AND origin_store_id=$2 AND actor_id IS NOT DISTINCT FROM $3").bind(id).bind(auth.store_id).bind(actor).fetch_optional(&mut *tx).await?;
-        if existing.is_some(){
-            results.push(PushEventResult{event_id:id,status:PushEventStatus::Duplicate,server_seq:existing,error:None});
+        if existing.is_some() {
+            results.push(PushEventResult {
+                event_id: id,
+                status: PushEventStatus::Duplicate,
+                server_seq: existing,
+                error: None,
+            });
             continue;
         }
-        if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM disputed_events WHERE event_id=$1)").bind(id).fetch_one(&mut *tx).await? || !authorize(&mut tx,&mut envelope).await?{
-            let reason="Evento sin autorización vigente o datos incompatibles. Requiere conciliación.";
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM disputed_events WHERE event_id=$1)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+            || !authorize(&mut tx, &mut envelope).await?
+        {
+            let reason =
+                "Evento sin autorización vigente o datos incompatibles. Requiere conciliación.";
             let origin_role_str = match envelope.origin_role {
                 StoreRole::Master => "master",
                 StoreRole::Satellite => "satellite",
             };
             sqlx::query("INSERT INTO disputed_events(event_id,store_id,claimed_actor,payload,reason,origin_role,occurred_at,grant_version) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING")
             .bind(id).bind(auth.store_id).bind(actor).bind(serde_json::to_value(&envelope.event).unwrap()).bind(reason).bind(origin_role_str).bind(envelope.occurred_at).bind(version).execute(&mut *tx).await?;
-            results.push(PushEventResult{event_id:id,status:PushEventStatus::Quarantined,server_seq:None,error:Some(reason.into())});
+            results.push(PushEventResult {
+                event_id: id,
+                status: PushEventStatus::Quarantined,
+                server_seq: None,
+                error: Some(reason.into()),
+            });
             continue;
         }
         let role_str = match envelope.origin_role {
@@ -216,16 +471,24 @@ pub async fn push_events(
             });
         } else {
             let existing_seq: Option<i64> =
-                sqlx::query_scalar("SELECT server_seq FROM sync_events WHERE event_id = $1")
-                    .bind(envelope.event_id)
+                sqlx::query_scalar("SELECT server_seq FROM sync_events WHERE event_id = $1 AND origin_store_id=$2 AND actor_id IS NOT DISTINCT FROM $3")
+                    .bind(envelope.event_id).bind(auth.store_id).bind(actor)
                     .fetch_optional(&mut *tx)
                     .await
                     .map_err(|e| SyncApiError::internal(format!("lookup duplicate failed: {e}")))?;
             results.push(PushEventResult {
                 event_id: envelope.event_id,
-                status: PushEventStatus::Duplicate,
+                status: if existing_seq.is_some() {
+                    PushEventStatus::Duplicate
+                } else {
+                    PushEventStatus::Rejected
+                },
                 server_seq: existing_seq,
-                error: None,
+                error: if existing_seq.is_some() {
+                    None
+                } else {
+                    Some("Event ID already used by another principal".into())
+                },
             });
         }
     }
@@ -260,13 +523,14 @@ pub async fn pull_events(
         "SELECT server_seq, event_id, origin_store_id, origin_role, payload_json, occurred_at, received_at
          FROM sync_events
          WHERE server_seq > $1
-           AND origin_store_id <> $2
+           AND (origin_store_id <> $2 OR ($4 AND event_type='inventory_adjusted'))
          ORDER BY server_seq ASC
          LIMIT $3",
     )
     .bind(query.since_seq)
     .bind(auth.store_id)
     .bind(fetch_limit)
+    .bind(query.include_local_adjustments)
     .fetch_all(&state.pool)
     .await
     .map_err(|e| SyncApiError::internal(format!("pull query failed: {e}")))?;
@@ -298,15 +562,15 @@ pub async fn pull_events(
             .try_get("received_at")
             .map_err(|e| SyncApiError::internal(format!("row received_at: {e}")))?;
 
-        let origin_role = parse_store_role(&origin_role_str)
-            .map_err(|e| SyncApiError::internal(e.message))?;
+        let origin_role =
+            parse_store_role(&origin_role_str).map_err(|e| SyncApiError::internal(e.message))?;
         let event: SyncEvent = serde_json::from_value(payload_json)
             .map_err(|e| SyncApiError::internal(format!("decode payload_json: {e}")))?;
 
         events.push(ServerSyncEvent {
             server_seq,
             envelope: SyncEnvelope {
-                auth:None,
+                auth: None,
                 event_id,
                 origin_store_id,
                 origin_role,
@@ -317,21 +581,12 @@ pub async fn pull_events(
         });
     }
 
-    let latest_seq = if has_more {
-        events
-            .last()
-            .map(|e| e.server_seq)
-            .unwrap_or(query.since_seq)
-    } else {
-        let max_seq: i64 = sqlx::query_scalar(
-            "SELECT GREATEST($1::bigint, COALESCE(MAX(server_seq), 0)) FROM sync_events",
-        )
-        .bind(query.since_seq)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|e| SyncApiError::internal(format!("max server_seq failed: {e}")))?;
-        max_seq
-    };
+    // Advance only to a row obtained in this query. A separate MAX query
+    // could include events committed after this page was read.
+    let latest_seq = events
+        .last()
+        .map(|e| e.server_seq)
+        .unwrap_or(query.since_seq);
 
     Ok(Json(PullEventsResponse {
         events,
@@ -355,23 +610,39 @@ pub async fn apply_event_projection(
         SyncEvent::ExchangeCompleted(p) => {
             project_exchange_completed(tx, envelope.event_id, envelope.origin_store_id, p).await
         }
-        SyncEvent::ClientUpserted(p)=>{
+        SyncEvent::ClientUpserted(p) => {
             sqlx::query("INSERT INTO clients(id,store_id,full_name,phone,notes) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO UPDATE SET full_name=excluded.full_name,phone=excluded.phone,notes=excluded.notes,updated_at=now() WHERE clients.store_id=excluded.store_id")
                 .bind(p.client_id).bind(p.store_id).bind(&p.full_name).bind(&p.phone).bind(&p.notes).execute(&mut **tx).await?;
             Ok(())
         }
-        SyncEvent::LayawayCancelled(p)=>{
+        SyncEvent::LayawayCancelled(p) => {
             let restore=sqlx::query_scalar::<_,bool>("UPDATE layaways SET status='cancelled', updated_at=$3 WHERE id=$1 AND store_id=$2 AND status='open' RETURNING stock_already_deducted")
                 .bind(p.layaway_id).bind(p.store_id).bind(p.cancelled_at).fetch_optional(&mut **tx).await?;
-            if restore==Some(true){
-                let items=sqlx::query("SELECT product_id,quantity FROM layaway_items WHERE layaway_id=$1 ORDER BY id").bind(p.layaway_id).fetch_all(&mut **tx).await?;
-                for (i,item) in items.iter().enumerate(){
-                    apply_inventory_delta_row(tx,Uuid::new_v5(&envelope.event_id,format!("cancel:{i}").as_bytes()),p.store_id,envelope.origin_store_id,item.get("product_id"),item.get("quantity"),"layaway_cancelled",Some(p.layaway_id),envelope.auth.as_ref().map(|a|a.actor_id)).await?;
+            if restore == Some(true) {
+                let items = sqlx::query(
+                    "SELECT product_id,quantity FROM layaway_items WHERE layaway_id=$1 ORDER BY id",
+                )
+                .bind(p.layaway_id)
+                .fetch_all(&mut **tx)
+                .await?;
+                for (i, item) in items.iter().enumerate() {
+                    apply_inventory_delta_row(
+                        tx,
+                        Uuid::new_v5(&envelope.event_id, format!("cancel:{i}").as_bytes()),
+                        p.store_id,
+                        envelope.origin_store_id,
+                        item.get("product_id"),
+                        item.get("quantity"),
+                        "layaway_cancelled",
+                        Some(p.layaway_id),
+                        envelope.auth.as_ref().map(|a| a.actor_id),
+                    )
+                    .await?;
                 }
             }
             Ok(())
         }
-        SyncEvent::LayawayOpened(p) => project_layaway_opened(tx, p).await,
+        SyncEvent::LayawayOpened(p) => project_layaway_opened(tx, envelope.event_id, p).await,
         SyncEvent::LayawayPaymentRecorded(p) => {
             project_layaway_payment(tx, envelope.event_id, envelope.origin_store_id, p).await
         }
@@ -380,6 +651,7 @@ pub async fn apply_event_projection(
         }
         SyncEvent::CorteClosed(p) => project_corte_closed(tx, p).await,
         SyncEvent::CashMovementRecorded(p) => project_cash_movement(tx, p).await,
+        SyncEvent::UnverifiableLegacy(_) => Ok(()),
     }
 }
 
@@ -390,11 +662,10 @@ async fn resolve_existing_cashier(
     let Some(id) = cashier_id else {
         return Ok(None);
     };
-    let exists: Option<Uuid> =
-        sqlx::query_scalar("SELECT id FROM cashiers WHERE id = $1 LIMIT 1")
-            .bind(id)
-            .fetch_optional(&mut **tx)
-            .await?;
+    let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM cashiers WHERE id = $1 LIMIT 1")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await?;
     Ok(exists)
 }
 
@@ -450,10 +721,27 @@ async fn project_product_upserted(
     tx: &mut Transaction<'_, Postgres>,
     p: &ProductUpsertPayload,
 ) -> Result<(), sqlx::Error> {
-    let department=if let (Some(id),Some(name))=(p.department_id,p.department_name.as_deref()){
+    let department: Option<Uuid> = if let (Some(id), Some(name)) =
+        (p.department_id, p.department_name.as_deref())
+    {
         sqlx::query("INSERT INTO departments(id,name,updated_at) VALUES($1,$2,now()) ON CONFLICT DO NOTHING").bind(id).bind(name).execute(&mut **tx).await?;
-        Some(sqlx::query_scalar("SELECT id FROM departments WHERE id=$1 OR name=$2 ORDER BY id=$1 DESC LIMIT 1").bind(id).bind(name).fetch_one(&mut **tx).await?)
-    }else{p.department_id};
+        Some(
+            sqlx::query_scalar(
+                "SELECT id FROM departments WHERE id=$1 OR name=$2 ORDER BY id=$1 DESC LIMIT 1",
+            )
+            .bind(id)
+            .bind(name)
+            .fetch_one(&mut **tx)
+            .await?,
+        )
+    } else if let Some(id) = p.department_id {
+        sqlx::query_scalar("SELECT id FROM departments WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await?
+    } else {
+        None
+    };
     sqlx::query(
         "INSERT INTO products (
             id, barcode, sku, name, department_id, group_id, size, color,
@@ -570,6 +858,26 @@ async fn project_department_upserted(
     tx: &mut Transaction<'_, Postgres>,
     p: &DepartmentUpsertPayload,
 ) -> Result<(), sqlx::Error> {
+    let name_conflict: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM departments WHERE LOWER(name) = LOWER($1) AND id <> $2 LIMIT 1",
+    )
+    .bind(&p.name)
+    .bind(p.department_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(existing_id) = name_conflict {
+        sqlx::query(
+            "UPDATE departments
+             SET updated_at = $1, deleted_at = $2
+             WHERE id = $3",
+        )
+        .bind(p.updated_at)
+        .bind(p.deleted_at)
+        .bind(existing_id)
+        .execute(&mut **tx)
+        .await?;
+        return Ok(());
+    }
     sqlx::query(
         "INSERT INTO departments (id, name, updated_at, deleted_at)
          VALUES ($1, $2, $3, $4)
@@ -675,8 +983,10 @@ async fn project_sale_completed(
             .execute(&mut **tx)
             .await?;
 
-            let item_event_id =
-                Uuid::new_v5(&event_id, format!("sale:{idx}:{}", item.product_id).as_bytes());
+            let item_event_id = Uuid::new_v5(
+                &event_id,
+                format!("sale:{idx}:{}", item.product_id).as_bytes(),
+            );
             apply_inventory_delta_row(
                 tx,
                 item_event_id,
@@ -719,6 +1029,9 @@ async fn project_exchange_completed(
     origin_store_id: Uuid,
     p: &ExchangeCompletedPayload,
 ) -> Result<(), sqlx::Error> {
+    if let Some(sale) = &p.replacement_sale {
+        project_sale_completed(tx, event_id, origin_store_id, sale).await?;
+    }
     let settlement_str = serde_json::to_string(&p.settlement_type)
         .unwrap_or_else(|_| "\"charge_diff\"".to_string())
         .trim_matches('"')
@@ -784,25 +1097,6 @@ async fn project_exchange_completed(
             )
             .await?;
         }
-
-        for (idx, item) in p.replacement_items.iter().enumerate() {
-            let item_event_id = Uuid::new_v5(
-                &event_id,
-                format!("exchange_out:{idx}:{}", item.product_id).as_bytes(),
-            );
-            apply_inventory_delta_row(
-                tx,
-                item_event_id,
-                p.store_id,
-                origin_store_id,
-                item.product_id,
-                -item.quantity,
-                "exchange_out",
-                Some(p.exchange_id),
-                None,
-            )
-            .await?;
-        }
     }
 
     Ok(())
@@ -810,6 +1104,7 @@ async fn project_exchange_completed(
 
 async fn project_layaway_opened(
     tx: &mut Transaction<'_, Postgres>,
+    event_id: Uuid,
     p: &LayawayOpenedPayload,
 ) -> Result<(), sqlx::Error> {
     let valid_cashier = resolve_existing_cashier(tx, p.cashier_id).await?;
@@ -828,9 +1123,9 @@ async fn project_layaway_opened(
     let inserted: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO layaways (
             id, store_id, client_id, client_name_snapshot, ticket_number,
-            total_cents, paid_cents, remaining_cents, status, cashier_id, opened_at
+            total_cents, paid_cents, remaining_cents, status, cashier_id, opened_at, paid_at, stock_already_deducted
          )
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'open',$9,$10)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CASE WHEN $8=0 THEN 'paid' ELSE 'open' END,$9,$10,CASE WHEN $8=0 THEN $10 ELSE NULL END,$8=0)
          ON CONFLICT (id) DO NOTHING
          RETURNING id",
     )
@@ -848,7 +1143,7 @@ async fn project_layaway_opened(
     .await?;
 
     if inserted.is_some() {
-        for item in &p.items {
+        for (idx, item) in p.items.iter().enumerate() {
             sqlx::query(
                 "INSERT INTO layaway_items (
                     id, layaway_id, product_id, barcode_snapshot, product_name_snapshot,
@@ -866,6 +1161,27 @@ async fn project_layaway_opened(
             .bind(item.line_total_cents.0)
             .execute(&mut **tx)
             .await?;
+            if p.remaining_cents.0 == 0 {
+                apply_inventory_delta_row(
+                    tx,
+                    Uuid::new_v5(&event_id, format!("layaway_open:{idx}").as_bytes()),
+                    p.store_id,
+                    p.store_id,
+                    item.product_id,
+                    -item.quantity,
+                    "layaway_complete",
+                    Some(p.layaway_id),
+                    valid_cashier,
+                )
+                .await?;
+            }
+        }
+        if let Some(pay) = &p.initial_payment {
+            sqlx::query("INSERT INTO layaway_payments(id,layaway_id,store_id,amount_cents,payment_method,reference,cashier_id,paid_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO NOTHING")
+                .bind(pay.payment_id).bind(p.layaway_id).bind(p.store_id).bind(p.initial_payment_cents.0).bind(&pay.payment_method).bind(&pay.reference).bind(valid_cashier).bind(p.opened_at).execute(&mut **tx).await?;
+        }
+        if p.remaining_cents.0 == 0 {
+            sqlx::query("DELETE FROM clients WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM layaways WHERE client_id=$1 AND status='open')").bind(p.client_id).execute(&mut **tx).await?;
         }
     }
 
@@ -903,6 +1219,7 @@ async fn project_layaway_payment(
          SET paid_cents = $2,
              remaining_cents = $3,
              status = $4,
+             stock_already_deducted = stock_already_deducted OR $5,
              paid_at = CASE WHEN $5 THEN $6 ELSE paid_at END,
              updated_at = NOW()
          WHERE id = $1",
@@ -917,12 +1234,11 @@ async fn project_layaway_payment(
     .await?;
 
     if p.deduct_stock {
-        let items = sqlx::query(
-            "SELECT product_id, quantity FROM layaway_items WHERE layaway_id = $1",
-        )
-        .bind(p.layaway_id)
-        .fetch_all(&mut **tx)
-        .await?;
+        let items =
+            sqlx::query("SELECT product_id, quantity FROM layaway_items WHERE layaway_id = $1")
+                .bind(p.layaway_id)
+                .fetch_all(&mut **tx)
+                .await?;
 
         for (idx, row) in items.iter().enumerate() {
             let product_id: Uuid = row.try_get("product_id")?;

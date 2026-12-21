@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { listPendingConflicts, resolveConflict } from '../lib/ipc';
-import { Account, Grant, labels, protectedInvoke, routine } from '../lib/session';
+import { Account, labels, protectedInvoke, routine } from '../lib/session';
 import type { ConflictResolutionAction, PendingConflictDto } from '../types/pos';
 
-const all = Object.keys(labels) as Grant[];
+const all = Object.keys(labels) as (keyof typeof labels)[];
 const empty = { id: '', username: '', enabled: true, grants: routine };
 
 export function Accounts({
@@ -17,6 +17,7 @@ export function Accounts({
 }) {
   const [tab, setTab] = useState<'accounts' | 'conflicts'>(initialTab);
   const [list, setList] = useState<Account[]>([]);
+  const [reviews, setReviews] = useState<Account[]>([]);
   const [form, setForm] = useState<Account>(empty);
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -29,7 +30,10 @@ export function Accounts({
   const [notes, setNotes] = useState<Record<string, string>>({});
 
   async function load() {
-    try { setList(await protectedInvoke<Account[]>('cashier_list')); }
+    try {
+      setList(await protectedInvoke<Account[]>('cashier_list'));
+      setReviews(await protectedInvoke<Account[]>('cashier_review_candidates'));
+    }
     catch (err) { setMessage(String(err)); }
   }
   async function loadConflicts() {
@@ -51,12 +55,26 @@ export function Accounts({
     if (busy) return;
     setBusy(true);
     try {
-      await protectedInvoke('cashier_save', { input: {
+      await protectedInvoke('cashier_save', { version: form.version ?? null, input: {
         ...form, username: form.username.trim(), id: form.id || null, password: password || null,
       } });
       setForm(empty);
       setPassword('');
       setMessage('Cuenta guardada.');
+      refresh();
+      await load();
+    } catch (err) { setMessage(String(err)); }
+    finally { setBusy(false); }
+  }
+  async function review(account: Account, standard: boolean) {
+    if (busy || !window.confirm(standard
+      ? `¿Convertir a ${account.username} en Cajero con los nuevos permisos?`
+      : `¿Conservar los permisos personalizados de ${account.username}?`)) return;
+    setBusy(true);
+    try {
+      await protectedInvoke('cashier_review', { input: { id: account.id, version: account.version, standard } });
+      setForm(empty);
+      setMessage('Revisión guardada.');
       refresh();
       await load();
     } catch (err) { setMessage(String(err)); }
@@ -121,6 +139,17 @@ export function Accounts({
       {tab === 'accounts' ? (
         <form className="account-form" onSubmit={save}>
           <h2>Cuentas de todas las sucursales</h2>
+          {reviews.length > 0 && <section>
+            <h3>Revisión de permisos anteriores</h3>
+            <p>Confirma las cuentas Cajero o conserva los permisos personalizados. Historial ya no incluye reimpresión. Configuración administrativa y cuentas requieren todos los permisos.</p>
+            {reviews.map(account => <div key={account.id}>
+              <strong>{account.username}{account.enabled ? '' : ' (desactivada)'}</strong>
+              {account.grants.includes('checkout') && account.grants.includes('layaways')
+                && account.grants.every(g => g === 'checkout' || g === 'layaways') &&
+                <button type="button" disabled={busy} onClick={() => void review(account, true)}>Confirmar Cajero</button>}
+              <button type="button" disabled={busy} onClick={() => void review(account, false)}>Conservar personalizada</button>
+            </div>)}
+          </section>}
           <label>Cuenta
             <select value={form.id} autoFocus onChange={e => {
               setForm(list.find(a => a.id === e.target.value) ?? empty);

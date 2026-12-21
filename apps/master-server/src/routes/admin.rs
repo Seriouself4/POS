@@ -92,13 +92,29 @@ pub struct StoreInventoryRow {
     pub quantity: i64,
 }
 
+pub(super) fn restrict_stock(admin: &AdminPrincipal, target: Uuid) -> Result<(), AdminError> {
+    if admin.store.as_ref().is_some_and(|s| s.store_id != target)
+        && !admin
+            .account
+            .as_ref()
+            .is_some_and(|a| a.allows("stock_other"))
+    {
+        return Err(AdminError {
+            status: StatusCode::FORBIDDEN,
+            message: "Sin acceso a otra tienda".into(),
+        });
+    }
+    Ok(())
+}
+
 pub async fn list_stores(
     _admin: AdminPrincipal,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<StoreInfo>>, AdminError> {
     let rows = sqlx::query(
-        "SELECT id, code, name, role, is_active, created_at FROM stores ORDER BY created_at ASC",
+        "SELECT id, code, name, role, is_active, created_at FROM stores WHERE ($1::uuid IS NULL OR id=$1) ORDER BY created_at ASC",
     )
+    .bind(_admin.store.as_ref().filter(|_| !_admin.account.as_ref().is_some_and(|a| a.allows("stock_other") || a.allows("reports"))).map(|s|s.store_id))
     .fetch_all(&state.pool)
     .await
     .map_err(|e| AdminError {
@@ -208,13 +224,17 @@ pub async fn adjust_inventory(
     State(state): State<AppState>,
     Json(req): Json<AdminInventoryAdjustRequest>,
 ) -> Result<Json<AdminInventoryAdjustResponse>, AdminError> {
-    let store=admin.store.ok_or_else(||AdminError{status:StatusCode::FORBIDDEN,message:"Falta la tienda".into()})?;
-    let origin_store_id=store.store_id;
+    restrict_stock(&admin, req.target_store_id)?;
+    let store = admin.store.ok_or_else(|| AdminError {
+        status: StatusCode::FORBIDDEN,
+        message: "Falta la tienda".into(),
+    })?;
+    let origin_store_id = store.store_id;
     let event_id = req.event_id.unwrap_or_else(Uuid::new_v4);
     let envelope = SyncEnvelope {
         event_id,
         origin_store_id,
-        auth:None,
+        auth: None,
         origin_role: store.role,
         occurred_at: Utc::now(),
         event: SyncEvent::InventoryAdjusted(InventoryAdjustedPayload {
@@ -291,7 +311,17 @@ pub async fn get_inventory(
     State(state): State<AppState>,
     Query(query): Query<InventoryQuery>,
 ) -> Result<Json<Vec<StoreInventoryRow>>, AdminError> {
-    let rows = match query.store_id {
+    let scope = _admin
+        .store
+        .as_ref()
+        .filter(|_| {
+            !_admin
+                .account
+                .as_ref()
+                .is_some_and(|a| a.allows("stock_other"))
+        })
+        .map(|s| s.store_id);
+    let rows = match scope.or(query.store_id) {
         Some(store_id) => sqlx::query(
             "SELECT store_id, product_id, quantity FROM store_inventory WHERE store_id = $1 ORDER BY product_id ASC",
         )
@@ -317,6 +347,7 @@ pub async fn get_store_inventory(
     State(state): State<AppState>,
     AxumPath(store_id): AxumPath<Uuid>,
 ) -> Result<Json<Vec<StoreInventoryRow>>, AdminError> {
+    restrict_stock(&_admin, store_id)?;
     let rows = sqlx::query(
         "SELECT store_id, product_id, quantity FROM store_inventory WHERE store_id = $1 ORDER BY product_id ASC",
     )
@@ -331,7 +362,9 @@ pub async fn get_store_inventory(
     rows_to_inventory(rows)
 }
 
-fn rows_to_inventory(rows: Vec<sqlx::postgres::PgRow>) -> Result<Json<Vec<StoreInventoryRow>>, AdminError> {
+fn rows_to_inventory(
+    rows: Vec<sqlx::postgres::PgRow>,
+) -> Result<Json<Vec<StoreInventoryRow>>, AdminError> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         out.push(StoreInventoryRow {

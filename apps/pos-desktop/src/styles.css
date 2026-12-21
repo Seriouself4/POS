@@ -51,7 +51,7 @@ body,
   padding: 0;
   height: 100%;
   font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-  font-size: 13px;
+  font-size: calc(13px * var(--pos-text-scale, 1));
   color: var(--text-primary);
   background: var(--bg-app);
 }
@@ -82,13 +82,13 @@ body,
 
 .pos-brand h1 {
   margin: 0;
-  font-size: 15px;
+  font-size: calc(15px * var(--pos-text-scale, 1));
   font-weight: 700;
   letter-spacing: 0.3px;
 }
 
 .role-badge {
-  font-size: 11px;
+  font-size: calc(11px * var(--pos-text-scale, 1));
   font-weight: 700;
   padding: 2px 7px;
   border-radius: 3px;
@@ -109,7 +109,7 @@ body,
   display: flex;
   align-items: center;
   gap: 12px;
-  font-size: 12px;
+  font-size: calc(12px * var(--pos-text-scale, 1));
   color: var(--text-on-dark-muted);
 }
 
@@ -127,7 +127,7 @@ body,
   background: rgba(250, 250, 249, 0.08);
   color: var(--text-on-dark);
   padding: 5px 10px;
-  font-size: 12px;
+  font-size: calc(12px * var(--pos-text-scale, 1));
   font-weight: 600;
   border-radius: 3px;
   cursor: pointer;
@@ -173,7 +173,7 @@ body,
   border: none;
   border-radius: 3px;
   padding: 4px 10px;
-  font-size: 12px;
+  font-size: calc(12px * var(--pos-text-scale, 1));
   font-weight: 600;
   cursor: pointer;
 }
@@ -207,7 +207,7 @@ body,
 
 .panel-header h2 {
   margin: 0;
-  font-size: 15px;
+  font-size: calc(15px * var(--pos-text-scale, 1));
   color: var(--bg-header);
 }
 
@@ -244,7 +244,7 @@ body,
 }
 
 .field label {
-  font-size: 11px;
+  font-size: calc(11px * var(--pos-text-scale, 1));
   font-weight: 600;
   color: var(--text-muted);
 }
@@ -259,7 +259,7 @@ textarea {
   border: 1px solid var(--border-strong);
   border-radius: 3px;
   padding: 5px 8px;
-  font-size: 13px;
+  font-size: calc(13px * var(--pos-text-scale, 1));
   font-family: inherit;
   background: var(--bg-input);
   color: var(--text-primary);
@@ -277,7 +277,7 @@ textarea:focus {
   background: var(--bg-btn);
   color: var(--text-primary);
   padding: 5px 10px;
-  font-size: 12px;
+  font-size: calc(12px * var(--pos-text-scale, 1));
   font-weight: 600;
   border-radius: 3px;
   cursor: pointer;
@@ -340,7 +340,7 @@ table.pos-table th {
   color: var(--text-primary);
   text-align: left;
   padding: 6px 8px;
-  font-size: 12px;
+  font-size: calc(12px * var(--pos-text-scale, 1));
   font-weight: 700;
   border-bottom: 1px solid var(--border-strong);
   position: sticky;
@@ -378,7 +378,7 @@ table.pos-table td.cant-col {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-size: 12px;
+  font-size: calc(12px * var(--pos-text-scale, 1));
   font-variant-numeric: tabular-nums;
 }
 
@@ -464,7 +464,7 @@ table.pos-table td.cant-col {
 }
 
 .sales-total-amount {
-  font-size: 32px;
+  font-size: calc(32px * var(--pos-text-scale, 1));
   font-weight: 800;
   color: var(--accent-blue);
   font-variant-numeric: tabular-nums;
@@ -484,7 +484,7 @@ table.pos-table td.cant-col {
   color: inherit;
   border-radius: 3px;
   padding: 2px 8px;
-  font-size: 11px;
+  font-size: calc(11px * var(--pos-text-scale, 1));
   font-weight: 600;
   cursor: pointer;
   flex-shrink: 0;
@@ -525,13 +525,13 @@ table.pos-table td.cant-col {
 }
 
 .kpi-card .kpi-label {
-  font-size: 11px;
+  font-size: calc(11px * var(--pos-text-scale, 1));
   color: var(--text-muted);
   font-weight: 600;
 }
 
 .kpi-card .kpi-value {
-  font-size: 18px;
+  font-size: calc(18px * var(--pos-text-scale, 1));
   font-weight: 700;
   margin-top: 2px;
   font-variant-numeric: tabular-nums;
@@ -583,7 +583,7 @@ table.pos-table td.cant-col {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
-  font-size: 11px;
+  font-size: calc(11px * var(--pos-text-scale, 1));
   color: var(--text-primary);
 }
 
@@ -599,7 +599,7 @@ table.pos-table td.cant-col {
   border-radius: 2px;
   padding: 1px 4px;
   font-family: monospace;
-  font-size: 11px;
+  font-size: calc(11px * var(--pos-text-scale, 1));
   font-weight: 700;
 }
 
@@ -622,7 +622,7 @@ table.pos-table td.cant-col {
   background: var(--bg-panel);
   color: var(--text-primary);
   padding: 5px 12px;
-  font-size: 12px;
+  font-size: calc(12px * var(--pos-text-scale, 1));
   font-weight: 700;
   border-radius: 3px;
   cursor: pointer;
@@ -646,7 +646,7 @@ table.pos-table td.cant-col {
   height: 18px;
   padding: 0 5px;
   border-radius: 999px;
-  font-size: 11px;
+  font-size: calc(11px * var(--pos-text-scale, 1));
   font-weight: 700;
   background: var(--accent-amber);
   color: var(--text-on-dark);
@@ -716,3 +716,5 @@ table.pos-table td.cant-col {
 }
 .pos-status-strip, .pos-topbar, .pos-nav { flex-wrap: wrap; }
 .account-card [role=alert] { color: var(--text-danger); }
+
+.nav-btn:disabled { opacity: .55; cursor: not-allowed; }

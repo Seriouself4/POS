@@ -10,7 +10,7 @@ use crate::money::Money;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncEnvelope {
-    #[serde(default,skip_serializing_if="Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<crate::accounts::EventAuth>,
     pub event_id: Uuid,
     pub origin_store_id: Uuid,
@@ -35,6 +35,7 @@ pub enum SyncEvent {
     InventoryAdjusted(InventoryAdjustedPayload),
     CorteClosed(CorteClosedPayload),
     CashMovementRecorded(CashMovementPayload),
+    UnverifiableLegacy(serde_json::Value),
 }
 
 impl SyncEvent {
@@ -53,6 +54,7 @@ impl SyncEvent {
             Self::InventoryAdjusted(_) => "inventory_adjusted",
             Self::CorteClosed(_) => "corte_closed",
             Self::CashMovementRecorded(_) => "cash_movement_recorded",
+            Self::UnverifiableLegacy(_) => "unverifiable_legacy",
         }
     }
 }
@@ -174,6 +176,8 @@ pub struct ExchangeCompletedPayload {
     pub difference_cents: Money,
     pub returned_items: Vec<ExchangeLinePayload>,
     pub replacement_items: Vec<SaleLinePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_sale: Option<SaleCompletedPayload>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,10 +200,19 @@ pub struct LayawayOpenedPayload {
     pub ticket_number: Option<String>,
     pub total_cents: Money,
     pub initial_payment_cents: Money,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_payment: Option<LayawayInitialPaymentPayload>,
     pub remaining_cents: Money,
     pub cashier_id: Option<Uuid>,
     pub opened_at: DateTime<Utc>,
     pub items: Vec<LayawayItemPayload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayawayInitialPaymentPayload {
+    pub payment_id: Uuid,
+    pub payment_method: String,
+    pub reference: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +318,8 @@ pub struct PullEventsQuery {
     pub since_seq: i64,
     pub limit: Option<i64>,
     pub store_id: Option<Uuid>,
+    #[serde(default)]
+    pub include_local_adjustments: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

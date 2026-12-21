@@ -27,6 +27,7 @@ pub struct AdminPrincipal {
     pub store: Option<AuthenticatedStore>,
     pub actor: Option<Uuid>,
     pub grant_version: Option<i64>,
+    pub account: Option<pos_core::accounts::Account>,
 }
 
 #[derive(Debug, Serialize)]
@@ -102,10 +103,11 @@ async fn authenticate_store_token(
     })?;
 
     for row in rows {
-        let stored_hash: Option<String> = row.try_get("api_token_hash").map_err(|e| AuthRejection {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("auth column error: {e}"),
-        })?;
+        let stored_hash: Option<String> =
+            row.try_get("api_token_hash").map_err(|e| AuthRejection {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: format!("auth column error: {e}"),
+            })?;
         if let Some(stored_hash) = stored_hash {
             if constant_time_eq(stored_hash.as_bytes(), token_hash.as_bytes()) {
                 let role_str: String = row.try_get("role").map_err(|e| AuthRejection {
@@ -159,22 +161,55 @@ impl FromRequestParts<AppState> for AdminPrincipal {
         let token = extract_bearer_token(parts)?;
         let path = parts.uri.path();
         // Infrastructure token only provisions devices and triggers scheduled backups.
-        if matches!(path, "/api/v1/admin/stores"|"/api/v1/admin/backup"|"/api/v1/admin/backup/run")
-          && state.admin_token.as_ref().is_some_and(|t|constant_time_eq(token.as_bytes(),t.as_bytes())) {
-            return Ok(Self {store:None, actor:None, grant_version:None});
+        if matches!(
+            path,
+            "/api/v1/admin/stores" | "/api/v1/admin/backup" | "/api/v1/admin/backup/run"
+        ) && state
+            .admin_token
+            .as_ref()
+            .is_some_and(|t| constant_time_eq(token.as_bytes(), t.as_bytes()))
+        {
+            return Ok(Self {
+                store: None,
+                actor: None,
+                grant_version: None,
+                account: None,
+            });
         }
         let store = authenticate_store_token(state, token).await?;
-        let grant=match path {
-            "/api/v1/admin/reports/sales"=>"reports",
-            "/api/v1/admin/reports/restock-queue"=>"restock",
-            "/api/v1/admin/reports/restock-queue/reset"=>"restock_reset",
-            "/api/v1/admin/inventory/adjust"=>"adjustments",
-            "/api/v1/admin/inventory"=>"adjustments",
-            _ if path.starts_with("/api/v1/admin/inventory/")=>"adjustments",
-            _=>"configuration",
+        let grant = match path {
+            "/api/v1/admin/reports/sales" => "reports_local",
+            "/api/v1/admin/stores" if parts.method == axum::http::Method::GET => {
+                "stock_local|reports_local"
+            }
+            _ if parts.method == axum::http::Method::GET
+                && path.starts_with("/api/v1/admin/inventory") =>
+            {
+                "stock_local"
+            }
+            "/api/v1/admin/reports/restock-queue" => "restock",
+            "/api/v1/admin/reports/restock-queue/reset" => "restock_reset",
+            "/api/v1/admin/inventory/adjust" => "adjustments",
+            "/api/v1/admin/inventory" => "adjustments",
+            _ if path.starts_with("/api/v1/admin/inventory/") => "adjustments",
+            _ => "admin",
         };
-        let actor=crate::routes::accounts::principal(&state.pool,store.store_id,&parts.headers,grant).await?;
-        crate::routes::accounts::audit(&mut *state.pool.acquire().await?,Some(actor.id),Some(store.store_id),path,None).await?;
-        Ok(Self {store:Some(store),actor:Some(actor.id),grant_version:Some(actor.version)})
+        let actor =
+            crate::routes::accounts::principal(&state.pool, store.store_id, &parts.headers, grant)
+                .await?;
+        crate::routes::accounts::audit(
+            &mut *state.pool.acquire().await?,
+            Some(actor.id),
+            Some(store.store_id),
+            path,
+            None,
+        )
+        .await?;
+        Ok(Self {
+            store: Some(store),
+            actor: Some(actor.id),
+            grant_version: Some(actor.version),
+            account: Some(actor),
+        })
     }
 }

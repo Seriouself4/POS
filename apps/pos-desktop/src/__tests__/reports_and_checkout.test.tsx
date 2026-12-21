@@ -81,7 +81,6 @@ const MASTER_STATUS: StoreStatusDto = {
   printerName: 'EPSON-TM',
   cashDrawerEnabled: true,
   hasSyncToken: true,
-  isDefaultEmptyDb: false,
 };
 
 const SATELLITE_STATUS: StoreStatusDto = {
@@ -257,7 +256,7 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     expect(screen.queryByRole('tab', { name: /Por surtir/ })).not.toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: 'Ventas / Reportes' })).not.toBeInTheDocument();
     await waitFor(() => {
-      expect(mockedIpc.listInventory).toHaveBeenCalledTimes(2);
+      expect(mockedIpc.listInventory).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -372,11 +371,11 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     }));
 
     render(
-      <SalesReportPanel
+      <Grants.Provider value={admin}><SalesReportPanel
         storeStatus={MASTER_STATUS}
         stores={STORES}
         onNotify={onNotify}
-      />,
+      /></Grants.Provider>,
     );
 
     await waitFor(() => {
@@ -462,6 +461,23 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     });
   });
 
+  it('queries and exports only the local store for a local report grant', async () => {
+    const onNotify = vi.fn();
+    render(<Grants.Provider value={['reports_local']}>
+      <SalesReportPanel storeStatus={SATELLITE_STATUS} stores={STORES} onNotify={onNotify} />
+    </Grants.Provider>);
+    await waitFor(() => expect(mockedIpc.getSalesReport).toHaveBeenCalledWith(
+      expect.objectContaining({ storeId: SATELLITE_STATUS.storeId }),
+    ));
+    expect(screen.queryByLabelText('Sucursal')).toBeNull();
+    const exportButton = screen.getByRole('button', {name: 'Exportar CSV'});
+    await waitFor(() => expect(exportButton).toBeEnabled());
+    fireEvent.click(exportButton);
+    await waitFor(() => expect(mockedIpc.exportSalesReportCsv).toHaveBeenCalledWith(
+      expect.objectContaining({ query: expect.objectContaining({storeId: SATELLITE_STATUS.storeId}) }),
+    ));
+  });
+
   it('SalesView renders piece counts and supports checkout arrow cycling, auto-focus, and numeric auto-routing without breaking caret editing', async () => {
     const cart: CartLine[] = [
       { product: PRODUCTS[0], qty: 2, unitPriceCents: 49900 },
@@ -485,7 +501,6 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
         onCloseCheckout={noop}
         onOpenExchange={noop}
         onReprintLast={noop}
-        onOpenDrawer={noop}
         historyOpen={false}
         onSetHistoryOpen={noop}
         cashierName="Cajero"

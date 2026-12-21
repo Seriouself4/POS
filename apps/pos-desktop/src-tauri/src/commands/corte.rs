@@ -1,10 +1,10 @@
 use chrono::Utc;
-use rusqlite::{Connection, params};
+use rusqlite::{params, Connection};
 use uuid::Uuid;
 
 use crate::db::{
-    AppState, CorteClosedDto, CorteSummaryDto, active_store_id, enqueue_outbox,
-    ensure_default_cashier,
+    active_store_id, enqueue_outbox, ensure_default_cashier, AppState, CorteClosedDto,
+    CorteSummaryDto,
 };
 
 fn compute_corte_summary(

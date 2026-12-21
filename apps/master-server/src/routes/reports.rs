@@ -79,8 +79,20 @@ pub struct ResetRestockQueueRequest {
 pub async fn get_sales_report(
     admin: AdminPrincipal,
     State(state): State<AppState>,
-    Query(query): Query<SalesReportQuery>,
+    Query(mut query): Query<SalesReportQuery>,
 ) -> Result<Json<SalesReportResponseDto>, AdminError> {
+    if !admin.account.as_ref().is_some_and(|a| a.allows("reports")) {
+        query.store_id = Some(
+            admin
+                .store
+                .as_ref()
+                .ok_or_else(|| AdminError {
+                    status: StatusCode::FORBIDDEN,
+                    message: "Falta la tienda".into(),
+                })?
+                .store_id,
+        );
+    }
     if query.end_utc <= query.start_utc {
         return Err(AdminError {
             status: StatusCode::BAD_REQUEST,
@@ -267,6 +279,7 @@ pub async fn get_restock_queue(
     State(state): State<AppState>,
     Query(query): Query<RestockQueueQuery>,
 ) -> Result<Json<RestockQueueResponseDto>, AdminError> {
+    super::admin::restrict_stock(&admin, query.store_id)?;
     let store_name = resolve_store_name(&state, query.store_id).await?;
     let mut conn = state
         .pool
@@ -276,7 +289,11 @@ pub async fn get_restock_queue(
     crate::routes::accounts::audit(
         &mut conn,
         admin.actor,
-        admin.store.as_ref().map(|s| s.store_id).or(Some(query.store_id)),
+        admin
+            .store
+            .as_ref()
+            .map(|s| s.store_id)
+            .or(Some(query.store_id)),
         "reports_restock_queue",
         Some(query.store_id),
     )
@@ -287,14 +304,13 @@ pub async fn get_restock_queue(
     })?;
     drop(conn);
 
-    let setting_row = sqlx::query(
-        "SELECT value_json FROM app_settings WHERE store_id = $1 AND key = $2",
-    )
-    .bind(query.store_id)
-    .bind(RESTOCK_CUTOFF_SETTING_KEY)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|e| internal_error("read restock cutoff setting failed", e))?;
+    let setting_row =
+        sqlx::query("SELECT value_json FROM app_settings WHERE store_id = $1 AND key = $2")
+            .bind(query.store_id)
+            .bind(RESTOCK_CUTOFF_SETTING_KEY)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| internal_error("read restock cutoff setting failed", e))?;
 
     let persisted_cutoff: Option<DateTime<Utc>> = setting_row
         .and_then(|row| row.try_get::<Value, _>("value_json").ok())
@@ -402,8 +418,7 @@ pub async fn get_restock_queue(
     .await
     .map_err(|e| internal_error("query master restock movements failed", e))?;
 
-    let mut restocked_by_product: HashMap<Uuid, i64> =
-        HashMap::with_capacity(restocked_rows.len());
+    let mut restocked_by_product: HashMap<Uuid, i64> = HashMap::with_capacity(restocked_rows.len());
     for row in restocked_rows {
         let product_id: Uuid = row
             .try_get("product_id")
@@ -517,6 +532,7 @@ pub async fn reset_restock_queue(
     State(state): State<AppState>,
     Json(req): Json<ResetRestockQueueRequest>,
 ) -> Result<Json<ResetRestockQueueResponseDto>, AdminError> {
+    super::admin::restrict_stock(&admin, req.store_id)?;
     let _store_name = resolve_store_name(&state, req.store_id).await?;
     let cutoff = req.cutoff_utc.unwrap_or_else(Utc::now);
     let now = Utc::now();
@@ -545,7 +561,11 @@ pub async fn reset_restock_queue(
     crate::routes::accounts::audit(
         &mut tx,
         admin.actor,
-        admin.store.as_ref().map(|s| s.store_id).or(Some(req.store_id)),
+        admin
+            .store
+            .as_ref()
+            .map(|s| s.store_id)
+            .or(Some(req.store_id)),
         "restock_queue_reset",
         Some(req.store_id),
     )

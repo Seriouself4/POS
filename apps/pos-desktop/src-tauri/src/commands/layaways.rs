@@ -1,10 +1,10 @@
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::db::{
-    AppState, ClientDto, LayawayDto, LayawayItemDto, OpenLayawayInput, active_store_id,
-    enqueue_outbox, ensure_default_cashier, next_folio,
+    active_store_id, enqueue_outbox, ensure_default_cashier, next_folio, AppState, ClientDto,
+    LayawayDto, LayawayItemDto, OpenLayawayInput,
 };
 
 fn normalize_layaway_payment_method(raw: &str) -> Result<&'static str, String> {
@@ -104,10 +104,10 @@ pub fn list_clients_headless(
     let trimmed = q.trim();
     let like = format!("%{trimmed}%");
     let sql = if trimmed.is_empty() {
-        "SELECT id, full_name, phone, notes FROM clients ORDER BY full_name ASC LIMIT 200"
+        "SELECT id, full_name, phone, notes FROM clients WHERE store_id = ?1 ORDER BY full_name ASC LIMIT 200"
     } else {
         "SELECT id, full_name, phone, notes FROM clients
-         WHERE full_name LIKE ?1 OR COALESCE(phone, '') LIKE ?1
+         WHERE store_id=?2 AND (full_name LIKE ?1 OR COALESCE(phone, '') LIKE ?1)
          ORDER BY full_name ASC LIMIT 200"
     };
 
@@ -115,7 +115,7 @@ pub fn list_clients_headless(
     let mut out = Vec::new();
     if trimmed.is_empty() {
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![active_store_id(&conn)?], |r| {
                 Ok(ClientDto {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -129,7 +129,7 @@ pub fn list_clients_headless(
         }
     } else {
         let rows = stmt
-            .query_map(params![like], |r| {
+            .query_map(params![like, active_store_id(&conn)?], |r| {
                 Ok(ClientDto {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -278,17 +278,13 @@ pub fn open_layaway_headless(
     let layaway_id = format!("lay-{}", Uuid::new_v4());
     let now = Utc::now().to_rfc3339();
     let remaining_cents = total_cents - input.deposit_cents;
-    let status = if remaining_cents == 0 {
-        "paid"
-    } else {
-        "open"
-    };
+    let status = if remaining_cents == 0 { "paid" } else { "open" };
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let client_name: String = tx
         .query_row(
-            "SELECT full_name FROM clients WHERE id = ?1",
-            params![input.client_id],
+            "SELECT full_name FROM clients WHERE id = ?1 AND store_id=?2",
+            params![input.client_id, store_id],
             |r| r.get(0),
         )
         .optional()
@@ -301,7 +297,7 @@ pub fn open_layaway_headless(
             id, store_id, client_id, client_name_snapshot, ticket_number, status,
             total_cents, paid_cents, remaining_cents, stock_already_deducted,
             cashier_id, opened_at, paid_at, is_readonly_archive, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?12, 0, ?11)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, CASE WHEN ?6='paid' THEN 1 ELSE 0 END, ?10, ?11, ?12, 0, ?11)",
         params![
             layaway_id,
             store_id,
@@ -337,21 +333,33 @@ pub fn open_layaway_headless(
             .optional()
             .map_err(|e| e.to_string())?
             .unwrap_or(0);
-        if on_hand < item.qty {
+        let requested = if status == "paid" {
+            item.qty
+        } else {
+            input
+                .items
+                .iter()
+                .filter(|other| other.product_id == item.product_id)
+                .try_fold(0i64, |n, other| n.checked_add(other.qty))
+                .ok_or("Invalid layaway quantity")?
+        };
+        if on_hand < requested {
             return Err(format!(
                 "Insufficient stock for layaway item '{}': quantity={on_hand}, requested={}",
                 item.product_id, item.qty
             ));
         }
 
-        tx.execute(
-            "UPDATE store_inventory
+        if status == "paid" {
+            tx.execute(
+                "UPDATE store_inventory
              SET quantity = quantity - ?3,
                  updated_at = ?4
              WHERE store_id = ?1 AND product_id = ?2",
-            params![store_id, item.product_id, item.qty, now],
-        )
-        .map_err(|e| e.to_string())?;
+                params![store_id, item.product_id, item.qty, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
 
         let line_total_cents = item.qty * item.unit_price_cents;
         let li_id = format!("litem-{}", Uuid::new_v4());
@@ -444,6 +452,9 @@ pub fn open_layaway_headless(
         "status": status,
     });
     enqueue_outbox(&tx, &store_id, "layaway", &layaway_id, "insert", &payload)?;
+    if status == "paid" {
+        tx.execute("DELETE FROM clients WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM layaways WHERE client_id=?1 AND status='open')", params![input.client_id]).map_err(|e|e.to_string())?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
 
     fetch_layaway_by_id(&conn, &layaway_id)
@@ -481,8 +492,8 @@ pub fn record_layaway_payment_headless(
     ): (i64, i64, i64, String, String, i64, Option<String>) = tx
         .query_row(
             "SELECT total_cents, paid_cents, remaining_cents, status, COALESCE(ticket_number, id), stock_already_deducted, client_id
-             FROM layaways WHERE id = ?1",
-            params![layaway_id],
+             FROM layaways WHERE id = ?1 AND store_id=?2",
+            params![layaway_id, store_id],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -544,11 +555,7 @@ pub fn record_layaway_payment_headless(
 
     let new_paid = paid_cents + amount_cents;
     let new_remaining = total_cents - new_paid;
-    let new_status = if new_remaining <= 0 {
-        "paid"
-    } else {
-        "open"
-    };
+    let new_status = if new_remaining <= 0 { "paid" } else { "open" };
 
     tx.execute(
         "UPDATE layaways
@@ -569,7 +576,11 @@ pub fn record_layaway_payment_headless(
             } else {
                 None
             },
-            if new_status == "paid" { 1 } else { stock_already_deducted },
+            if new_status == "paid" {
+                1
+            } else {
+                stock_already_deducted
+            },
             now
         ],
     )
@@ -579,13 +590,20 @@ pub fn record_layaway_payment_headless(
         let items = fetch_layaway_items(&tx, &layaway_id)?;
         for item in items {
             let delta = if stock_already_deducted == 0 {
-                tx.execute(
-                    "UPDATE store_inventory
-                     SET quantity = MAX(0, quantity - ?3), updated_at = ?4
-                     WHERE store_id = ?1 AND product_id = ?2",
-                    params![store_id, item.product_id, item.qty, now],
-                )
-                .map_err(|e| e.to_string())?;
+                let changed = tx
+                    .execute(
+                        "UPDATE store_inventory
+                     SET quantity = quantity - ?3, updated_at = ?4
+                     WHERE store_id = ?1 AND product_id = ?2 AND quantity >= ?3",
+                        params![store_id, item.product_id, item.qty, now],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if changed == 0 {
+                    return Err(format!(
+                        "Insufficient stock for layaway item {}",
+                        item.product_id
+                    ));
+                }
                 -item.qty
             } else {
                 0
@@ -650,10 +668,7 @@ pub fn record_layaway_payment_headless(
     fetch_layaway_by_id(&conn, &layaway_id)
 }
 
-pub fn cancel_layaway_headless(
-    state: &AppState,
-    layaway_id: String,
-) -> Result<LayawayDto, String> {
+pub fn cancel_layaway_headless(state: &AppState, layaway_id: String) -> Result<LayawayDto, String> {
     let mut conn = state.conn()?;
     let store_id = active_store_id(&conn)?;
     let now = Utc::now().to_rfc3339();
@@ -662,8 +677,8 @@ pub fn cancel_layaway_headless(
     let (status, stock_already_deducted, layaway_cashier_id): (String, i64, Option<String>) = tx
         .query_row(
             "SELECT status, stock_already_deducted, cashier_id
-             FROM layaways WHERE id = ?1",
-            params![layaway_id],
+             FROM layaways WHERE id = ?1 AND store_id=?2",
+            params![layaway_id, store_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(|_| format!("Layaway '{layaway_id}' not found"))?;

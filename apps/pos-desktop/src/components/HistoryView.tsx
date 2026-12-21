@@ -86,6 +86,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           <div className="row">
             <input
               type="date"
+              autoFocus
               aria-label="Fecha del historial"
               value={selectedDate}
               onChange={(e) => setSelectedDate(e.target.value)}
@@ -164,12 +165,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
               <>
                 <div className="kpi-card">
                   <div className="kpi-label">Detalle de Venta</div>
-                  <div style={{ fontWeight: 700, fontSize: 15 }}>
+                  <div style={{ fontWeight: 700, fontSize: 'calc(15px * var(--pos-text-scale, 1))' }}>
                     Folio: {selectedDetail.folio}
                   </div>
                   <div
                     style={{
-                      fontSize: 12,
+                      fontSize: 'calc(12px * var(--pos-text-scale, 1))',
                       color: 'var(--text-muted)',
                       marginTop: 4,
                     }}
@@ -217,7 +218,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                         style={{
                           display: 'flex',
                           justifyContent: 'space-between',
-                          fontSize: 12,
+                          fontSize: 'calc(12px * var(--pos-text-scale, 1))',
                         }}
                       >
                         <span>

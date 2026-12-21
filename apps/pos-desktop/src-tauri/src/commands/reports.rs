@@ -579,7 +579,8 @@ pub async fn get_sales_report(
     cashier_nonce: Option<String>,
 ) -> Result<SalesReportResponseDto, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
-    let _lock = crate::cashier::authorize(&state, nonce, "reports").await?;
+    let _lock = crate::cashier::authorize(&state, nonce, "reports_local").await?;
+    let store_id = super::local_scope(&state, "reports")?.or(store_id);
     get_sales_report_headless(&state, start_utc, end_utc, store_id, group_by).await
 }
 
@@ -659,6 +660,7 @@ pub async fn get_restock_queue(
 ) -> Result<RestockQueueResponseDto, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
     let _lock = crate::cashier::authorize(&state, nonce, "restock").await?;
+    super::check_stock(&state, Some(&store_id))?;
     get_restock_queue_headless(&state, store_id, today_start_utc).await
 }
 
@@ -761,6 +763,7 @@ pub async fn reset_restock_queue(
 ) -> Result<ResetRestockQueueResponseDto, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
     let _lock = crate::cashier::authorize(&state, nonce, "restock_reset").await?;
+    super::check_stock(&state, Some(&store_id))?;
     reset_restock_queue_headless(&state, store_id, cutoff_utc).await
 }
 
@@ -779,7 +782,11 @@ pub async fn get_restock_preferences(
 ) -> Result<RestockPreferencesDto, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
     let _lock = crate::cashier::authorize(&state, nonce, "restock").await?;
-    get_restock_preferences_headless(&state)
+    let mut prefs = get_restock_preferences_headless(&state)?;
+    if super::check_stock(&state, prefs.pinned_store_id.as_deref()).is_err() {
+        prefs.pinned_store_id = None;
+    }
+    Ok(prefs)
 }
 
 pub fn set_restock_pinned_store_headless(
@@ -806,6 +813,7 @@ pub async fn set_restock_pinned_store(
 ) -> Result<RestockPreferencesDto, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
     let _lock = crate::cashier::authorize(&state, nonce, "restock").await?;
+    super::check_stock(&state, store_id.as_deref())?;
     set_restock_pinned_store_headless(&state, store_id)
 }
 
@@ -857,18 +865,28 @@ pub fn export_sales_report_csv_headless(
     let csv_content = sales_report_to_csv(&report);
     let filename = sanitize_csv_filename(&filename_hint);
     let target_dir = resolve_export_dir(&state.db_path, output_dir.as_deref());
-    std::fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("Failed to create export directory {}: {e}", target_dir.display()))?;
+    std::fs::create_dir_all(&target_dir).map_err(|e| {
+        format!(
+            "Failed to create export directory {}: {e}",
+            target_dir.display()
+        )
+    })?;
 
     let final_path = target_dir.join(&filename);
     let tmp_path = target_dir.join(format!(".{filename}.{}.tmp", Uuid::new_v4()));
     if let Err(e) = std::fs::write(&tmp_path, csv_content.as_bytes()) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Failed to write temporary CSV {}: {e}", tmp_path.display()));
+        return Err(format!(
+            "Failed to write temporary CSV {}: {e}",
+            tmp_path.display()
+        ));
     }
     if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Failed to finalize CSV {}: {e}", final_path.display()));
+        return Err(format!(
+            "Failed to finalize CSV {}: {e}",
+            final_path.display()
+        ));
     }
 
     Ok(CsvExportResultDto {
@@ -878,15 +896,31 @@ pub fn export_sales_report_csv_headless(
     })
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportQuery {
+    start_utc: String,
+    end_utc: String,
+    store_id: Option<String>,
+    group_by: SalesGroupBy,
+}
 #[tauri::command]
 pub async fn export_sales_report_csv(
     state: tauri::State<'_, AppState>,
-    report: SalesReportResponseDto,
+    query: ReportQuery,
     filename_hint: String,
-    output_dir: Option<String>,
     cashier_nonce: Option<String>,
 ) -> Result<CsvExportResultDto, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
-    let _lock = crate::cashier::authorize(&state, nonce, "reports").await?;
-    export_sales_report_csv_headless(&state, report, filename_hint, output_dir)
+    let _lock = crate::cashier::authorize(&state, nonce, "reports_local").await?;
+    let store_id = super::local_scope(&state, "reports")?.or(query.store_id);
+    let report = get_sales_report_headless(
+        &state,
+        query.start_utc,
+        query.end_utc,
+        store_id,
+        query.group_by,
+    )
+    .await?;
+    export_sales_report_csv_headless(&state, report, filename_hint, None)
 }

@@ -26,8 +26,8 @@ impl PrinterSink for WinSpoolSink {
         use std::ptr::{null, null_mut};
         use windows_sys::Win32::Foundation::HANDLE;
         use windows_sys::Win32::Graphics::Printing::{
-            ClosePrinter, DOC_INFO_1W, EndDocPrinter, EndPagePrinter, OpenPrinterW,
-            StartDocPrinterW, StartPagePrinter, WritePrinter,
+            ClosePrinter, EndDocPrinter, EndPagePrinter, OpenPrinterW, StartDocPrinterW,
+            StartPagePrinter, WritePrinter, DOC_INFO_1W,
         };
 
         let wide_name: Vec<u16> = OsStr::new(&self.printer_name)
@@ -60,7 +60,9 @@ impl PrinterSink for WinSpoolSink {
         let job = unsafe { StartDocPrinterW(handle, 1, &doc_info) };
         if job == 0 {
             unsafe { ClosePrinter(handle) };
-            return Err(EscPosError::SinkError("StartDocPrinterW failed".to_string()));
+            return Err(EscPosError::SinkError(
+                "StartDocPrinterW failed".to_string(),
+            ));
         }
 
         let page_ok = unsafe { StartPagePrinter(handle) };
@@ -69,7 +71,9 @@ impl PrinterSink for WinSpoolSink {
                 EndDocPrinter(handle);
                 ClosePrinter(handle);
             }
-            return Err(EscPosError::SinkError("StartPagePrinter failed".to_string()));
+            return Err(EscPosError::SinkError(
+                "StartPagePrinter failed".to_string(),
+            ));
         }
 
         let mut written: u32 = 0;

@@ -75,20 +75,39 @@ async fn health(
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/api/v1/accounts", get(accounts::list).post(accounts::save))
-        .route("/api/v1/accounts/login",post(accounts::login))
-        .route("/api/v1/accounts/logout",post(accounts::logout))
-        .route("/api/v1/accounts/refresh",post(accounts::refresh))
-        .route("/api/v1/accounts/disputes",get(accounts::disputes).post(accounts::resolve))
+        .route(
+            "/api/v1/accounts/review",
+            get(accounts::review_candidates).post(accounts::review),
+        )
+        .route("/api/v1/accounts/login", post(accounts::login))
+        .route("/api/v1/accounts/logout", post(accounts::logout))
+        .route("/api/v1/accounts/refresh", post(accounts::refresh))
+        .route(
+            "/api/v1/accounts/disputes",
+            get(accounts::disputes).post(accounts::resolve),
+        )
         .route("/health", get(health))
         .route("/api/v1/sync/push", post(sync::push_events))
         .route("/api/v1/sync/pull", get(sync::pull_events))
-        .route("/api/v1/admin/stores", get(admin::list_stores).post(admin::upsert_store))
+        .route(
+            "/api/v1/admin/stores",
+            get(admin::list_stores).post(admin::upsert_store),
+        )
         .route("/api/v1/admin/inventory", get(admin::get_inventory))
-        .route("/api/v1/admin/inventory/adjust", post(admin::adjust_inventory))
-        .route("/api/v1/admin/inventory/{store_id}", get(admin::get_store_inventory))
+        .route(
+            "/api/v1/admin/inventory/adjust",
+            post(admin::adjust_inventory),
+        )
+        .route(
+            "/api/v1/admin/inventory/{store_id}",
+            get(admin::get_store_inventory),
+        )
         .route("/api/v1/admin/backup", post(admin::trigger_backup))
         .route("/api/v1/admin/backup/run", post(admin::trigger_backup))
-        .route("/api/v1/admin/reports/sales", get(reports::get_sales_report))
+        .route(
+            "/api/v1/admin/reports/sales",
+            get(reports::get_sales_report),
+        )
         .route(
             "/api/v1/admin/reports/restock-queue",
             get(reports::get_restock_queue),
@@ -101,7 +120,13 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/updates/{target}/{arch}/{current_version}",
             get(updater::check_update),
         )
-        .route("/api/v1/updates/files/{filename}", get(updater::download_file))
-        .route("/api/v1/updates/downloads/{filename}", get(updater::download_file))
+        .route(
+            "/api/v1/updates/files/{filename}",
+            get(updater::download_file),
+        )
+        .route(
+            "/api/v1/updates/downloads/{filename}",
+            get(updater::download_file),
+        )
         .with_state(state)
 }

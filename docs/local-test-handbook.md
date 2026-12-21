@@ -123,31 +123,33 @@ Because internal binaries are not EV-signed, Windows SmartScreen may show **"Win
 - **Español:** Haga doble clic en **`4-Probar-Migracion-FDB.bat`** (ejecuta `prepare-local-test.ps1 -Apply`). Invoca `fdb-migrator.exe apply --plan C:\POS-LocalTest\plan --sqlite-only --export-sqlite-dir C:\POS-LocalTest\data` y crea `pos-master.db` + el punto limpio `pos-master.clean.db`.
 - **English:** Double-click **`4-Probar-Migracion-FDB.bat`** (`prepare-local-test.ps1 -Apply`) to apply the reviewed CSVs into `C:\POS-LocalTest\data\pos-master.db` and `pos-master.clean.db`.
 
-### Paso 4 — `3-Iniciar-Prueba-Local.bat` e Importar Perfil en `F8 Config`
+### Paso 4 — `3-Iniciar-Prueba-Local.bat` y Configuración Inicial
 - **Español:**
   1. Haga doble clic en **`3-Iniciar-Prueba-Local.bat`** (ejecuta `run-local-test.ps1` contra `pos-master.db`).
   2. En el primer arranque, la impresora inicia en modo seguro **`MOCK`** (no imprime accidentalmente).
-  3. Presione **`F8`** (**`F8 Config`**) -> **Importar Perfil de Sucursal (1 clic)** -> **Seleccionar `store-profile.json`** y elija `C:\POS-LocalTest\store-profile.json` (si no se cargó automáticamente).
-  4. Confirme en **`F8 Config`** que **Rol** muestra **`Master`** y **Servidor Sync** muestra **`No configurado`** (modo offline).
+  3. Cree el administrador inicial y siga el asistente de hardware. Si el perfil no se cargó automáticamente, seleccione `C:\POS-LocalTest\store-profile.json` o continúe con impresora MOCK. La identidad y las cantidades de la base presembrada se conservan.
+  4. Confirme el rol y estado de conexión en **F6 Configuración**. Si se interrumpe, reabra la aplicación para terminar el asistente.
   5. **Bootstrap local y permisos de cajero (LocalTest):** Cree o inicie sesión con su cuenta de administrador/cajero local. En prueba local aislada (`LocalTest`), las concesiones (*grants*) compartidas de cajero usan **autoridad local persistente sin expiración** (no requieren renovación de arrendamiento de 24 h contra `master-server`).
-- **English:** Double-click **`3-Iniciar-Prueba-Local.bat`** (`run-local-test.ps1`), press **`F8`** (**`F8 Config`**) -> **Importar Perfil de Sucursal (1 clic)** -> select `C:\POS-LocalTest\store-profile.json`, verify `Master` role and offline status (`No configurado`), and complete local cashier bootstrap (in `LocalTest`, shared cashier grants use persistent local authority without expiry).
+- **English:** Double-click **`3-Iniciar-Prueba-Local.bat`** and create the local initial administrator. During first setup use the auto-loaded hardware profile, select the profile manually or continue with MOCK. Reopen the app to resume interrupted setup. The preseeded identity and stock are preserved. Check status in F6 Configuración. LocalTest grants use persistent local authority without expiry.
+
 
 ---
 
 ## 5. Lista de Pruebas Hardware + Funcional / Hardware + Functional Checklist
 
 Atajos exactos en `POS Boutique` (`App.tsx` / `usePosHotkeys.ts`):
-- **`F1 Venta`** | **`F2 Clientes`** *(también **`F5`**)* | **`F3 Productos`** | **`F4 Inventario`** | **`F6 Corte`** | **`F7` Historial de Ventas** | **`F8 Config`** | **`F9 Cambio`** | **`F10` / `Ctrl+P` Reimprimir** | **`F11 Cajón`** | **`F12 Cobrar`** | **`INS` +1 prenda** | **`DEL` Quitar línea** | **`ESC` Cerrar modal**
+- **`F1 Venta`** | **`F2 Clientes`** | **`F3 Productos`** | **`F4 Inventario`** | **`F5 Corte`** | **`F6 Configuración`** | **`F7 Historial`** | **Cobrar**. En Venta / in Sale: **`F9 Cambio`**, **`F10 Reimprimir`** (con permiso / with permission), **`F12 Cobrar`**, **`DEL`** Quitar línea / remove line, **`ESC`** Cerrar modal / close dialog.
 
-- [ ] **Escaneo, Venta e Impresión ESC/POS (`F1 Venta` -> `F12 Cobrar`):** Escanear prenda, validar precio/existencia, cobrar con **`F12 Cobrar`**, comprobar acentos/`ñ` en ticket, apertura automática de cajón, **`F11 Cajón`** y reimpresión con **`F10`** / **`Ctrl+P`**.
+
+- [ ] **Escaneo, Venta e Impresión ESC/POS (`F1 Venta` -> `F12 Cobrar`):** Escanear prenda, validar precio/existencia, cobrar con **`F12 Cobrar`**, comprobar acentos/`ñ` en ticket, apertura automática de cajón, reimpresión con **`F10`** en Venta con permiso.
 - [ ] **Historial (`F7`):** Presionar **`F7`** y verificar el historial de tickets recientes.
-- [ ] **Cambios de Prenda (`F9 Cambio`):** Probar cambio por mayor precio, menor precio y cambio sin ticket con **PIN de supervisor** (`1234` por defecto en pruebas).
+- [ ] **Cambios de Prenda (`F9 Cambio`):** Probar cambio por mayor precio, menor precio y cambio sin ticket con **PIN de supervisor** para cajeros y sin PIN para administradores; cambio con ticket válido sin PIN.
 - [ ] **Apartados (`F2 Clientes`):**
   - Nuevo apartado (`Abrir Apartado` -> abono -> liquidación total): **descuenta stock** y **elimina el cliente** si no quedan otros apartados abiertos.
   - Apartado migrado (`stock_already_deducted = true`): al liquidarlo **NO vuelve a descontar inventario** y **elimina el cliente** si ya no tiene otros apartados abiertos.
   - Confirmar banner superior **`Apartados vencidos (>60 días): N`** -> **Ver en F2 Clientes**.
-- [ ] **Catálogo (`F3 Productos`), Inventario (`F4 Inventario`) y Corte (`F6 Corte`):** Confirmar edición de precio en `F3`, ajuste manual habilitado en `F4` según los **permisos compartidos del cajero** (no exclusivo de `Master`) con insignia `Apartados: N`, y totales en `F6`.
-- [ ] **Interfaz en español a `1280×800`:** Validar legibilidad sin recortes horizontales ni botones ocultos en `F1 Venta`, `F2 Clientes`, `F3 Productos`, `F4 Inventario`, `F6 Corte`, `F7` Historial, `F8 Config` y `F9 Cambio`, verificando sesión activa de cajero, mensajes de permiso y flujo completo de venta/apartado/ajuste/corte.
+- [ ] **Catálogo (`F3 Productos`), Inventario (`F4 Inventario`) y Corte (`F5 Corte`):** Confirmar edición de precio en `F3`, ajuste manual habilitado en `F4` según los **permisos compartidos del cajero** (no exclusivo de `Master`) con insignia `Apartados: N`, y totales en `F5`.
+- [ ] **Interfaz en español a `1280×800`:** Validar legibilidad sin recortes horizontales ni botones ocultos en `F1 Venta`, `F2 Clientes`, `F3 Productos`, `F4 Inventario`, `F5 Corte`, `F7` Historial, `F6 Configuración` y `F9 Cambio`, verificando sesión activa de cajero, mensajes de permiso y flujo completo de venta/apartado/ajuste/corte.
 - [ ] **Verificación en *Abarrotes PDV*:** Confirmar que el sistema original sigue exactamente igual que antes de la prueba.
 
 ---

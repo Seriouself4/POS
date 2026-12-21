@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import { actions } from '../lib/actions';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   completeExchange,
   previewExchange,
@@ -57,16 +58,34 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
     void searchProducts({ query: '', limit: 30 }).then(setProducts).catch(() => {});
   }, [open]);
 
+  const revision = useRef(0);
+  function clearApproval() {
+    revision.current += 1;
+    setVerifiedPin(null);
+    setSupervisorName(null);
+    setPinInput('');
+  }
+  useEffect(() => {
+    if (!open) {
+      clearApproval();
+      setPreview(null);
+      setOriginalTicketId('');
+      setReturnedLines([]);
+      setReplacementLines([]);
+    }
+  }, [open]);
+
   if (!open) return null;
 
   const hasTicket = originalTicketId.trim().length > 0;
-  const requiresPinGate = !hasTicket || (preview?.requiresPin ?? false);
+  const requiresPinGate = preview?.requiresPin ?? false;
   const pinSatisfied = !requiresPinGate || verifiedPin !== null;
 
   function addLine(
     setter: React.Dispatch<React.SetStateAction<ExchangeLine[]>>,
     product: ProductStockDto,
   ) {
+    clearApproval();
     setPreview(null);
     setter((prev) => {
       const existing = prev.find((l) => l.product.id === product.id);
@@ -83,6 +102,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
     setter: React.Dispatch<React.SetStateAction<ExchangeLine[]>>,
     productId: string,
   ) {
+    clearApproval();
     setPreview(null);
     setter((prev) => prev.filter((l) => l.product.id !== productId));
   }
@@ -96,6 +116,9 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
       onNotify('Agrega al menos una prenda devuelta para calcular el cambio.', true);
       return;
     }
+    clearApproval();
+    const requestedRevision = revision.current;
+    setPreview(null);
     setLoadingPreview(true);
     try {
       const res = await previewExchange({
@@ -105,7 +128,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
           replacementItems: toInputs(replacementLines),
         },
       });
-      setPreview(res);
+      if (revision.current === requestedRevision) setPreview(res);
     } catch (err) {
       onNotify(
         err instanceof Error ? err.message : 'Error calculando vista previa de cambio',
@@ -121,9 +144,11 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
       onNotify('Ingresa el PIN de supervisor.', true);
       return;
     }
+    const requestedRevision = revision.current;
     setVerifyingPin(true);
     try {
       const res = await verifyExchangePin({ pin: pinInput.trim() });
+      if (revision.current !== requestedRevision) return;
       if (res.valid) {
         setVerifiedPin(pinInput.trim());
         setSupervisorName(res.supervisorName ?? 'Supervisor');
@@ -183,6 +208,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
       setSupervisorName(null);
       onClose();
     } catch (err) {
+      clearApproval();
       onNotify(
         err instanceof Error ? err.message : 'Error completando el cambio',
         true,
@@ -196,7 +222,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Cambio de Prenda">
       <div className="modal-card">
         <div className="panel-header">
-          <h2>Cambio de Prenda (F9 Cambio)</h2>
+          <h2>Cambio de Prenda ({actions.F9})</h2>
           <button type="button" className="btn" onClick={onClose}>
             ESC Cerrar
           </button>
@@ -210,13 +236,15 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
               </label>
               <input
                 id="exchange-ticket-id"
+                autoFocus
                 type="text"
                 value={originalTicketId}
                 onChange={(e) => {
+                  clearApproval();
                   setOriginalTicketId(e.target.value);
                   setPreview(null);
                 }}
-                placeholder="Ej. V-000123 (vacío = requiere PIN supervisor)"
+                placeholder="Ej. V-000123"
               />
             </div>
             <div className="field" style={{ flex: 1 }}>
@@ -251,7 +279,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
                   <tr key={prod.id}>
                     <td>
                       <div style={{ fontWeight: 600 }}>{prod.name}</div>
-                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      <div style={{ fontSize: 'calc(11px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
                         {prod.size} / {prod.color}
                       </div>
                     </td>
@@ -293,7 +321,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
                 <h2>Prendas Devueltas ({returnedLines.length})</h2>
               </div>
               {returnedLines.length === 0 ? (
-                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                <div style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
                   Ninguna prenda devuelta aún.
                 </div>
               ) : (
@@ -319,7 +347,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
                 <h2>Prendas de Reemplazo ({replacementLines.length})</h2>
               </div>
               {replacementLines.length === 0 ? (
-                <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                <div style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
                   Ninguna prenda de reemplazo aún.
                 </div>
               ) : (
@@ -384,6 +412,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
                   aria-label="PIN de supervisor"
                   value={pinInput}
                   onChange={(e) => {
+                    revision.current += 1;
                     setPinInput(e.target.value);
                     setVerifiedPin(null);
                     setSupervisorName(null);
@@ -414,7 +443,7 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
               <select
                 id="exchange-extra-method"
                 value={extraMethod}
-                onChange={(e) => setExtraMethod(e.target.value as PaymentMethod)}
+                onChange={(e) => { clearApproval(); setExtraMethod(e.target.value as PaymentMethod); }}
               >
                 <option value="cash">{paymentMethodLabel('cash')}</option>
                 <option value="card">{paymentMethodLabel('card')}</option>

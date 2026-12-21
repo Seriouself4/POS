@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Grants, protectedInvoke, routine, Session, setNonce } from '../lib/session';
+import { InitialSetup, RecoverConnection } from './InitialSetup';
+import { allows, Grant, Grants, protectedInvoke, Session, setNonce } from '../lib/session';
 
 export interface SignedIn {
   session: Session;
@@ -59,14 +60,22 @@ export function SessionGate({ children }: { children: (props: SignedIn) => React
     : 'Verificando sesión…'}</div>;
 
   if (session.account) {
-    const grants = session.account.grants.filter(g => !session.offline || routine.includes(g));
-    return <Grants.Provider key={session.nonce} value={grants}>
-      {children({session, refresh, logout: () => void run('cashier_logout')})}
+    const logout = () => void run('cashier_logout');
+    if (session.setupStage && ['fresh', 'staged', 'hardware'].includes(session.setupStage)) {
+      return <InitialSetup stage={session.setupStage} refresh={refresh} logout={logout}/>;
+    }
+    const offline: Grant[] = ['checkout', 'layaways', 'clients', 'products_read', 'stock_local'];
+    const granted = session.account.grants;
+    const grants = session.offline ? offline.filter(g => allows(granted, g)) : granted;
+    const key = JSON.stringify([session.nonce, session.account.id, session.account.version, session.offline, grants]);
+    return <Grants.Provider key={key} value={grants}>
+      {children({session, refresh, logout})}
     </Grants.Provider>;
   }
   const setup = session.bootstrap;
   return <div className="account-page">
-    <form className="account-card" onSubmit={e => {
+    <div className="account-card">
+    <form style={{display:"grid",gap:10}} onSubmit={e => {
       e.preventDefault();
       const data = new FormData(e.currentTarget);
       void run(setup ? 'cashier_bootstrap' : 'cashier_login', {
@@ -75,11 +84,14 @@ export function SessionGate({ children }: { children: (props: SignedIn) => React
     }}>
       <h1>Boutique PDV</h1>
       <h2>{setup ? 'Crear administrador inicial' : 'Iniciar sesión'}</h2>
+      {session.setupStage === 'installed' && <p>Instalación terminada. Conecta la tienda e inicia sesión en línea.</p>}
       <label>Usuario<input autoFocus name="username" autoComplete="username" required/></label>
       <label>Contraseña<input type="password" name="password" autoComplete={setup ? 'new-password' : 'current-password'} required/></label>
       {error && <div role="alert">{error}</div>}
       <button className="btn btn-primary" disabled={busy}>{setup ? 'Crear administrador' : 'Entrar'}</button>
       {!setup && <small>Sin conexión al servidor, puedes vender y gestionar apartados hasta 24 horas desde la última autorización en este equipo. Reconecta para renovar el acceso.</small>}
     </form>
+    {!setup && (session.setupStage === 'complete' || session.setupStage === 'installed') && <RecoverConnection refresh={refresh}/>}
+    </div>
   </div>;
 }

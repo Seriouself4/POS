@@ -67,7 +67,7 @@ export function updateSyncConfig(args: {
 }
 
 export function updateSupervisorPin(args: {
-  currentPin: string;
+  confirmPin: string;
   newPin: string;
   supervisorName?: string | null;
 }): Promise<StoreStatusDto> {
@@ -157,10 +157,6 @@ export function reprintLastReceipt(): Promise<{
   return invoke<{ reprinted: boolean; ticketId: string | null }>(
     'reprint_last_receipt',
   );
-}
-
-export function openCashDrawer(): Promise<{ opened: boolean }> {
-  return invoke<{ opened: boolean }>('open_cash_drawer');
 }
 
 // 4. Exchanges (F9 Cambio)
@@ -279,9 +275,8 @@ export function setRestockPinnedStore(args: {
 }
 
 export function exportSalesReportCsv(args: {
-  report: SalesReportResponseDto;
+  query: Parameters<typeof getSalesReport>[0];
   filenameHint: string;
-  outputDir?: string | null;
 }): Promise<CsvExportResultDto> {
   return invoke<CsvExportResultDto>('export_sales_report_csv', args);
 }

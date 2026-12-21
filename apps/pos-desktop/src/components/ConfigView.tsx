@@ -1,10 +1,8 @@
+import { actions } from '../lib/actions';
+import { getTextScale, setTextScale, textScales } from '../lib/textScale';
 import React, { useEffect, useState } from 'react';
 import {
-  importSeedDatabase,
   importStoreCredentials,
-  importStoreProfile,
-  openCashDrawer,
-  reprintLastReceipt,
   triggerSync,
   updatePrinterConfig,
   updateSupervisorPin,
@@ -17,6 +15,7 @@ interface ConfigViewProps {
   storeStatus: StoreStatusDto;
   onStatusUpdated: (next: StoreStatusDto) => void;
   onNotify: (msg: string, isError?: boolean) => void;
+  onAccounts?: () => void;
 }
 
 async function readFileText(file: File): Promise<string> {
@@ -31,46 +30,22 @@ async function readFileText(file: File): Promise<string> {
   });
 }
 
-async function readFileBytesBase64(file: File): Promise<string> {
-  const buf =
-    typeof file.arrayBuffer === 'function'
-      ? await file.arrayBuffer()
-      : await new Promise<ArrayBuffer>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result as ArrayBuffer);
-          reader.onerror = () =>
-            reject(reader.error ?? new Error('Error leyendo archivo binario'));
-          reader.readAsArrayBuffer(file);
-        });
-  const bytes = new Uint8Array(buf);
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...chunk);
-  }
-  return btoa(binary);
-}
-
 export const ConfigView: React.FC<ConfigViewProps> = ({
   storeStatus,
   onStatusUpdated,
-  onNotify,
+  onNotify, onAccounts,
 }) => {
   const can = useCan();
-  const canConfig = can('configuration');
-  const canHistory = can('history');
-  const [verifyingKeyHex, setVerifyingKeyHex] = useState('');
-  const [pastedJson, setPastedJson] = useState('');
-  const [importing, setImporting] = useState(false);
-  const [importingDb, setImportingDb] = useState(false);
+  const canConfig = can('admin');
+  const canPrinter = can('printer');
+  const [textScale, updateTextScale] = useState(getTextScale);
   const [importingCreds, setImportingCreds] = useState(false);
 
   const [serverUrl, setServerUrl] = useState(storeStatus.serverUrl ?? '');
   const [syncTokenInput, setSyncTokenInput] = useState('');
   const [savingSync, setSavingSync] = useState(false);
 
-  const [currentPin, setCurrentPin] = useState('');
+  const [confirmPin, setConfirmPin] = useState('');
   const [newPin, setNewPin] = useState('');
   const [supervisorName, setSupervisorName] = useState('');
   const [savingPin, setSavingPin] = useState(false);
@@ -90,70 +65,10 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
     setServerUrl(storeStatus.serverUrl ?? '');
   }, [storeStatus]);
 
-  async function runProfileImport(profileJson: string) {
-    if (!profileJson.trim()) {
-      onNotify('El contenido de store-profile.json está vacío.', true);
-      return;
-    }
-    setImporting(true);
-    try {
-      const updated = await importStoreProfile({
-        profileJson,
-        verifyingKeyHex: verifyingKeyHex.trim() || undefined,
-      });
-      onStatusUpdated(updated);
-      onNotify(
-        `Perfil importado: ${updated.storeName} (${updated.role === 'master' ? 'Master' : 'Satélite'})`,
-      );
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'Error importando store-profile.json',
-        true,
-      );
-    } finally {
-      setImporting(false);
-    }
-  }
-
-  async function handleFileSelected(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const text = await readFileText(file);
-      await runProfileImport(text);
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'No se pudo leer el archivo JSON',
-        true,
-      );
-    } finally {
-      e.target.value = '';
-    }
-  }
-
-  async function handleSeedDbSelected(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setImportingDb(true);
-    try {
-      const dbBase64 = await readFileBytesBase64(file);
-      const updated = await importSeedDatabase({ dbBase64 });
-      onStatusUpdated(updated);
-      onNotify(`Base de datos importada: ${updated.storeName}`);
-    } catch (err) {
-      onNotify(
-        err instanceof Error ? err.message : 'Error importando base de datos .db',
-        true,
-      );
-    } finally {
-      setImportingDb(false);
-      e.target.value = '';
-    }
-  }
-
   async function handleCredentialsSelected(
     e: React.ChangeEvent<HTMLInputElement>,
   ) {
+    if (!canConfig) return;
     const file = e.target.files?.[0];
     if (!file) return;
     setImportingCreds(true);
@@ -177,6 +92,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
 
   async function handleSaveSyncConfig(e: React.FormEvent) {
     e.preventDefault();
+    if (!canConfig) return;
     setSavingSync(true);
     try {
       const updated = await updateSyncConfig({
@@ -204,15 +120,19 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
       onNotify('No tienes permiso para actualizar el PIN de supervisor.', true);
       return;
     }
+    if (confirmPin !== newPin) {
+      onNotify("Los PIN no coinciden.", true);
+      return;
+    }
     setSavingPin(true);
     try {
       const updated = await updateSupervisorPin({
-        currentPin,
+        confirmPin,
         newPin,
         supervisorName: supervisorName.trim() || null,
       });
       onStatusUpdated(updated);
-      setCurrentPin('');
+      setConfirmPin('');
       setNewPin('');
       setSupervisorName('');
       onNotify('PIN de supervisor actualizado.');
@@ -228,6 +148,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
 
   async function handleSavePrinter(e: React.FormEvent) {
     e.preventDefault();
+    if (!canPrinter) return;
     setSavingPrinter(true);
     try {
       const updated = await updatePrinterConfig({
@@ -248,6 +169,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
   }
 
   async function handleSync() {
+    if (!canConfig) return;
     setSyncing(true);
     try {
       const res = await triggerSync();
@@ -268,169 +190,72 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
     }
   }
 
-  async function handleDrawerTest() {
-    if (!canHistory) {
-      onNotify('No tienes permiso para abrir el cajón de dinero.', true);
-      return;
-    }
-    try {
-      const res = await openCashDrawer();
-      onNotify(res.opened ? 'Cajón de dinero abierto.' : 'Cajón no disponible.', !res.opened);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Error abriendo cajón', true);
-    }
-  }
-
-  async function handleReprintTest() {
-    if (!canHistory) {
-      onNotify('No tienes permiso para reimprimir tickets.', true);
-      return;
-    }
-    try {
-      const res = await reprintLastReceipt();
-      onNotify(
-        res.reprinted
-          ? `Ticket reimpreso (${res.ticketId ?? 'último'}).`
-          : 'No hay ticket reciente para reimprimir.',
-        !res.reprinted,
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Error reimprimiendo ticket', true);
-    }
-  }
-
   return (
     <div className="grid-2" style={{ alignItems: 'start' }}>
       {/* Store Status & Sync */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div className="panel">
           <div className="panel-header">
-            <h2>Estado de Sucursal y Sincronización (F8 Config)</h2>
-            <button
+            <h2>Estado de Sucursal y Sincronización ({actions.F6})</h2>
+            {canConfig && <button
               type="button"
               className="btn btn-primary"
               onClick={() => void handleSync()}
               disabled={syncing}
             >
               {syncing ? 'Sincronizando...' : 'Sincronizar Ahora'}
-            </button>
+            </button>}
           </div>
 
           <div className="grid-2">
             <div className="kpi-card">
               <div className="kpi-label">Sucursal</div>
-              <div className="kpi-value" style={{ fontSize: 15 }}>
+              <div className="kpi-value" style={{ fontSize: 'calc(15px * var(--pos-text-scale, 1))' }}>
                 {storeStatus.storeName} ({storeStatus.storeId})
               </div>
             </div>
             <div className="kpi-card">
               <div className="kpi-label">Rol</div>
-              <div className="kpi-value" style={{ fontSize: 15 }}>
+              <div className="kpi-value" style={{ fontSize: 'calc(15px * var(--pos-text-scale, 1))' }}>
                 {storeStatus.role === 'master' ? 'Master' : 'Satélite'}
               </div>
             </div>
             <div className="kpi-card">
               <div className="kpi-label">Servidor Sync</div>
-              <div className="kpi-value" style={{ fontSize: 13 }}>
-                {storeStatus.serverUrl ?? 'No configurado'}
+              <div className="kpi-value" style={{ fontSize: 'calc(13px * var(--pos-text-scale, 1))' }}>
+                {canConfig ? storeStatus.serverUrl || 'No configurado' : storeStatus.hasSyncToken ? 'Configurado' : 'Sin conexión configurada'}
               </div>
-            </div>
-            <div className="kpi-card">
-              <div className="kpi-label">Pendientes por enviar</div>
-              <div className="kpi-value">{storeStatus.syncPendingCount}</div>
             </div>
           </div>
 
-          <div style={{ marginTop: 8, fontSize: 12, color: 'var(--text-muted)' }}>
+          <div style={{ marginTop: 8, fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
             Última sincronización: {storeStatus.lastSyncAt ?? 'Nunca'}
             {storeStatus.lastSyncError && (
               <div className="notice-error" style={{ marginTop: 6 }}>
-                Último error de sync: {storeStatus.lastSyncError}
+                {canConfig ? `Último error de sync: ${storeStatus.lastSyncError}` : "Sincronización con aviso"}
               </div>
             )}
           </div>
         </div>
 
-        {/* 1-Click store-profile.json Import */}
         <div className="panel">
-          <div className="panel-header">
-            <h2>Importar Perfil de Sucursal (1 clic)</h2>
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div className="field">
-              <label htmlFor="cfg-verifying-key">
-                Clave pública de verificación (opcional hex)
-              </label>
-              <input
-                id="cfg-verifying-key"
-                type="text"
-                value={verifyingKeyHex}
-                onChange={(e) => setVerifyingKeyHex(e.target.value)}
-                placeholder="Dejar vacío para usar la clave integrada"
-              />
-            </div>
-
-            <div className="field">
-              <label htmlFor="cfg-profile-file">
-                Seleccionar store-profile.json
-              </label>
-              <input
-                id="cfg-profile-file"
-                type="file"
-                accept=".json,application/json"
-                onChange={(e) => void handleFileSelected(e)}
-                disabled={importing}
-              />
-            </div>
-
-            <div className="field">
-              <label htmlFor="cfg-profile-paste">
-                O pegar JSON de store-profile.json
-              </label>
-              <textarea
-                id="cfg-profile-paste"
-                rows={4}
-                value={pastedJson}
-                onChange={(e) => setPastedJson(e.target.value)}
-                placeholder='{"storeId":"...","role":"satellite",...}'
-              />
-            </div>
-
-              <button
-              type="button"
-              className="btn btn-primary"
-              disabled={importing || !pastedJson.trim()}
-              onClick={() => void runProfileImport(pastedJson)}
-            >
-              {importing ? 'Importando...' : 'Importar JSON Pegado'}
-            </button>
-          </div>
-        </div>
-
-        {/* Seed DB Import */}
-        <div className="panel">
-          <div className="panel-header">
-            <h2>Importar Base de Datos Inicial (.db)</h2>
-          </div>
+          <div className="panel-header"><h2>Tamaño de texto</h2></div>
           <div className="field">
-            <label htmlFor="cfg-seed-db-file">
-              Seleccionar archivo .db / .sqlite3
-            </label>
-            <input
-              id="cfg-seed-db-file"
-              type="file"
-              accept=".db,.sqlite,.sqlite3"
-              onChange={(e) => void handleSeedDbSelected(e)}
-              disabled={importingDb}
-            />
+            <label htmlFor="cfg-text-scale">Tamaño de texto en este equipo</label>
+            <select id="cfg-text-scale" value={textScale} onChange={e => {
+              const value = Number(e.target.value);
+              setTextScale(value);
+              updateTextScale(value);
+            }}>
+              {textScales.map(scale => <option key={scale} value={scale}>{scale}%</option>)}
+            </select>
           </div>
         </div>
       </div>
 
       {/* Right Column: Sync, Credentials, Supervisor PIN & Printer */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        {/* Credentials & Sync Config */}
-        <div className="panel">
+        {canConfig && <><div className="panel">
           <div className="panel-header">
             <h2>Credenciales y Servidor Sync</h2>
           </div>
@@ -492,28 +317,13 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
         {/* Supervisor PIN */}
         <div className="panel">
           <div className="panel-header">
-            <h2>PIN de Supervisor (Cambios F9)</h2>
+            <h2>PIN de supervisor</h2>
+            {onAccounts && <button className="btn" type="button" onClick={onAccounts}>Creación de cuentas</button>}
           </div>
-          {!canConfig && (
-            <div className="notice-readonly" style={{ marginBottom: 8 }}>
-              Requiere permiso de configuración para cambiar el PIN de supervisor.
-            </div>
-          )}
           <form
             onSubmit={handleUpdateSupervisorPin}
             style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
           >
-            <div className="field">
-              <label htmlFor="cfg-current-pin">PIN actual</label>
-              <input
-                id="cfg-current-pin"
-                type="password"
-                value={currentPin}
-                onChange={(e) => setCurrentPin(e.target.value)}
-                placeholder="PIN actual (inicial: 1234)"
-                disabled={!canConfig}
-              />
-            </div>
             <div className="field">
               <label htmlFor="cfg-new-pin">Nuevo PIN (mínimo 4 caracteres)</label>
               <input
@@ -522,6 +332,17 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                 value={newPin}
                 onChange={(e) => setNewPin(e.target.value)}
                 placeholder="Nuevo PIN"
+                disabled={!canConfig}
+              />
+            </div>
+            <div className="field">
+              <label htmlFor="cfg-confirm-pin">Confirmar nuevo PIN</label>
+              <input
+                id="cfg-confirm-pin"
+                type="password"
+                value={confirmPin}
+                onChange={(e) => setConfirmPin(e.target.value)}
+                placeholder="Repite el nuevo PIN"
                 disabled={!canConfig}
               />
             </div>
@@ -539,15 +360,15 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={!canConfig || savingPin || !currentPin || !newPin}
+              disabled={savingPin || newPin.length < 4 || confirmPin !== newPin}
             >
               {savingPin ? 'Actualizando...' : 'Actualizar PIN'}
             </button>
           </form>
         </div>
 
-        {/* Printer & Cash Drawer */}
-        <div className="panel">
+        </>}
+        {canPrinter && <div className="panel">
           <div className="panel-header">
             <h2>Impresora Térmica y Cajón de Dinero</h2>
           </div>
@@ -578,7 +399,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               />
             </div>
 
-            <label className="row" style={{ fontSize: 12 }}>
+            <label className="row" style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))' }}>
               <input
                 type="checkbox"
                 checked={cashDrawerEnabled}
@@ -595,30 +416,9 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               >
                 {savingPrinter ? 'Guardando...' : 'Guardar Configuración'}
               </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!canHistory}
-                onClick={() => void handleDrawerTest()}
-              >
-                F11 Abrir Cajón
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!canHistory}
-                onClick={() => void handleReprintTest()}
-              >
-                Ctrl+P Reimprimir Ticket
-              </button>
             </div>
-            {!canHistory && (
-              <div className="notice-readonly" style={{ fontSize: 12 }}>
-                Abrir cajón y reimprimir ticket requieren permiso de historial, reimpresión y cajón.
-              </div>
-            )}
           </form>
-        </div>
+        </div>}
       </div>
     </div>
   );

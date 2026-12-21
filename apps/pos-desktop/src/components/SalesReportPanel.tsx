@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCan } from '../lib/session';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { exportSalesReportCsv, getSalesReport } from '../lib/ipc';
 import { formatCents, todayLocalIso } from '../lib/format';
 import type {
@@ -150,6 +151,8 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
   stores,
   onNotify,
 }) => {
+  const can = useCan();
+  const multiStore = can('reports');
   const now = useMemo(() => new Date(), []);
   const [storeId, setStoreId] = useState<string>('');
   const [periodType, setPeriodType] = useState<SalesPeriodType>('day');
@@ -179,17 +182,20 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
     [periodType, dayValue, weekValue, monthValue, monthYearValue, yearValue],
   );
 
+  const reportRequest = useRef(0);
   const loadReport = useCallback(async () => {
     if (!periodRange) return;
+    const request = ++reportRequest.current;
+    setReport(null);
     setLoading(true);
     try {
       const res = await getSalesReport({
         startUtc: periodRange.startUtc,
         endUtc: periodRange.endUtc,
-        storeId: storeId || undefined,
+        storeId: multiStore ? storeId || undefined : storeStatus.storeId,
         groupBy,
       });
-      setReport(res);
+      if (request === reportRequest.current) setReport(res);
     } catch (err) {
       onNotify(
         err instanceof Error
@@ -198,22 +204,22 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
         true,
       );
     } finally {
-      setLoading(false);
+      if (request === reportRequest.current) setLoading(false);
     }
-  }, [periodRange, storeId, groupBy, onNotify]);
+  }, [periodRange, storeId, groupBy, onNotify, multiStore, storeStatus.storeId]);
 
   useEffect(() => {
     void loadReport();
   }, [loadReport]);
 
   async function handleExportCsv() {
-    if (!report) return;
+    if (!report || !periodRange) return;
     setExporting(true);
     try {
       const slug = periodRange?.slug ?? todayLocalIso();
       const filenameHint = `ventas-${slug}-${groupBy}`;
       const result = await exportSalesReportCsv({
-        report,
+        query: { startUtc: periodRange.startUtc, endUtc: periodRange.endUtc, storeId: multiStore ? storeId || undefined : storeStatus.storeId, groupBy },
         filenameHint,
       });
       if (!result.savedPath && typeof URL.createObjectURL === 'function') {
@@ -257,7 +263,7 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
         ];
 
   const selectedStoreLabel =
-    storeId === ''
+    !multiStore ? storeStatus.storeName : storeId === ''
       ? 'Todas las sucursales'
       : storeOptions.find((s) => s.id === storeId)?.name ?? storeId;
 
@@ -296,7 +302,7 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
         </div>
 
         <div className="row" style={{ alignItems: 'flex-end', marginBottom: 10 }}>
-          <div className="field" style={{ minWidth: 200 }}>
+          {multiStore && <div className="field" style={{ minWidth: 200 }}>
             <label htmlFor="report-store-select">Sucursal</label>
             <select
               id="report-store-select"
@@ -310,7 +316,7 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
                 </option>
               ))}
             </select>
-          </div>
+          </div>}
 
           <div className="field">
             <label>Periodo</label>
@@ -450,7 +456,7 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
           </div>
           <div className="kpi-card">
             <div className="kpi-label">Periodo y sucursal</div>
-            <div style={{ fontSize: 13, fontWeight: 700, marginTop: 4 }}>
+            <div style={{ fontSize: 'calc(13px * var(--pos-text-scale, 1))', fontWeight: 700, marginTop: 4 }}>
               {periodRange?.label ?? '--'} ·{' '}
               {report?.storeName || selectedStoreLabel}
             </div>

@@ -1,10 +1,10 @@
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::db::{
-    AppState, ProductStockDto, ProductStoreStockDto, ProductUpsertInput, StoreDto,
-    active_store_id, enqueue_outbox, ensure_default_department,
+    active_store_id, enqueue_outbox, ensure_default_department, AppState, ProductStockDto,
+    ProductStoreStockDto, ProductUpsertInput, StoreDto,
 };
 
 const DENIED: &str = "Sesión vencida o sin permiso. Inicia sesión de nuevo.";
@@ -94,7 +94,11 @@ pub fn find_product_by_barcode(
          LIMIT 1"
     );
     if let Some(found) = conn
-        .query_row(&exact_sql, params![store_id, trimmed], map_product_stock_row)
+        .query_row(
+            &exact_sql,
+            params![store_id, trimmed],
+            map_product_stock_row,
+        )
         .optional()
         .map_err(|e| e.to_string())?
     {
@@ -189,17 +193,20 @@ pub fn get_single_product_stock(
 }
 
 pub fn list_stores_headless(state: &AppState) -> Result<Vec<StoreDto>, String> {
+    stores_for(state, None)
+}
+fn stores_for(state: &AppState, scope: Option<String>) -> Result<Vec<StoreDto>, String> {
     let conn = state.conn()?;
     let mut stmt = conn
         .prepare(
             "SELECT id, code, name, role, is_active
              FROM stores
-             WHERE is_active = 1
+             WHERE is_active = 1 AND (?1 IS NULL OR id=?1)
              ORDER BY CASE WHEN role = 'master' THEN 0 ELSE 1 END, name ASC",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], |r| {
+        .query_map(params![scope], |r| {
             let is_active_int: i64 = r.get(4)?;
             Ok(StoreDto {
                 id: r.get(0)?,
@@ -220,6 +227,14 @@ pub fn list_stores_headless(state: &AppState) -> Result<Vec<StoreDto>, String> {
 pub fn list_product_store_inventories_headless(
     state: &AppState,
     product_id: String,
+) -> Result<Vec<ProductStoreStockDto>, String> {
+    product_store_inventories_for(state, product_id, None)
+}
+
+fn product_store_inventories_for(
+    state: &AppState,
+    product_id: String,
+    scope: Option<String>,
 ) -> Result<Vec<ProductStoreStockDto>, String> {
     let conn = state.conn()?;
     let exists: Option<String> = conn
@@ -253,12 +268,12 @@ pub fn list_product_store_inventories_headless(
              FROM stores s
              LEFT JOIN store_inventory si
                ON si.store_id = s.id AND si.product_id = ?1
-             WHERE s.is_active = 1
+             WHERE s.is_active = 1 AND (?2 IS NULL OR s.id = ?2)
              ORDER BY CASE WHEN s.role = 'master' THEN 0 ELSE 1 END, s.name ASC",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![product_id], |r| {
+        .query_map(params![product_id, scope], |r| {
             Ok(ProductStoreStockDto {
                 store_id: r.get(0)?,
                 store_code: r.get(1)?,
@@ -298,6 +313,8 @@ struct ExistingProductRow {
     price_cents: i64,
     cost_cents: i64,
     active: bool,
+    price_updated_at: String,
+    price_updated_by_store_id: String,
 }
 
 fn find_existing_product(
@@ -315,7 +332,9 @@ fn find_existing_product(
         COALESCE(p.color, ''),
         p.price_cents,
         p.cost_cents,
-        p.is_active
+        p.is_active,
+        COALESCE(p.price_updated_at, ''),
+        COALESCE(p.price_updated_by_store_id, '')
      FROM products p
      LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL";
 
@@ -332,13 +351,19 @@ fn find_existing_product(
             price_cents: r.get(7)?,
             cost_cents: r.get(8)?,
             active: active_int != 0,
+            price_updated_at: r.get(10)?,
+            price_updated_by_store_id: r.get(11)?,
         })
     };
 
     if let Some(id) = id_opt {
-        conn.query_row(&format!("{base_sql} WHERE p.id = ?1 LIMIT 1"), params![id], map_row)
-            .optional()
-            .map_err(|e| e.to_string())
+        conn.query_row(
+            &format!("{base_sql} WHERE p.id = ?1 LIMIT 1"),
+            params![id],
+            map_row,
+        )
+        .optional()
+        .map_err(|e| e.to_string())
     } else {
         if let Some(found) = conn
             .query_row(
@@ -470,7 +495,11 @@ fn ensure_upsert_allowed(
         UpsertKind::CatalogOnly => account.allows("catalog"),
         UpsertKind::NewOrBoth => account.allows("catalog") && account.allows("prices"),
     };
-    if ok { Ok(()) } else { Err(DENIED.into()) }
+    if ok {
+        Ok(())
+    } else {
+        Err(DENIED.into())
+    }
 }
 
 fn upsert_product_with_account(
@@ -510,21 +539,45 @@ fn upsert_product_with_account(
             "id": existing.id,
             "barcode": norm.barcode,
             "priceCents": norm.price_cents,
+            "oldPriceCents": existing.price_cents,
             "priceUpdatedAt": now,
             "priceUpdatedByStoreId": store_id,
         });
-        enqueue_outbox(&tx, &store_id, "product", &existing.id, "price_update", &payload)?;
+        enqueue_outbox(
+            &tx,
+            &store_id,
+            "product",
+            &existing.id,
+            "price_update",
+            &payload,
+        )?;
         tx.commit().map_err(|e| e.to_string())?;
         return get_single_product_stock(&conn, &store_id, &existing.id);
     }
 
     let is_new = existing.is_none();
-    let product_id = match existing {
-        Some(row) => row.id,
-        None => norm
-            .clean_id
-            .clone()
-            .unwrap_or_else(|| format!("prod-{}", Uuid::new_v4())),
+    let (product_id, price_updated_at, price_updated_by_store_id) = match existing {
+        Some(row) if kind == UpsertKind::CatalogOnly => (
+            row.id,
+            if row.price_updated_at.trim().is_empty() {
+                now.clone()
+            } else {
+                row.price_updated_at
+            },
+            if row.price_updated_by_store_id.trim().is_empty() {
+                store_id.clone()
+            } else {
+                row.price_updated_by_store_id
+            },
+        ),
+        Some(row) => (row.id, now.clone(), store_id.clone()),
+        None => (
+            norm.clean_id
+                .clone()
+                .unwrap_or_else(|| format!("prod-{}", Uuid::new_v4())),
+            now.clone(),
+            store_id.clone(),
+        ),
     };
 
     let dept_id = ensure_default_department(&tx, &norm.category)?;
@@ -535,7 +588,7 @@ fn upsert_product_with_account(
             price_cents, cost_cents, price_updated_at, price_updated_by_store_id,
             is_active, created_at, updated_at
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?10, ?10)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
          ON CONFLICT(id) DO UPDATE SET
            department_id = excluded.department_id,
            sku = excluded.sku,
@@ -559,9 +612,10 @@ fn upsert_product_with_account(
             norm.color,
             norm.price_cents,
             norm.cost_cents,
-            now,
-            store_id,
-            is_active_int
+            price_updated_at,
+            price_updated_by_store_id,
+            is_active_int,
+            now
         ],
     )
     .map_err(|e| e.to_string())?;
@@ -591,8 +645,8 @@ fn upsert_product_with_account(
         "color": norm.color,
         "priceCents": norm.price_cents,
         "costCents": norm.cost_cents,
-        "priceUpdatedAt": now,
-        "priceUpdatedByStoreId": store_id,
+        "priceUpdatedAt": price_updated_at,
+        "priceUpdatedByStoreId": price_updated_by_store_id,
         "active": norm.active,
     });
     enqueue_outbox(&tx, &store_id, "product", &product_id, "upsert", &payload)?;
@@ -615,8 +669,22 @@ pub async fn list_stores(
     cashier_nonce: Option<String>,
 ) -> Result<Vec<StoreDto>, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
-    let _lock = crate::cashier::authorize(&state, nonce, "").await?;
-    list_stores_headless(&state)
+    let _lock =
+        crate::cashier::authorize(&state, nonce, "stock_local|reports_local|restock").await?;
+    let scope = if super::local_scope(&state, "reports")?.is_none()
+        || super::local_scope(&state, "stock_other")?.is_none()
+    {
+        // Broad selectors must be refreshed before disclosing the directory.
+        crate::cashier::refresh(&state).await?;
+        if super::local_scope(&state, "reports")?.is_none() {
+            None
+        } else {
+            super::local_scope(&state, "stock_other")?
+        }
+    } else {
+        Some(active_store_id(&*state.conn()?)?)
+    };
+    stores_for(&state, scope)
 }
 
 #[tauri::command]
@@ -626,8 +694,9 @@ pub async fn list_product_store_inventories(
     cashier_nonce: Option<String>,
 ) -> Result<Vec<ProductStoreStockDto>, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
-    let _lock = crate::cashier::authorize(&state, nonce, "").await?;
-    list_product_store_inventories_headless(&state, product_id)
+    let _lock = crate::cashier::authorize(&state, nonce, "stock_other").await?;
+    let scope = super::local_scope(&state, "stock_other")?;
+    product_store_inventories_for(&state, product_id, scope)
 }
 
 #[tauri::command]
@@ -638,8 +707,22 @@ pub async fn search_products(
     cashier_nonce: Option<String>,
 ) -> Result<Vec<ProductStockDto>, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
-    let _lock = crate::cashier::authorize(&state, nonce, "").await?;
-    search_products_headless(&state, query, limit)
+    let _lock = crate::cashier::authorize(&state, nonce, "products_read").await?;
+    let conn = state.conn()?;
+    let account = crate::cashier::current(&conn)?.ok_or(DENIED)?.account;
+    // A catalog-only reader has no stock scope. Never join its rows to inventory.
+    let scope = if account.allows("stock_local") {
+        active_store_id(&conn)?
+    } else {
+        String::new()
+    };
+    query_product_stock(
+        &conn,
+        &scope,
+        &query,
+        limit.unwrap_or(50).clamp(1, 500),
+        true,
+    )
 }
 
 #[tauri::command]
@@ -649,20 +732,8 @@ pub async fn upsert_product(
     cashier_nonce: Option<String>,
 ) -> Result<ProductStockDto, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
-    {
-        let _check = crate::cashier::authorize(&state, nonce, "").await?;
-    }
+    let _lock = crate::cashier::authorize(&state, nonce, "catalog|prices").await?;
     let norm = normalize_product_input(input)?;
-    let primary_grant = {
-        let conn = state.conn()?;
-        let existing = find_existing_product(&conn, norm.clean_id.as_deref(), &norm.barcode)?;
-        match classify_upsert(existing.as_ref(), &norm) {
-            UpsertKind::NoChange => "catalog|prices",
-            UpsertKind::PriceOnly => "prices",
-            UpsertKind::CatalogOnly | UpsertKind::NewOrBoth => "catalog",
-        }
-    };
-    let _lock = crate::cashier::authorize(&state, nonce, primary_grant).await?;
     let account = {
         let conn = state.conn()?;
         crate::cashier::current(&conn)?
@@ -675,7 +746,7 @@ pub async fn upsert_product(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{DEFAULT_STORE_ID, ProductUpsertInput};
+    use crate::db::{ProductUpsertInput, DEFAULT_STORE_ID};
     use tempfile::tempdir;
 
     fn upsert_test_product(state: &AppState, barcode: &str, name: &str) -> ProductStockDto {
@@ -711,6 +782,30 @@ mod tests {
         assert_eq!(numeric_canonical_barcode("10000405"), Some("10000405"));
         assert_eq!(numeric_canonical_barcode("AM40338"), None);
         assert_eq!(numeric_canonical_barcode("000"), None);
+    }
+
+    #[test]
+    fn product_store_inventories_respects_local_scope() {
+        let state = AppState::open_in_memory().unwrap();
+        let prod = upsert_test_product(&state, "750SCOPE01", "Playera Scope");
+        let other_store = Uuid::new_v4().to_string();
+        {
+            let conn = state.conn().unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO stores (id, code, name, role, is_active, created_at, updated_at)
+                 VALUES (?1, 'SAT-SCOPE', 'Sucursal Scope', 'satellite', 1, ?2, ?2)",
+                params![other_store, now],
+            )
+            .unwrap();
+        }
+        let all = product_store_inventories_for(&state, prod.id.clone(), None).unwrap();
+        assert_eq!(all.len(), 2);
+        let scoped =
+            product_store_inventories_for(&state, prod.id, Some(DEFAULT_STORE_ID.to_string()))
+                .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].store_id, DEFAULT_STORE_ID);
     }
 
     #[test]
@@ -763,7 +858,8 @@ mod tests {
         assert_eq!(rev.barcode, "00350325");
         drop(conn_rev);
 
-        let search_res = search_products_headless(&state, "00350325".to_string(), Some(10)).unwrap();
+        let search_res =
+            search_products_headless(&state, "00350325".to_string(), Some(10)).unwrap();
         assert_eq!(search_res.len(), 1);
         assert_eq!(search_res[0].barcode, "350325");
 

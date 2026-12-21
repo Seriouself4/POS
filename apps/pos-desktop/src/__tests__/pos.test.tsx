@@ -40,7 +40,6 @@ vi.mock('../lib/ipc', () => ({
   listSalesHistory: vi.fn(),
   getSaleDetail: vi.fn(),
   reprintLastReceipt: vi.fn(),
-  openCashDrawer: vi.fn(),
   verifyExchangePin: vi.fn(),
   previewExchange: vi.fn(),
   completeExchange: vi.fn(),
@@ -107,7 +106,6 @@ const MASTER_STATUS: StoreStatusDto = {
   printerName: 'EPSON-TM',
   cashDrawerEnabled: true,
   hasSyncToken: true,
-  isDefaultEmptyDb: false,
 };
 
 const SATELLITE_STATUS: StoreStatusDto = {
@@ -237,7 +235,6 @@ function setupDefaultMocks(status: StoreStatusDto = MASTER_STATUS) {
     reprinted: true,
     ticketId: 't-1',
   });
-  mockedIpc.openCashDrawer.mockResolvedValue({ opened: true });
   mockedIpc.getSalesReport.mockResolvedValue({
     startUtc: '2026-12-14T06:00:00Z',
     endUtc: '2026-12-15T06:00:00Z',
@@ -286,6 +283,29 @@ describe('POS Desktop App', () => {
     setupDefaultMocks();
   });
 
+  it('resumes a staged profile before loading any shop data and requires enrollment after installation', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({...signedIn(), setupStage:'staged'})
+      .mockResolvedValueOnce({account:null, nonce:null, setupStage:'installed', bootstrap:false});
+    render(<App/>);
+    await screen.findByText('Perfil verificado');
+    expect(mockedIpc.getStoreStatus).not.toHaveBeenCalled();
+    expect(screen.queryByText('F1 Venta')).toBeNull();
+    const seed = new File(['SQLite'], 'local.db');
+    fireEvent.change(screen.getByLabelText('Base de datos inicial de la sucursal'), {target:{files:[seed]}});
+    await screen.findByText('Iniciar sesión');
+    expect(mockedIpc.importSeedDatabase).toHaveBeenCalledWith({dbBase64:'U1FMaXRl'});
+    expect(screen.queryByText('Perfil verificado')).toBeNull();
+    expect(screen.getByText('Recuperar conexión como administrador')).toBeInTheDocument();
+  });
+
+  it('does not offer database replacement during local hardware setup', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({...signedIn(), setupStage:'hardware'});
+    render(<App/>);
+    await screen.findByText('Continuar con MOCK');
+    expect(screen.queryByLabelText('Base de datos inicial de la sucursal')).toBeNull();
+    expect(fireEvent.keyDown(window,{key:'p',ctrlKey:true})).toBe(false);
+  });
+
   it('requires login, blocks privileged shortcuts offline and clears the workspace on logout', async () => {
     const anonymous = { account:null, nonce:null, bootstrap:false };
     vi.mocked(invoke).mockResolvedValueOnce(anonymous)
@@ -298,15 +318,30 @@ describe('POS Desktop App', () => {
     await screen.findByText('Camisa Oxford Azul');
     expect(screen.queryByText('Cuentas')).toBeNull();
     fireEvent.keyDown(window, {key:'F11'});
-    expect(mockedIpc.openCashDrawer).not.toHaveBeenCalled();
-    expect(screen.getByText(/Reconecta para realizar/)).toBeInTheDocument();
+    expect(invoke).not.toHaveBeenCalledWith('open_cash_drawer', expect.anything());
     fireEvent.click(screen.getByText('Salir / cambiar'));
     await screen.findByText('Entrar');
     expect(screen.queryByText('Camisa Oxford Azul')).toBeNull();
     expect(invoke).toHaveBeenCalledWith('cashier_logout', {cashierNonce:'session'});
   });
 
-  it('handles all hotkeys F1-F12, INS, DEL, CTRL+P, ESC', async () => {
+  it('preserves the ordered navigation slots for a history-only account', async () => {
+    vi.mocked(invoke).mockResolvedValue(signedIn(['history']));
+    render(<App />);
+    const nav = await screen.findByRole('navigation', {name:'Navegación principal'});
+    expect(within(nav).getAllByRole('button').map(button => button.textContent)).toEqual([
+      'F1 Venta', 'F2 Clientes', 'F3 Productos', 'F4 Inventario',
+      'F5 Corte', 'F6 Configuración', 'F7 Historial', 'Cobrar',
+    ]);
+    expect(within(nav).getByRole('button', {name:'F3 Productos'})).toBeDisabled();
+    expect(within(nav).getByRole('button', {name:'Cobrar'})).toBeDisabled();
+    fireEvent.keyDown(window, {key:'F10'});
+    expect(mockedIpc.reprintLastReceipt).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, {key:'F12'});
+    expect(screen.queryByRole('dialog', {name:'Cobrar Venta'})).toBeNull();
+  });
+
+  it('dispatches authorized contextual keys and ignores removed shortcuts', async () => {
     render(<App />);
 
     await screen.findByText('Camisa Oxford Azul');
@@ -318,6 +353,8 @@ describe('POS Desktop App', () => {
 
     // INS increments selected cart line
     fireEvent.keyDown(window, { key: 'Insert' });
+    expect(screen.getByTestId('sales-total')).toHaveTextContent('$499.00');
+    fireEvent.click(screen.getByRole('button', {name:'+1 prenda seleccionada'}));
     expect(screen.getByTestId('sales-total')).toHaveTextContent('$998.00');
 
     // F12 opens checkout modal, ESC closes it
@@ -336,19 +373,10 @@ describe('POS Desktop App', () => {
 
     // Verify nav tabs
     const nav = screen.getByRole('navigation', { name: 'Navegación principal' });
-    for (const label of [
-      'F1 Venta',
-      'F2 Clientes',
-      'F3 Productos',
-      'F4 Inventario',
-      'F6 Corte',
-      'F8 Config',
-      'F9 Cambio',
-      'F11 Cajón',
-      'F12 Cobrar',
-    ]) {
-      expect(within(nav).getByRole('button', { name: label })).toBeInTheDocument();
-    }
+    expect(within(nav).getAllByRole('button').map(button => button.textContent)).toEqual([
+      'F1 Venta', 'F2 Clientes', 'F3 Productos', 'F4 Inventario',
+      'F5 Corte', 'F6 Configuración', 'F7 Historial', 'Cobrar',
+    ]);
 
     // F2..F8 switch views and F1 returns
     fireEvent.keyDown(window, { key: 'F2' });
@@ -367,12 +395,10 @@ describe('POS Desktop App', () => {
     ).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: 'F5' });
-    expect(
-      await screen.findByText(/Clientes \(F2 Clientes\)/i),
-    ).toBeInTheDocument();
-
+    expect(await screen.findByText(/Corte de Caja \(F5 Corte\)/i)).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'F9' });
+    expect(screen.queryByRole('dialog', { name: 'Cambio de Prenda' })).toBeNull();
     fireEvent.keyDown(window, { key: 'F6' });
-    expect(await screen.findByText(/Corte de Caja \(F6 Corte\)/i)).toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: 'F7' });
     expect(
@@ -384,9 +410,7 @@ describe('POS Desktop App', () => {
     ).not.toBeInTheDocument();
 
     fireEvent.keyDown(window, { key: 'F8' });
-    expect(
-      await screen.findByText(/Estado de Sucursal y Sincronización \(F8 Config\)/i),
-    ).toBeInTheDocument();
+    expect(screen.getByRole('button', {name:'F6 Configuración'})).toHaveClass('active');
 
     fireEvent.keyDown(window, { key: 'F1' });
     expect(await screen.findByText('Ticket de Venta Actual')).toBeInTheDocument();
@@ -401,14 +425,14 @@ describe('POS Desktop App', () => {
       screen.queryByRole('dialog', { name: 'Cambio de Prenda' }),
     ).not.toBeInTheDocument();
 
-    // F10 & CTRL+P trigger reprintLastReceipt, F11 triggers openCashDrawer
+    // F10 reprints once; removed shortcuts have no effect
     fireEvent.keyDown(window, { key: 'F10' });
     fireEvent.keyDown(window, { key: 'p', ctrlKey: true });
     fireEvent.keyDown(window, { key: 'F11' });
 
     await waitFor(() => {
-      expect(mockedIpc.reprintLastReceipt).toHaveBeenCalledTimes(2);
-      expect(mockedIpc.openCashDrawer).toHaveBeenCalledTimes(1);
+      expect(mockedIpc.reprintLastReceipt).toHaveBeenCalledTimes(1);
+      expect(invoke).not.toHaveBeenCalledWith('open_cash_drawer', expect.anything());
     });
   });
 
@@ -473,6 +497,7 @@ describe('POS Desktop App', () => {
       netDueCents: 20000,
     });
 
+    vi.mocked(invoke).mockResolvedValue(signedIn(routine));
     render(<App />);
     await screen.findByText("Camisa Oxford Azul");
     fireEvent.keyDown(window, { key: 'F9' });
@@ -532,6 +557,13 @@ describe('POS Desktop App', () => {
     const { unmount } = render(<App />);
 
     await screen.findByText('Sucursal Norte');
+    const nav = screen.getByRole('navigation', {name: 'Navegación principal'});
+    expect(within(nav).getAllByRole('button').map(button => button.textContent)).toEqual([
+      'F1 Venta', 'F2 Clientes', 'F3 Productos', 'F4 Inventario',
+      'F5 Corte', 'F6 Configuración', 'F7 Historial', 'Cobrar',
+    ]);
+    fireEvent.keyDown(window, { key: 'F10' });
+    expect(mockedIpc.reprintLastReceipt).not.toHaveBeenCalled();
     fireEvent.keyDown(window, { key: 'F4' });
     expect(
       await screen.findByText(/Solo lectura. Solicita permiso/i),
@@ -562,27 +594,12 @@ describe('POS Desktop App', () => {
     });
   });
 
-  it('supports 1-click store-profile.json import in F8 Config', async () => {
-    mockedIpc.importStoreProfile.mockResolvedValue(SATELLITE_STATUS);
+  it('does not expose profile or seed replacement in configuration', async () => {
     render(<App />);
-
-    await screen.findByText("Camisa Oxford Azul");
-    fireEvent.keyDown(window, { key: 'F8' });
-    const fileInput = await screen.findByLabelText(/Seleccionar store-profile\.json/i);
-    const jsonText = JSON.stringify({ storeId: 'suc-sat-1', role: 'satellite' });
-    const file = new File([jsonText], 'store-profile.json', {
-      type: 'application/json',
-    });
-
-    fireEvent.change(fileInput, { target: { files: [file] } });
-
-    await waitFor(() => {
-      expect(mockedIpc.importStoreProfile).toHaveBeenCalledWith({
-        profileJson: jsonText,
-        verifyingKeyHex: undefined,
-      });
-    });
-    expect((await screen.findAllByText(/Sucursal Norte/)).length).toBeGreaterThan(0);
+    await screen.findByText('Camisa Oxford Azul');
+    fireEvent.keyDown(window, { key: 'F6' });
+    expect(screen.queryByLabelText(/Seleccionar store-profile/i)).toBeNull();
+    expect(document.querySelector('#cfg-seed-db-file')).toBeNull();
   });
 
   it('renders zero grocery terms anywhere in the UI', async () => {
@@ -774,7 +791,7 @@ describe('POS Desktop App', () => {
     render(<App />);
     await screen.findByText('Camisa Oxford Azul');
 
-    fireEvent.click(screen.getByRole('button', { name: /Historial/i }));
+    fireEvent.click(within(screen.getByRole('main')).getByRole('button', { name: /Historial/i }));
     await screen.findByRole('dialog', { name: 'Historial de Ventas del Día' });
 
     const dateInput = screen.getByLabelText('Fecha del historial') as HTMLInputElement;
@@ -842,6 +859,7 @@ describe('POS Desktop App', () => {
     await waitFor(() => {
       expect(mockedIpc.createSale).toHaveBeenCalledWith({
         input: expect.objectContaining({
+          printReceipt: true,
           payments: [
             { method: 'card', amountCents: 20000, reference: 'CARD-1' },
             { method: 'voucher', amountCents: 29900, reference: 'VALE-2' },
@@ -1037,45 +1055,27 @@ describe('POS Desktop App', () => {
     render(<App />);
     await screen.findByText('Camisa Oxford Azul');
 
-    fireEvent.keyDown(window, { key: 'F6' });
-    await screen.findByText(/Corte de Caja \(F6 Corte\)/i);
+    fireEvent.keyDown(window, { key: 'F5' });
+    await screen.findByText(/Corte de Caja \(F5 Corte\)/i);
 
     expect(await screen.findByText('VALETODO')).toBeInTheDocument();
     expect(await screen.findByText('$150.00')).toBeInTheDocument();
   });
 
-  it('Suite 9: First-run empty DB banner renders, navigates to Config, and is dismissible', async () => {
-    setupDefaultMocks({
-      ...MASTER_STATUS,
-      isDefaultEmptyDb: true,
-      hasSyncToken: false,
-    });
-
+  it('does not infer setup eligibility from an empty database', async () => {
+    setupDefaultMocks({ ...MASTER_STATUS, hasSyncToken: false });
     render(<App />);
-    const banner = await screen.findByRole('region', {
-      name: 'Configuración inicial',
-    });
-    expect(banner).toHaveTextContent(/Base de datos inicial vacía/i);
-
-    fireEvent.click(within(banner).getByRole('button', { name: 'Ir a F8 Config' }));
-    await screen.findByText(/Estado de Sucursal y Sincronización \(F8 Config\)/i);
-
-    fireEvent.click(
-      within(banner).getByRole('button', { name: 'Ocultar aviso inicial' }),
-    );
-    expect(
-      screen.queryByRole('region', { name: 'Configuración inicial' }),
-    ).not.toBeInTheDocument();
+    await screen.findByText('Camisa Oxford Azul');
+    expect(screen.queryByRole('region', { name: 'Configuración inicial' })).toBeNull();
   });
 
-  it('Suite 10: ConfigView imports seed .db, store credentials, sync config, and updates supervisor PIN', async () => {
+  it('ConfigView imports store credentials, sync config, and updates supervisor PIN', async () => {
     const onStatusUpdated = vi.fn();
     const onNotify = vi.fn();
 
     mockedIpc.importSeedDatabase.mockResolvedValue({
       ...MASTER_STATUS,
       storeName: 'Sucursal Semilla',
-      isDefaultEmptyDb: false,
     });
     mockedIpc.importStoreCredentials.mockResolvedValue({
       ...MASTER_STATUS,
@@ -1098,23 +1098,6 @@ describe('POS Desktop App', () => {
         />
       </Grants.Provider>,
     );
-
-    // 1. Seed .db import
-    const dbInput = container.querySelector('#cfg-seed-db-file') as HTMLInputElement;
-    const dbFile = new File([new Uint8Array([0x53, 0x51, 0x4c, 0x69])], 'seed.db', {
-      type: 'application/octet-stream',
-    });
-    Object.defineProperty(dbFile, 'arrayBuffer', {
-      value: async () => new Uint8Array([0x53, 0x51, 0x4c, 0x69]).buffer,
-    });
-    fireEvent.change(dbInput, { target: { files: [dbFile] } });
-
-    await waitFor(() => {
-      expect(mockedIpc.importSeedDatabase).toHaveBeenCalledWith({
-        dbBase64: 'U1FMaQ==',
-      });
-    });
-    expect(onNotify).toHaveBeenCalledWith('Base de datos importada: Sucursal Semilla');
 
     // 2. Store credentials JSON import
     const credsInput = container.querySelector('#cfg-credentials-file') as HTMLInputElement;
@@ -1156,8 +1139,14 @@ describe('POS Desktop App', () => {
     );
 
     // 4. Supervisor PIN form
-    fireEvent.change(container.querySelector('#cfg-current-pin') as HTMLInputElement, {
-      target: { value: '1234' },
+    const newPinLabel = screen.getByText(/^Nuevo PIN/i);
+    const confirmPinLabel = screen.getByText(/^Confirmar nuevo PIN/i);
+    expect(
+      newPinLabel.compareDocumentPosition(confirmPinLabel) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    fireEvent.change(container.querySelector('#cfg-confirm-pin') as HTMLInputElement, {
+      target: { value: '5678' },
     });
     fireEvent.change(container.querySelector('#cfg-new-pin') as HTMLInputElement, {
       target: { value: '5678' },
@@ -1170,7 +1159,7 @@ describe('POS Desktop App', () => {
 
     await waitFor(() => {
       expect(mockedIpc.updateSupervisorPin).toHaveBeenCalledWith({
-        currentPin: '1234',
+        confirmPin: '5678',
         newPin: '5678',
         supervisorName: 'Gerente Turno',
       });
@@ -1222,7 +1211,7 @@ describe('POS Desktop App', () => {
       netDueCents: 0,
       requiresPin: true,
     });
-    render(<ExchangeModal open onClose={vi.fn()} cashierName="Ana" onNotify={vi.fn()} onExchangeCompleted={vi.fn()} />);
+    render(<Grants.Provider value={routine}><ExchangeModal open onClose={vi.fn()} cashierName="Ana" onNotify={vi.fn()} onExchangeCompleted={vi.fn()} /></Grants.Provider>);
     await waitFor(() => expect(screen.getByText('Existencia: sin dato')).toBeInTheDocument());
     fireEvent.change(screen.getByLabelText(/Folio \/ ID de Ticket Original/i), { target: { value: 'T-100' } });
     fireEvent.click(screen.getByRole('button', { name: '+ Devuelve' }));
@@ -1252,6 +1241,32 @@ describe('POS Desktop App', () => {
     await waitFor(() => expect(screen.getByText('Sin dato')).toBeInTheDocument());
   });
 
+  it('lets standard cashiers configure the printer and persist text size without exposing server settings', async () => {
+    const values = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => values.set(key, value),
+    });
+    mockedIpc.updatePrinterConfig.mockResolvedValue(MASTER_STATUS);
+    render(<Grants.Provider value={routine}><ConfigView
+      storeStatus={{...MASTER_STATUS, serverUrl: null, hasSyncToken: true}}
+      onStatusUpdated={vi.fn()} onNotify={vi.fn()} />
+    </Grants.Provider>);
+    expect(screen.getByText('Configurado')).toBeInTheDocument();
+    expect(screen.queryByLabelText('URL del Servidor Master')).toBeNull();
+    expect(screen.queryByRole('button', {name:'Sincronizar Ahora'})).toBeNull();
+    fireEvent.change(screen.getByLabelText('Nombre de impresora'), {target:{value:'MOCK'}});
+    fireEvent.click(screen.getByRole('button', {name:'Guardar Configuración'}));
+    await waitFor(() => expect(mockedIpc.updatePrinterConfig).toHaveBeenCalledWith(
+      expect.objectContaining({printerName:'MOCK'}),
+    ));
+    fireEvent.change(screen.getByLabelText('Tamaño de texto en este equipo'), {target:{value:'150'}});
+    expect(window.localStorage.getItem('pos.textScale')).toBe('150');
+    expect(document.documentElement.style.getPropertyValue('--pos-text-scale')).toBe('1.5');
+    fireEvent.change(screen.getByLabelText('Tamaño de texto en este equipo'), {target:{value:'100'}});
+    vi.unstubAllGlobals();
+  });
+
   it('Suite 13: ConfigView gates supervisor PIN and drawer/reprint actions by grants', () => {
     const onNotify = vi.fn();
     render(
@@ -1259,11 +1274,27 @@ describe('POS Desktop App', () => {
         <ConfigView storeStatus={MASTER_STATUS} onStatusUpdated={vi.fn()} onNotify={onNotify} />
       </Grants.Provider>,
     );
-    expect(screen.getByText('Requiere permiso de configuración para cambiar el PIN de supervisor.')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Actualizar PIN' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'F11 Abrir Cajón' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Ctrl+P Reimprimir Ticket' })).toBeDisabled();
-    expect(screen.getByText('Abrir cajón y reimprimir ticket requieren permiso de historial, reimpresión y cajón.')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Actualizar PIN' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Abrir Cajón|Reimprimir Ticket/ })).toBeNull();
+  });
+
+  it('discards a foreign inventory response after an admin session is downgraded', async () => {
+    render(<App />);
+    await screen.findByText('Camisa Oxford Azul');
+    fireEvent.keyDown(window, {key:'F4'});
+    await screen.findByLabelText('Sucursal destino');
+    let resolveForeign!: (items: ProductStockDto[]) => void;
+    mockedIpc.listInventory.mockImplementationOnce(() => new Promise(resolve => { resolveForeign = resolve; }));
+    fireEvent.change(screen.getByLabelText('Sucursal destino'), {target:{value:'suc-sat-1'}});
+    await waitFor(() => expect(resolveForeign).toBeDefined());
+    vi.mocked(invoke).mockResolvedValue({...signedIn(routine), account:{...signedIn(routine).account, version:2}});
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(screen.queryByLabelText('Sucursal destino')).toBeNull());
+    fireEvent.keyDown(window, {key:'F4'});
+    await screen.findByText(/Solo lectura. Solicita permiso/);
+    await act(async () => resolveForeign([{...SAMPLE_PRODUCTS[0], name:'Inventario remoto pendiente'}]));
+    expect(screen.queryByText('Inventario remoto pendiente')).toBeNull();
+    expect(mockedIpc.listInventory).toHaveBeenLastCalledWith(expect.objectContaining({storeId:MASTER_STATUS.storeId}));
   });
 
   it('Suite 14: App conflicts badge is actionable for admins and read-only for non-admins', async () => {

@@ -2,74 +2,226 @@ use std::time::Duration;
 
 use chrono::Utc;
 use pos_core::sync::protocol::{
-    PushEventStatus, PushEventsResponse, SYNC_PROTOCOL_VERSION,
+    PullEventsResponse, PushEventStatus, PushEventsRequest, PushEventsResponse, SyncEnvelope,
+    SyncEvent, SYNC_PROTOCOL_VERSION,
 };
 use reqwest::StatusCode;
-use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use rusqlite::{params, OptionalExtension};
 
-use crate::db::{AppState, SyncResultDto, active_store_id, get_setting, set_setting};
+use crate::db::{active_store_id, get_setting, set_setting, AppState, SyncResultDto};
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PushItem {
-    id: String,
-    store_id: String,
-    entity_type: String,
-    entity_id: String,
-    operation: String,
-    payload: serde_json::Value,
-    created_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    actor_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    grant_version: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    auth: Option<serde_json::Value>,
+// Local transactions use prefixed UUIDs for newly created entities, while
+// imported entities and the HTTP protocol use plain UUIDs.
+fn wire_id(id: &str) -> Result<uuid::Uuid, String> {
+    uuid::Uuid::parse_str(id)
+        .or_else(|_| {
+            let suffix = id.get(id.len().saturating_sub(36)..).unwrap_or(id);
+            uuid::Uuid::parse_str(suffix)
+        })
+        .map_err(|_| format!("Invalid sync UUID: {id}"))
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PushRequest {
-    #[serde(rename = "protocol_version")]
-    protocol_version: u32,
-    store_id: String,
-    events: Vec<PushItem>,
+fn snapshot_rows(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    id: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    use rusqlite::types::ValueRef;
+    let mut statement = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let columns = statement
+        .column_names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>();
+    let mut rows = statement.query([id]).map_err(|e| e.to_string())?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let mut object = serde_json::Map::new();
+        for (index, name) in columns.iter().enumerate() {
+            let value = match row.get_ref(index).map_err(|e| e.to_string())? {
+                ValueRef::Null => serde_json::Value::Null,
+                ValueRef::Integer(n)
+                    if matches!(
+                        name.as_str(),
+                        "is_active"
+                            | "tracks_inventory"
+                            | "used_wholesale"
+                            | "no_receipt"
+                            | "completed"
+                            | "deduct_stock"
+                            | "delete_client"
+                    ) =>
+                {
+                    serde_json::json!(n != 0)
+                }
+                ValueRef::Integer(n) => serde_json::json!(n),
+                ValueRef::Text(bytes) => {
+                    let string = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+                    if name.ends_with("_id") {
+                        serde_json::json!(wire_id(string)?)
+                    } else {
+                        serde_json::json!(string)
+                    }
+                }
+                _ => return Err(format!("Unsupported sync field: {name}")),
+            };
+            object.insert(name.clone(), value);
+        }
+        result.push(serde_json::Value::Object(object));
+    }
+    Ok(result)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PushResponse {
-    #[serde(default)]
-    accepted_ids: Vec<String>,
-    #[serde(default)]
-    acked: Option<i64>,
+fn snapshot(conn: &rusqlite::Connection, sql: &str, id: &str) -> Result<serde_json::Value, String> {
+    snapshot_rows(conn, sql, id)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("Missing sync record: {id}"))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PullEvent {
-    seq: i64,
-    #[serde(default)]
-    entity_type: String,
-    #[serde(default)]
-    entity_id: String,
-    #[serde(default)]
-    operation: String,
-    #[serde(default)]
-    payload: serde_json::Value,
+fn sale_snapshot(conn: &rusqlite::Connection, id: &str) -> Result<serde_json::Value, String> {
+    let mut data = snapshot(
+        conn,
+        "SELECT id AS ticket_id,store_id,ticket_number,NULL AS cashier_id,subtotal_cents,discount_cents,total_cents,sold_at FROM sales_tickets WHERE id=?1",
+        id,
+    )?;
+    data["items"] = serde_json::json!(snapshot_rows(
+        conn,
+        "SELECT product_id,barcode_snapshot,product_name_snapshot,quantity,unit_price_cents,discount_cents,line_total_cents,used_wholesale FROM sales_ticket_items WHERE ticket_id=?1 ORDER BY id",
+        id
+    )?);
+    data["payments"] = serde_json::json!(snapshot_rows(
+        conn,
+        "SELECT payment_method,amount_cents,tendered_cents,change_cents,reference FROM sales_mixed_payments WHERE ticket_id=?1 ORDER BY id",
+        id
+    )?);
+    Ok(data)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PullResponse {
-    #[serde(default)]
-    events: Vec<PullEvent>,
-    #[serde(default)]
-    next_seq: Option<i64>,
+pub(crate) fn snapshot_event(
+    conn: &rusqlite::Connection,
+    entity: &str,
+    operation: &str,
+    id: &str,
+    payload: &serde_json::Value,
+) -> Result<pos_core::sync::protocol::SyncEvent, String> {
+    use serde_json::json;
+    let (kind, data) = match (entity, operation) {
+        ("sale", _) => ("sale_completed", sale_snapshot(conn, id)?),
+        ("product", "price_update") => {
+            let mut data = snapshot(
+                conn,
+                "SELECT id AS product_id,price_cents AS old_price_cents,price_cents AS new_price_cents,wholesale_cents AS old_wholesale_cents,wholesale_cents AS new_wholesale_cents,price_updated_by_store_id AS changed_by_store_id,NULL AS changed_by_cashier_id,price_updated_at AS changed_at FROM products WHERE id=?1",
+                id,
+            )?;
+            data["old_price_cents"] = payload["oldPriceCents"].clone();
+            ("price_updated", data)
+        }
+        ("product", _) => (
+            "product_upserted",
+            snapshot(
+                conn,
+                "SELECT p.id AS product_id,barcode,sku,p.name,p.department_id,d.name AS department_name,group_id,size,color,cost_cents,price_cents,wholesale_cents,wholesale_min_qty,tracks_inventory,min_stock,price_updated_at,price_updated_by_store_id,p.is_active FROM products p LEFT JOIN departments d ON d.id=p.department_id WHERE p.id=?1",
+                id,
+            )?,
+        ),
+        ("client", _) => (
+            "client_upserted",
+            snapshot(
+                conn,
+                "SELECT id AS client_id,store_id,full_name,phone,notes FROM clients WHERE id=?1",
+                id,
+            )?,
+        ),
+        ("inventory_movement", _) => (
+            "inventory_adjusted",
+            snapshot(
+                conn,
+                "SELECT store_id,product_id,delta,reason,NULL AS cashier_id FROM inventory_movements WHERE id=?1",
+                id,
+            )?,
+        ),
+        ("corte", _) => (
+            "corte_closed",
+            snapshot(
+                conn,
+                "SELECT id AS corte_id,store_id,NULL AS cashier_id,opened_at,closed_at,opening_cash_cents,cash_sales_cents,card_sales_cents,other_sales_cents,layaway_payments_cents,cash_in_cents,cash_out_cents,expected_cash_cents,counted_cash_cents,difference_cents,notes FROM cortes WHERE id=?1",
+                id,
+            )?,
+        ),
+        ("layaway", "cancel") => (
+            "layaway_cancelled",
+            snapshot(
+                conn,
+                "SELECT id AS layaway_id,store_id,updated_at AS cancelled_at FROM layaways WHERE id=?1",
+                id,
+            )?,
+        ),
+        ("layaway", _) => {
+            let mut data = snapshot(
+                conn,
+                "SELECT l.id AS layaway_id,l.store_id,l.client_id,client_name_snapshot,c.phone AS client_phone,ticket_number,total_cents,paid_cents AS initial_payment_cents,remaining_cents,NULL AS cashier_id,opened_at FROM layaways l LEFT JOIN clients c ON c.id=l.client_id WHERE l.id=?1",
+                id,
+            )?;
+            data["items"] = json!(snapshot_rows(
+                conn,
+                "SELECT product_id,barcode_snapshot,product_name_snapshot,quantity,unit_price_cents,line_total_cents FROM layaway_items WHERE layaway_id=?1 ORDER BY id",
+                id
+            )?);
+            data["initial_payment"] = snapshot_rows(conn,"SELECT id AS payment_id,payment_method,reference FROM layaway_payments WHERE layaway_id=?1 ORDER BY paid_at,id",id)?.into_iter().next().unwrap_or(serde_json::Value::Null);
+            ("layaway_opened", data)
+        }
+        ("layaway_payment", _) => (
+            "layaway_payment_recorded",
+            snapshot(
+                conn,
+                "SELECT p.id AS payment_id,p.layaway_id,p.store_id,l.client_id,p.amount_cents,l.paid_cents AS new_paid_cents,l.remaining_cents AS new_remaining_cents,p.payment_method,p.reference,NULL AS cashier_id,p.paid_at,l.remaining_cents=0 AS completed,0 AS deduct_stock,0 AS delete_client FROM layaway_payments p JOIN layaways l ON l.id=p.layaway_id WHERE p.id=?1",
+                id,
+            )?,
+        ),
+        ("exchange", _) => {
+            let mut data = snapshot(
+                conn,
+                "SELECT id AS exchange_id,store_id,original_ticket_id,new_ticket_id,no_receipt,pin_authorized_by,returned_total_cents,replacement_total_cents,settlement_type,difference_cents FROM exchanges WHERE id=?1",
+                id,
+            )?;
+            data["returned_items"] = json!(snapshot_rows(
+                conn,
+                "SELECT product_id,barcode_snapshot,product_name_snapshot,quantity,unit_price_cents,line_total_cents FROM exchange_returned_items WHERE exchange_id=?1 ORDER BY id",
+                id
+            )?);
+            let replacement_id: Option<String> = conn
+                .query_row(
+                    "SELECT new_ticket_id FROM exchanges WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            let replacement = replacement_id
+                .as_deref()
+                .map(|id| sale_snapshot(conn, id))
+                .transpose()?;
+            data["replacement_items"] = replacement
+                .as_ref()
+                .map(|s| s["items"].clone())
+                .unwrap_or(json!([]));
+            data["replacement_sale"] = replacement.unwrap_or(serde_json::Value::Null);
+            ("exchange_completed", data)
+        }
+        _ => {
+            return Err(format!(
+                "Unsupported sync operation: {entity}.{operation}: {payload}"
+            ));
+        }
+    };
+    serde_json::from_value(json!({"type":kind,"data":data})).map_err(|e| e.to_string())
 }
 
 pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
+    let _gate = state.gate.lock().await;
+    if crate::commands::setup::blocks_work(state)? {
+        return Err("Setup in progress".into());
+    }
     let _ = crate::cashier::refresh(state).await;
 
     let (store_id, server_url, sync_token, sync_state_key, since_seq, last_sync_at, pending_items) = {
@@ -94,69 +246,90 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
             .prepare(
                 "SELECT event_id, event_type, payload_json, created_at, actor_id, grant_version, auth_json
                  FROM sync_outbox
-                 WHERE acked_at IS NULL
+                 WHERE acked_at IS NULL AND NOT EXISTS(SELECT 1 FROM cashier_conflicts c WHERE c.event_id=sync_outbox.event_id)
                  ORDER BY seq ASC
                  LIMIT 100",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
-                let event_id: String = r.get(0)?;
-                let event_type: String = r.get(1)?;
-                let payload_str: String = r.get(2)?;
-                let created_at: String = r.get(3)?;
-                let actor_id: Option<String> = r.get(4)?;
-                let grant_version: Option<i64> = r.get(5)?;
-                let auth_json: Option<String> = r.get(6)?;
-                let auth: Option<serde_json::Value> =
-                    auth_json.and_then(|s| serde_json::from_str(&s).ok());
-                let parsed_json: serde_json::Value = serde_json::from_str(&payload_str)
-                    .unwrap_or_else(|_| serde_json::Value::String(payload_str));
-                let (fallback_entity_type, fallback_op) = event_type
-                    .split_once('.')
-                    .unwrap_or((event_type.as_str(), "upsert"));
-                let item_store_id = parsed_json
-                    .get("storeId")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| store_id.clone());
-                let entity_type = parsed_json
-                    .get("entityType")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(fallback_entity_type)
-                    .to_string();
-                let entity_id = parsed_json
-                    .get("entityId")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| parsed_json.get("id").and_then(|v| v.as_str()))
-                    .unwrap_or(event_id.as_str())
-                    .to_string();
-                let operation = parsed_json
-                    .get("operation")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(fallback_op)
-                    .to_string();
-                let payload = parsed_json
-                    .get("payload")
-                    .cloned()
-                    .unwrap_or(parsed_json);
-                Ok(PushItem {
-                    id: event_id,
-                    store_id: item_store_id,
-                    entity_type,
-                    entity_id,
-                    operation,
-                    payload,
-                    created_at,
-                    actor_id,
-                    grant_version,
-                    auth,
-                })
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                ))
             })
             .map_err(|e| e.to_string())?;
         let mut items = Vec::new();
         for row in rows {
-            items.push(row.map_err(|e| e.to_string())?);
+            if server_url.trim().is_empty() {
+                break;
+            }
+            let (event_id, event_type, payload_str, created_at, actor_id, version, auth_json) =
+                row.map_err(|e| e.to_string())?;
+            let raw: serde_json::Value = serde_json::from_str(&payload_str)
+                .unwrap_or(serde_json::Value::String(payload_str));
+            let event = if let Some(v2) = raw.get("v2") {
+                serde_json::from_value(v2.clone()).map_err(|e| e.to_string())?
+            } else {
+                let origin = raw
+                    .get("originStoreId")
+                    .or_else(|| {
+                        raw.get("payload")
+                            .and_then(|p| p.get("authorizedByStoreId"))
+                    })
+                    .or_else(|| raw.get("storeId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&store_id);
+                let origin_role = raw
+                    .get("originRole")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or(
+                        if crate::db::active_store_role(&conn)?.eq_ignore_ascii_case("satellite") {
+                            pos_core::domain::inventory::StoreRole::Satellite
+                        } else {
+                            pos_core::domain::inventory::StoreRole::Master
+                        },
+                    );
+                let auth = auth_json
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .or_else(|| {
+                        Some(pos_core::accounts::EventAuth {
+                            actor_id: actor_id.and_then(|id| uuid::Uuid::parse_str(&id).ok())?,
+                            version: version?,
+                            token: String::new(),
+                        })
+                    });
+                let Ok(origin_store_id) = wire_id(origin) else {
+                    conn.execute("INSERT OR REPLACE INTO cashier_conflicts(event_id,reason) VALUES(?1,?2)",params![event_id,"Evento anterior sin UUID de tienda verificable. Conservado localmente para conciliación."]).map_err(|e|e.to_string())?;
+                    continue;
+                };
+                let Ok(parsed_event_id) = wire_id(&event_id) else {
+                    conn.execute("INSERT OR REPLACE INTO cashier_conflicts(event_id,reason) VALUES(?1,?2)",params![event_id,"Evento anterior sin UUID de evento verificable. Conservado localmente para conciliación."]).map_err(|e|e.to_string())?;
+                    continue;
+                };
+                SyncEnvelope {
+                    event_id: parsed_event_id,
+                    origin_store_id,
+                    origin_role,
+                    occurred_at: created_at
+                        .parse()
+                        .map_err(|e: chrono::ParseError| e.to_string())?,
+                    auth,
+                    event: SyncEvent::UnverifiableLegacy(
+                        serde_json::json!({"event_type":event_type,"payload":raw}),
+                    ),
+                }
+            };
+            if event.origin_store_id != wire_id(&store_id)? {
+                conn.execute("INSERT OR REPLACE INTO cashier_conflicts(event_id,reason) VALUES (?1,?2)",params![event_id,"La tienda original del evento no coincide con la credencial actual. Conservado localmente para conciliación."]).map_err(|e|e.to_string())?;
+                continue;
+            }
+            items.push(event);
         }
         (
             store_id,
@@ -186,10 +359,10 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
     let mut pushed_count: i64 = 0;
     let mut push_error: Option<String> = None;
     if !pending_items.is_empty() {
-        let all_ids: Vec<String> = pending_items.iter().map(|i| i.id.clone()).collect();
-        let req_body = PushRequest {
+        let all_ids: Vec<uuid::Uuid> = pending_items.iter().map(|i| i.event_id).collect();
+        let req_body = PushEventsRequest {
             protocol_version: SYNC_PROTOCOL_VERSION,
-            store_id: store_id.clone(),
+            store_id: wire_id(&store_id)?,
             events: pending_items,
         };
         let push_url = format!("{base_url}/api/v1/sync/push");
@@ -199,82 +372,54 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
         }
         match req.send().await {
             Ok(resp) if resp.status().is_success() => {
-                let raw_body: serde_json::Value = resp
-                    .json()
-                    .await
-                    .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));
-                let v2_parsed = serde_json::from_value::<PushEventsResponse>(raw_body.clone())
-                    .ok()
-                    .filter(|r| !r.results.is_empty());
+                let parsed: PushEventsResponse = resp.json().await.map_err(|e| e.to_string())?;
                 let now = Utc::now().to_rfc3339();
-                let conn = state.conn()?;
-                if let Some(parsed) = v2_parsed {
-                    let mut rejected_errors = Vec::new();
-                    for res in parsed.results {
-                        let event_id = res.event_id.to_string();
-                        match res.status {
-                            PushEventStatus::Accepted | PushEventStatus::Duplicate => {
-                                conn.execute(
-                                    "UPDATE sync_outbox SET acked_at = ?1 WHERE event_id = ?2",
-                                    params![now, event_id],
-                                )
-                                .map_err(|e| e.to_string())?;
-                                pushed_count += 1;
-                            }
-                            PushEventStatus::Quarantined => {
-                                let reason = res
-                                    .error
-                                    .unwrap_or_else(|| "Requiere conciliación.".to_string());
-                                conn.execute(
-                                    "INSERT OR REPLACE INTO cashier_conflicts (event_id, reason) VALUES (?1, ?2)",
-                                    params![event_id, reason],
-                                )
-                                .map_err(|e| e.to_string())?;
-                                conn.execute(
-                                    "UPDATE sync_outbox SET acked_at = ?1 WHERE event_id = ?2",
-                                    params![now, event_id],
-                                )
-                                .map_err(|e| e.to_string())?;
-                            }
-                            PushEventStatus::Rejected => {
-                                rejected_errors.push(
-                                    res.error
-                                        .unwrap_or_else(|| format!("Evento rechazado: {event_id}")),
-                                );
-                            }
+                let mut conn = state.conn()?;
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                let mut seen = std::collections::HashSet::new();
+                let mut rejected_errors = Vec::new();
+                for res in parsed.results {
+                    if !all_ids.contains(&res.event_id) || !seen.insert(res.event_id) {
+                        return Err("Invalid acknowledgement event ID".into());
+                    }
+                    let event_id = res.event_id.to_string();
+                    match res.status {
+                        PushEventStatus::Accepted | PushEventStatus::Duplicate => {
+                            tx.execute(
+                                "UPDATE sync_outbox SET acked_at=?1 WHERE event_id=?2",
+                                params![now, event_id],
+                            )
+                            .map_err(|e| e.to_string())?;
+                            pushed_count += 1;
                         }
+                        PushEventStatus::Quarantined => {
+                            let reason = res
+                                .error
+                                .unwrap_or_else(|| "Requiere conciliación.".to_string());
+                            tx.execute("INSERT OR REPLACE INTO cashier_conflicts(event_id,reason) VALUES (?1,?2)",params![event_id,reason]).map_err(|e|e.to_string())?;
+                            tx.execute(
+                                "UPDATE sync_outbox SET acked_at=?1 WHERE event_id=?2",
+                                params![now, event_id],
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
+                        PushEventStatus::Rejected => rejected_errors.push(
+                            res.error
+                                .unwrap_or_else(|| format!("Evento rechazado: {event_id}")),
+                        ),
                     }
-                    if !rejected_errors.is_empty() {
-                        let msg = rejected_errors.join("; ");
-                        let _ = set_setting(&conn, "last_sync_error", &msg);
-                        push_error = Some(msg);
-                    }
-                } else {
-                    let parsed: PushResponse = serde_json::from_value(raw_body).unwrap_or(
-                        PushResponse {
-                            accepted_ids: Vec::new(),
-                            acked: None,
-                        },
-                    );
-                    let ack_ids = if parsed.accepted_ids.is_empty() {
-                        all_ids
-                    } else {
-                        parsed.accepted_ids
-                    };
-                    pushed_count = parsed.acked.unwrap_or(ack_ids.len() as i64);
-                    for id in &ack_ids {
-                        conn.execute(
-                            "UPDATE sync_outbox SET acked_at = ?1 WHERE event_id = ?2",
-                            params![now, id],
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
+                }
+                if seen.len() != all_ids.len() {
+                    return Err("Missing acknowledgement event IDs".into());
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+                if !rejected_errors.is_empty() {
+                    push_error = Some(rejected_errors.join("; "));
                 }
             }
             Ok(resp) if resp.status() == StatusCode::UPGRADE_REQUIRED => {
-                let err_msg =
-                    "Versión de sincronización desactualizada (protocolo v2 requerido)."
-                        .to_string();
+                let err_msg = "Versión de sincronización desactualizada (protocolo v2 requerido)."
+                    .to_string();
                 if let Ok(conn) = state.conn() {
                     let _ = set_setting(&conn, "last_sync_error", &err_msg);
                 }
@@ -313,7 +458,7 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
     }
 
     let pull_url = format!(
-        "{base_url}/api/v1/sync/pull?since_seq={since_seq}&limit=100&store_id={store_id}"
+        "{base_url}/api/v1/sync/pull?since_seq={since_seq}&limit=100&store_id={store_id}&include_local_adjustments=true"
     );
     let mut pull_req = state.http.get(&pull_url);
     if !sync_token.trim().is_empty() {
@@ -323,37 +468,32 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
     let mut pulled_count: i64 = 0;
     match pull_req.send().await {
         Ok(resp) if resp.status().is_success() => {
-            let pull_body: PullResponse = resp.json().await.unwrap_or(PullResponse {
-                events: Vec::new(),
-                next_seq: None,
-            });
-            let mut max_seq = since_seq;
+            let pull_body: PullEventsResponse = resp.json().await.map_err(|e| e.to_string())?;
             let now = Utc::now().to_rfc3339();
-            let conn = state.conn()?;
+            let mut conn = state.conn()?;
+            let tx = conn.transaction().map_err(|e| e.to_string())?;
             for ev in &pull_body.events {
-                if ev.seq > max_seq {
-                    max_seq = ev.seq;
+                let already_local: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE event_id=?1)",
+                        [ev.envelope.event_id.to_string()],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if already_local {
+                    continue;
                 }
-                apply_pulled_event(&conn, &store_id, ev)?;
+                apply_typed_pull(&tx, &store_id, ev)?;
                 pulled_count += 1;
             }
-            if let Some(ns) = pull_body.next_seq {
-                if ns > max_seq {
-                    max_seq = ns;
-                }
-            }
-            conn.execute(
-                "INSERT INTO sync_state (key, value, updated_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(key) DO UPDATE SET
-                   value = excluded.value,
-                   updated_at = excluded.updated_at",
-                params![sync_state_key, max_seq.to_string(), now],
-            )
-            .map_err(|e| e.to_string())?;
-            set_setting(&conn, "last_sync_at", &now)?;
-            let err_str = push_error.as_deref().unwrap_or("");
-            set_setting(&conn, "last_sync_error", err_str)?;
+            tx.execute(
+                "INSERT INTO sync_state (key, value, updated_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                params![sync_state_key, pull_body.latest_seq.to_string(), now],
+            ).map_err(|e|e.to_string())?;
+            set_setting(&tx, "last_sync_at", &now)?;
+            set_setting(&tx, "last_sync_error", push_error.as_deref().unwrap_or(""))?;
+            tx.commit().map_err(|e| e.to_string())?;
             Ok(SyncResultDto {
                 pushed: pushed_count,
                 pulled: pulled_count,
@@ -388,191 +528,264 @@ pub async fn sync_once(state: &AppState) -> Result<SyncResultDto, String> {
     }
 }
 
-fn apply_pulled_event(
+fn local_product_id(conn: &rusqlite::Connection, id: uuid::Uuid) -> Result<String, String> {
+    let wire = id.to_string();
+    conn.query_row(
+        "SELECT id FROM products WHERE id=?1 OR id=?2",
+        params![wire, format!("prod-{wire}")],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(|v| v.unwrap_or(wire))
+    .map_err(|e| e.to_string())
+}
+
+fn ensure_store(
+    conn: &rusqlite::Connection,
+    id: uuid::Uuid,
+    role: &str,
+    now: &str,
+) -> Result<(), String> {
+    let id = id.to_string();
+    conn.execute("INSERT OR IGNORE INTO stores (id,code,name,role,is_active,created_at,updated_at) VALUES(?1,?1,?1,?2,1,?3,?3)",params![id,role,now]).map_err(|e|e.to_string())?;
+    Ok(())
+}
+
+fn stock_delta(
+    conn: &rusqlite::Connection,
+    store: uuid::Uuid,
+    product: uuid::Uuid,
+    delta: i64,
+    now: &str,
+) -> Result<(), String> {
+    let product = local_product_id(conn, product)?;
+    conn.execute("INSERT INTO store_inventory(store_id,product_id,quantity,min_stock,updated_at) VALUES (?1,?2,?3,0,?4)
+        ON CONFLICT(store_id,product_id) DO UPDATE SET quantity=quantity+excluded.quantity,updated_at=excluded.updated_at",
+        params![store.to_string(),product,delta,now]).map_err(|e|e.to_string())?;
+    Ok(())
+}
+
+fn apply_typed_pull(
     conn: &rusqlite::Connection,
     active_store: &str,
-    ev: &PullEvent,
+    ev: &pos_core::sync::protocol::ServerSyncEvent,
 ) -> Result<(), String> {
-    let now = Utc::now().to_rfc3339();
-    match ev.entity_type.as_str() {
-        "department" => {
-            if let Some(name) = ev.payload.get("name").and_then(|v| v.as_str()) {
-                let deleted_at = ev.payload.get("deletedAt").and_then(|v| v.as_str());
-                let _ = conn.execute(
-                    "INSERT INTO departments (id, name, updated_at, deleted_at)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(id) DO UPDATE SET
-                       name = excluded.name,
-                       updated_at = excluded.updated_at,
-                       deleted_at = excluded.deleted_at",
-                    params![ev.entity_id, name, now, deleted_at],
-                );
+    let envelope = &ev.envelope;
+    let now = envelope.occurred_at.to_rfc3339();
+    let role = match envelope.origin_role {
+        pos_core::domain::inventory::StoreRole::Master => "master",
+        pos_core::domain::inventory::StoreRole::Satellite => "satellite",
+    };
+    ensure_store(conn, envelope.origin_store_id, role, &now)?;
+    match &envelope.event {
+        SyncEvent::DepartmentUpserted(p) => {
+            let wire = p.department_id.to_string();
+            let local = conn
+                .query_row(
+                    "SELECT id FROM departments WHERE id=?1 OR LOWER(name)=LOWER(?2) ORDER BY id=?1 DESC LIMIT 1",
+                    params![wire, p.name],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+                .unwrap_or(wire);
+            let name_conflict: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM departments WHERE LOWER(name)=LOWER(?1) AND id<>?2 LIMIT 1",
+                    params![p.name, local],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(existing_id) = name_conflict {
+                conn.execute(
+                    "UPDATE departments SET updated_at=?1, deleted_at=?2 WHERE id=?3",
+                    params![
+                        p.updated_at.to_rfc3339(),
+                        p.deleted_at.map(|t| t.to_rfc3339()),
+                        existing_id
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute("INSERT INTO departments (id,name,updated_at,deleted_at) VALUES (?1,?2,?3,?4)
+                    ON CONFLICT(id) DO UPDATE SET name=excluded.name,updated_at=excluded.updated_at,deleted_at=excluded.deleted_at",
+                    params![local,p.name,p.updated_at.to_rfc3339(),p.deleted_at.map(|t|t.to_rfc3339())]).map_err(|e|e.to_string())?;
             }
         }
-        "product" => {
-            if let (Some(sku), Some(name)) = (
-                ev.payload.get("sku").and_then(|v| v.as_str()),
-                ev.payload.get("name").and_then(|v| v.as_str()),
-            ) {
-                let barcode = ev
-                    .payload
-                    .get("barcode")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(sku);
-                let size = ev.payload.get("size").and_then(|v| v.as_str()).unwrap_or("");
-                let color = ev.payload.get("color").and_then(|v| v.as_str()).unwrap_or("");
-                let price_cents = ev
-                    .payload
-                    .get("priceCents")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let cost_cents = ev
-                    .payload
-                    .get("costCents")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let is_active = if ev
-                    .payload
-                    .get("active")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true)
-                {
-                    1
-                } else {
-                    0
-                };
-                let dept_id: String = conn
-                    .query_row("SELECT id FROM departments LIMIT 1", [], |r| r.get(0))
-                    .optional()
-                    .map_err(|e| e.to_string())?
-                    .unwrap_or_else(|| "dept-default".to_string());
-                if dept_id == "dept-default" {
-                    let _ = conn.execute(
-                        "INSERT OR IGNORE INTO departments (id, name, updated_at, deleted_at)
-                         VALUES ('dept-default', 'General', ?1, NULL)",
-                        params![now],
-                    );
+        SyncEvent::ProductUpserted(p) => {
+            let id = local_product_id(conn, p.product_id)?;
+            let id = if let Some(existing_id) = if !p.barcode.trim().is_empty() {
+                conn.query_row(
+                    "SELECT id FROM products WHERE barcode=?1 AND id<>?2 LIMIT 1",
+                    params![p.barcode, id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?
+            } else {
+                None
+            } {
+                eprintln!(
+                    "sync pull: reconciling product barcode collision {} ({} -> {})",
+                    p.barcode, id, existing_id
+                );
+                existing_id
+            } else {
+                id
+            };
+            let department = if let Some(dept) = p.department_id {
+                let dept = dept.to_string();
+                let name = p.department_name.as_deref().unwrap_or("General");
+                conn.execute(
+                    "INSERT OR IGNORE INTO departments(id,name,updated_at) VALUES (?1,?2,?3)",
+                    params![dept, name, now],
+                )
+                .map_err(|e| e.to_string())?;
+                Some(conn.query_row("SELECT id FROM departments WHERE id=?1 OR LOWER(name)=LOWER(?2) ORDER BY id=?1 DESC LIMIT 1",params![dept,name],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?)
+            } else {
+                None
+            };
+            ensure_store(conn, p.price_updated_by_store_id, role, &now)?;
+            conn.execute("INSERT INTO products(id,department_id,sku,barcode,name,size,color,price_cents,cost_cents,wholesale_cents,wholesale_min_qty,tracks_inventory,min_stock,price_updated_at,price_updated_by_store_id,is_active,created_at,updated_at)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?17)
+                ON CONFLICT(id) DO UPDATE SET department_id=excluded.department_id,sku=excluded.sku,barcode=excluded.barcode,name=excluded.name,size=excluded.size,color=excluded.color,cost_cents=excluded.cost_cents,wholesale_min_qty=excluded.wholesale_min_qty,tracks_inventory=excluded.tracks_inventory,min_stock=excluded.min_stock,is_active=excluded.is_active,updated_at=excluded.updated_at",
+                params![id,department,p.sku,p.barcode,p.name,p.size,p.color,p.price_cents.0,p.cost_cents.0,p.wholesale_cents.0,p.wholesale_min_qty,p.tracks_inventory,p.min_stock,p.price_updated_at.to_rfc3339(),p.price_updated_by_store_id.to_string(),p.is_active,now]).map_err(|e|e.to_string())?;
+            apply_price(
+                conn,
+                &id,
+                p.price_cents.0,
+                p.wholesale_cents.0,
+                p.price_updated_at,
+                p.price_updated_by_store_id,
+            )?;
+        }
+        SyncEvent::PriceUpdated(p) => {
+            let id = local_product_id(conn, p.product_id)?;
+            apply_price(
+                conn,
+                &id,
+                p.new_price_cents.0,
+                p.new_wholesale_cents.0,
+                p.changed_at,
+                p.changed_by_store_id,
+            )?;
+        }
+        SyncEvent::SaleCompleted(p) => {
+            apply_sale(conn, p, active_store, &now)?;
+        }
+        SyncEvent::ExchangeCompleted(p) => {
+            if let Some(sale) = &p.replacement_sale {
+                apply_sale(conn, sale, active_store, &now)?;
+            }
+            for item in &p.returned_items {
+                stock_delta(conn, p.store_id, item.product_id, item.quantity, &now)?;
+            }
+        }
+        SyncEvent::InventoryAdjusted(p) => {
+            ensure_store(conn, p.store_id, "satellite", &now)?;
+            stock_delta(conn, p.store_id, p.product_id, p.delta, &now)?;
+        }
+        // Remote business records are kept on Master. Replicate physical quantities
+        // using the payoff/cancellation event and its referenced opening.
+        SyncEvent::LayawayOpened(p) => {
+            let key = format!("remote_layaway:{}", p.layaway_id);
+            conn.execute("INSERT INTO sync_state(key,value,updated_at) VALUES (?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",
+                params![key,serde_json::to_string(p).map_err(|e|e.to_string())?,now]).map_err(|e|e.to_string())?;
+            if p.remaining_cents.0 == 0 {
+                for item in &p.items {
+                    stock_delta(conn, p.store_id, item.product_id, -item.quantity, &now)?;
                 }
-                let price_updated_at = ev
-                    .payload
-                    .get("priceUpdatedAt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&now);
-                let candidate_store_id = ev
-                    .payload
-                    .get("priceUpdatedByStoreId")
-                    .or_else(|| ev.payload.get("storeId"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(active_store);
-                let store_exists: bool = conn
-                    .query_row(
-                        "SELECT 1 FROM stores WHERE id = ?1 LIMIT 1",
-                        params![candidate_store_id],
-                        |_| Ok(true),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())?
-                    .unwrap_or(false);
-                let price_updated_by_store_id = if store_exists {
-                    candidate_store_id
-                } else {
-                    active_store
-                };
-                let _ = conn.execute(
-                    "INSERT INTO products (
-                        id, department_id, sku, barcode, name, size, color,
-                        price_cents, cost_cents, price_updated_at, price_updated_by_store_id,
-                        is_active, created_at, updated_at
-                     )
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
-                     ON CONFLICT(id) DO UPDATE SET
-                       sku = excluded.sku,
-                       barcode = excluded.barcode,
-                       name = excluded.name,
-                       size = excluded.size,
-                       color = excluded.color,
-                       price_cents = excluded.price_cents,
-                       cost_cents = excluded.cost_cents,
-                       price_updated_at = excluded.price_updated_at,
-                       price_updated_by_store_id = excluded.price_updated_by_store_id,
-                       is_active = excluded.is_active,
-                       updated_at = excluded.updated_at",
-                    params![
-                        ev.entity_id,
-                        dept_id,
-                        sku,
-                        barcode,
-                        name,
-                        size,
-                        color,
-                        price_cents,
-                        cost_cents,
-                        price_updated_at,
-                        price_updated_by_store_id,
-                        is_active,
-                        now
-                    ],
-                );
             }
         }
-        "sales_ticket_archive" if ev.operation == "upsert" => {
-            if let Some(ticket_number) = ev
-                .payload
-                .get("ticketNumber")
-                .or_else(|| ev.payload.get("folio"))
-                .and_then(|v| v.as_str())
-            {
-                let store_id = ev
-                    .payload
-                    .get("storeId")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("remote");
-                let total_cents = ev
-                    .payload
-                    .get("totalCents")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let discount_cents = ev
-                    .payload
-                    .get("discountCents")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0);
-                let subtotal_cents = ev
-                    .payload
-                    .get("subtotalCents")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(total_cents + discount_cents);
-                let sold_at = ev
-                    .payload
-                    .get("soldAt")
-                    .or_else(|| ev.payload.get("createdAt"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&now);
-                let _ = conn.execute(
-                    "INSERT OR IGNORE INTO stores (id, code, name, role, is_active, created_at, updated_at)
-                     VALUES (?1, ?1, ?1, 'satellite', 1, ?2, ?2)",
-                    params![store_id, now],
-                );
-                let _ = conn.execute(
-                    "INSERT OR IGNORE INTO sales_tickets (
-                        id, store_id, ticket_number, cashier_id, subtotal_cents, discount_cents,
-                        total_cents, status, is_readonly_archive, sold_at, created_at
-                     )
-                     VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, 'completed', 1, ?7, ?8)",
-                    params![
-                        ev.entity_id,
-                        store_id,
-                        ticket_number,
-                        subtotal_cents,
-                        discount_cents,
-                        total_cents,
-                        sold_at,
-                        now
-                    ],
-                );
+        SyncEvent::LayawayPaymentRecorded(p) if p.deduct_stock => {
+            let key = format!("remote_layaway:{}", p.layaway_id);
+            let raw: Option<String> = conn
+                .query_row("SELECT value FROM sync_state WHERE key=?1", [key], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some(raw) = raw {
+                let opened: pos_core::sync::protocol::LayawayOpenedPayload =
+                    serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                for item in opened.items {
+                    stock_delta(conn, p.store_id, item.product_id, -item.quantity, &now)?;
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare("SELECT product_id, quantity FROM layaway_items WHERE layaway_id=?1")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([p.layaway_id.to_string()], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let (product_id, qty) = row.map_err(|e| e.to_string())?;
+                    if let Ok(pid) = wire_id(&product_id) {
+                        stock_delta(conn, p.store_id, pid, -qty, &now)?;
+                    } else {
+                        conn.execute(
+                            "INSERT INTO store_inventory(store_id,product_id,quantity,min_stock,updated_at) VALUES (?1,?2,?3,0,?4)
+                             ON CONFLICT(store_id,product_id) DO UPDATE SET quantity=quantity+excluded.quantity,updated_at=excluded.updated_at",
+                            params![p.store_id.to_string(), product_id, -qty, now],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn apply_price(
+    conn: &rusqlite::Connection,
+    id: &str,
+    price: i64,
+    wholesale: i64,
+    changed: chrono::DateTime<Utc>,
+    store: uuid::Uuid,
+) -> Result<(), String> {
+    let (previous, previous_store): (String, String) = conn
+        .query_row(
+            "SELECT price_updated_at,price_updated_by_store_id FROM products WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let old_time = previous
+        .parse::<chrono::DateTime<Utc>>()
+        .map_err(|e| e.to_string())?;
+    if changed > old_time || (changed == old_time && store.to_string() >= previous_store) {
+        conn.execute("UPDATE products SET price_cents=?2,wholesale_cents=?3,price_updated_at=?4,price_updated_by_store_id=?5,updated_at=?4 WHERE id=?1",
+            params![id,price,wholesale,changed.to_rfc3339(),store.to_string()]).map_err(|e|e.to_string())?;
+    }
+    Ok(())
+}
+
+fn apply_sale(
+    conn: &rusqlite::Connection,
+    p: &pos_core::sync::protocol::SaleCompletedPayload,
+    _active_store: &str,
+    now: &str,
+) -> Result<(), String> {
+    let inserted=conn.execute("INSERT OR IGNORE INTO sales_tickets(id,store_id,ticket_number,subtotal_cents,discount_cents,total_cents,status,is_readonly_archive,sold_at,created_at) VALUES(?1,?2,?3,?4,?5,?6,'completed',1,?7,?8)",
+        params![p.ticket_id.to_string(),p.store_id.to_string(),p.ticket_number,p.subtotal_cents.0,p.discount_cents.0,p.total_cents.0,p.sold_at.to_rfc3339(),now]).map_err(|e|e.to_string())?;
+    if inserted == 0 {
+        return Ok(());
+    }
+    for item in &p.items {
+        let product = local_product_id(conn, item.product_id)?;
+        conn.execute("INSERT INTO sales_ticket_items(id,ticket_id,product_id,barcode_snapshot,product_name_snapshot,quantity,unit_price_cents,discount_cents,line_total_cents,used_wholesale)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![uuid::Uuid::new_v4().to_string(),p.ticket_id.to_string(),product,item.barcode_snapshot,item.product_name_snapshot,item.quantity,item.unit_price_cents.0,item.discount_cents.0,item.line_total_cents.0,item.used_wholesale]).map_err(|e|e.to_string())?;
+        stock_delta(conn, p.store_id, item.product_id, -item.quantity, now)?;
+    }
+    for pay in &p.payments {
+        conn.execute("INSERT INTO sales_mixed_payments(id,ticket_id,payment_method,amount_cents,tendered_cents,change_cents,reference) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![uuid::Uuid::new_v4().to_string(),p.ticket_id.to_string(),pay.payment_method,pay.amount_cents.0,pay.tendered_cents.0,pay.change_cents.0,pay.reference]).map_err(|e|e.to_string())?;
     }
     Ok(())
 }

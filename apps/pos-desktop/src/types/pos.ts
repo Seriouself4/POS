@@ -39,7 +39,6 @@ export interface StoreStatusDto {
   printerName: string | null;
   cashDrawerEnabled: boolean;
   hasSyncToken: boolean;
-  isDefaultEmptyDb: boolean;
 }
 
 export interface SyncResultDto {

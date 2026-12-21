@@ -1,16 +1,13 @@
-use std::path::PathBuf;
-
 use chrono::Utc;
 use pos_core::escpos::{EscPosEncoding, PaperWidth};
 use pos_core::profile::SignedStoreProfile;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::db::{
-    AppState, DEFAULT_STORE_ID, StoreStatusDto, SyncResultDto, active_store_id, active_store_role,
-    get_setting, hash_pin, load_printer_config, seed_defaults, set_setting,
-    verify_supervisor_pin_db,
+    active_store_id, active_store_role, get_setting, hash_pin, load_printer_config, set_setting,
+    AppState, StoreStatusDto, SyncResultDto,
 };
 use crate::sync_worker;
 
@@ -25,10 +22,7 @@ pub struct StoreCredentialsSidecar {
 }
 
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.is_empty() || cleaned.len() % 4 != 0 {
         return Err("Invalid base64 payload length".to_string());
     }
@@ -83,7 +77,7 @@ pub fn get_store_status_headless(state: &AppState) -> Result<StoreStatusDto, Str
     let server_url = get_setting(&conn, "server_url")?.unwrap_or_default();
     let sync_pending_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM sync_outbox WHERE acked_at IS NULL",
+            "SELECT COUNT(*) FROM sync_outbox WHERE acked_at IS NULL AND event_id NOT IN (SELECT event_id FROM cashier_conflicts)",
             [],
             |r| r.get(0),
         )
@@ -92,15 +86,23 @@ pub fn get_store_status_headless(state: &AppState) -> Result<StoreStatusDto, Str
     let last_sync_error = get_setting(&conn, "last_sync_error")?.filter(|s| !s.trim().is_empty());
     let printer = load_printer_config(&conn)?;
     let has_sync_token = get_setting(&conn, "sync_token")?.is_some_and(|s| !s.trim().is_empty());
-    let products_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM products", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    let sales_tickets_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM sales_tickets", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    let is_default_empty_db =
-        store_id == DEFAULT_STORE_ID && products_count == 0 && sales_tickets_count == 0;
 
+    let restricted = crate::cashier::current(&conn)?.is_some_and(|s| !s.account.is_admin())
+        || conn
+            .query_row(
+                "SELECT COALESCE(MAX(offline),0) FROM current_actor",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(|e| e.to_string())?;
+    let (server_url, last_sync_error) = if restricted {
+        (
+            String::new(),
+            last_sync_error.map(|_| "No se pudo sincronizar".into()),
+        )
+    } else {
+        (server_url, last_sync_error)
+    };
     Ok(StoreStatusDto {
         store_id,
         store_name,
@@ -112,7 +114,6 @@ pub fn get_store_status_headless(state: &AppState) -> Result<StoreStatusDto, Str
         printer_name: printer.printer_name,
         cash_drawer_enabled: printer.cash_drawer_enabled,
         has_sync_token,
-        is_default_empty_db,
     })
 }
 
@@ -121,10 +122,29 @@ pub fn import_store_profile_headless(
     profile_json: String,
     verifying_key_hex: Option<String>,
 ) -> Result<StoreStatusDto, String> {
+    if !state.db_path.as_os_str().is_empty() {
+        super::setup::stage_profile(state, profile_json, verifying_key_hex, false)?;
+        return get_store_status_headless(state);
+    }
+    // In-memory fixtures exercise the profile mapping without a filesystem swap.
+    let signed = verify_profile(&profile_json, verifying_key_hex.as_deref())?;
+    let conn = state.conn()?;
+    apply_profile(&conn, &signed, false)?;
+    drop(conn);
+    get_store_status_headless(state)
+}
+
+pub(super) fn verify_profile(
+    profile_json: &str,
+    verifying_key_hex: Option<&str>,
+) -> Result<SignedStoreProfile, String> {
     let signed: SignedStoreProfile =
         serde_json::from_str(&profile_json).map_err(|e| format!("Invalid profile JSON: {e}"))?;
 
-    if let Some(expected_hex) = verifying_key_hex.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(expected_hex) = verifying_key_hex
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
         if !signed
             .public_key_hex
             .eq_ignore_ascii_case(expected_hex.trim())
@@ -137,11 +157,18 @@ pub fn import_store_profile_headless(
         .verify()
         .map_err(|e| format!("Invalid store profile signature: {e}"))?;
 
+    Ok(signed)
+}
+
+pub(super) fn apply_profile(
+    conn: &Connection,
+    signed: &SignedStoreProfile,
+    hardware_only: bool,
+) -> Result<(), String> {
     let profile = &signed.payload;
     let role_str = format!("{:?}", profile.store_role).to_lowercase();
     let now = Utc::now().to_rfc3339();
-    {
-        let conn = state.conn()?;
+    if !hardware_only {
         let existing_id: Option<String> = conn
             .query_row(
                 "SELECT id FROM stores WHERE LOWER(code) = LOWER(?1) LIMIT 1",
@@ -189,7 +216,8 @@ pub fn import_store_profile_headless(
         if !profile.master_api_url.trim().is_empty() {
             set_setting(&conn, "server_url", profile.master_api_url.trim())?;
         }
-
+    }
+    {
         let raw_printer = profile.printer_config.printer_name_or_port.trim();
         let is_com_port = raw_printer
             .get(..3)
@@ -224,7 +252,9 @@ pub fn import_store_profile_headless(
         set_setting(
             &conn,
             "printer_columns_override",
-            &profile.printer_config.columns_override
+            &profile
+                .printer_config
+                .columns_override
                 .map(|columns| columns.clamp(16, 64).to_string())
                 .unwrap_or_default(),
         )?;
@@ -242,8 +272,7 @@ pub fn import_store_profile_headless(
             if cash_drawer_enabled { "true" } else { "false" },
         )?;
     }
-
-    get_store_status_headless(state)
+    Ok(())
 }
 
 pub fn update_printer_config_headless(
@@ -278,80 +307,7 @@ pub fn import_seed_database_headless(
     state: &AppState,
     db_base64: String,
 ) -> Result<StoreStatusDto, String> {
-    if state.db_path.as_os_str().is_empty() {
-        return Err("Cannot import seed database into an in-memory database".to_string());
-    }
-    let bytes = decode_base64(&db_base64)?;
-    if !bytes.starts_with(b"SQLite format 3\0") {
-        return Err("Invalid SQLite database header".to_string());
-    }
-
-    let epoch = Utc::now().timestamp();
-    let tmp_path = state
-        .db_path
-        .with_extension(format!("import-tmp-{}-{}", epoch, Uuid::new_v4()));
-    std::fs::write(&tmp_path, &bytes).map_err(|e| format!("Failed to write temp DB: {e}"))?;
-
-    let validation_res: Result<(), String> = (|| {
-        let check_conn = Connection::open_with_flags(&tmp_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| format!("Unreadable SQLite database: {e}"))?;
-        let table_count: i64 = check_conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('stores', 'products')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| format!("Invalid SQLite schema: {e}"))?;
-        if table_count < 2 {
-            return Err("Seed database is missing required tables (stores, products)".to_string());
-        }
-        Ok(())
-    })();
-    if let Err(err) = validation_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    {
-        let mut guard = state.conn()?;
-        // Release file lock on state.db_path before replacing files on disk.
-        *guard = Connection::open_in_memory().map_err(|e| e.to_string())?;
-
-        for suffix in ["-wal", "-shm"] {
-            let sidecar = PathBuf::from(format!("{}{}", state.db_path.display(), suffix));
-            if sidecar.exists() {
-                let _ = std::fs::remove_file(&sidecar);
-            }
-        }
-
-        if state.db_path.exists() {
-            let bak_path = PathBuf::from(format!("{}.bak-{}", state.db_path.display(), epoch));
-            if let Err(err) = std::fs::rename(&state.db_path, &bak_path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                if let Ok(reopened) = Connection::open(&state.db_path) {
-                    *guard = reopened;
-                }
-                return Err(format!("Failed to backup existing database: {err}"));
-            }
-        }
-
-        if let Err(err) = std::fs::rename(&tmp_path, &state.db_path) {
-            std::fs::copy(&tmp_path, &state.db_path)
-                .map_err(|copy_err| format!("Failed to place imported database: {err}; {copy_err}"))?;
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-
-        let new_conn = Connection::open(&state.db_path).map_err(|e| e.to_string())?;
-        new_conn
-            .execute_batch(
-                "PRAGMA journal_mode=WAL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;",
-            )
-            .map_err(|e| e.to_string())?;
-        pos_core::db::sqlite::apply_migrations(&new_conn).map_err(|e| e.to_string())?;
-        seed_defaults(&new_conn)?;
-        *guard = new_conn;
-    }
-
+    super::setup::install(state, Some(db_base64))?;
     get_store_status_headless(state)
 }
 
@@ -382,7 +338,7 @@ pub fn import_store_credentials_headless(
         let id_matches = active_id == creds.store_id.to_string();
         let code_matches = !creds.store_code.trim().is_empty()
             && active_code.eq_ignore_ascii_case(creds.store_code.trim());
-        if !id_matches && !code_matches {
+        if !id_matches || (!creds.store_code.trim().is_empty() && !code_matches) {
             return Err(format!(
                 "Store credentials mismatch: expected active store {} ({}), got {} ({})",
                 active_id, active_code, creds.store_id, creds.store_code
@@ -406,7 +362,11 @@ pub fn update_sync_config_headless(
     {
         let conn = state.conn()?;
         set_setting(&conn, "server_url", server_url.trim())?;
-        if let Some(token) = sync_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(token) = sync_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             set_setting(&conn, "sync_token", token)?;
         }
     }
@@ -415,14 +375,14 @@ pub fn update_sync_config_headless(
 
 pub fn update_supervisor_pin_headless(
     state: &AppState,
-    current_pin: String,
+    confirm_pin: String,
     new_pin: String,
     supervisor_name: Option<String>,
 ) -> Result<StoreStatusDto, String> {
     {
         let conn = state.conn()?;
-        if verify_supervisor_pin_db(&conn, &current_pin)?.is_none() {
-            return Err("PIN de supervisor actual incorrecto".to_string());
+        if confirm_pin.trim() != new_pin.trim() {
+            return Err("Los PIN no coinciden".to_string());
         }
         let clean_new = new_pin.trim();
         if clean_new.len() < 4 {
@@ -466,7 +426,7 @@ pub async fn import_store_profile(
     let nonce = cashier_nonce
         .as_deref()
         .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
-    let _lock = crate::cashier::authorize(&state, nonce, "configuration").await?;
+    let _lock = crate::cashier::authorize(&state, nonce, "admin").await?;
     import_store_profile_headless(&state, profile_json, verifying_key_hex)
 }
 
@@ -478,7 +438,8 @@ pub async fn trigger_sync(
     let nonce = cashier_nonce
         .as_deref()
         .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
-    let _lock = crate::cashier::authorize(&state, nonce, "").await?;
+    let _lock = crate::cashier::authorize(&state, nonce, "admin").await?;
+    super::setup::require_complete(&state)?;
     drop(_lock);
     trigger_sync_headless(&state).await
 }
@@ -494,7 +455,7 @@ pub async fn update_printer_config(
     let nonce = cashier_nonce
         .as_deref()
         .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
-    let _lock = crate::cashier::authorize(&state, nonce, "configuration").await?;
+    let _lock = crate::cashier::authorize(&state, nonce, "printer").await?;
     update_printer_config_headless(&state, printer_name, serial_port, cash_drawer_enabled)
 }
 
@@ -507,7 +468,7 @@ pub async fn import_seed_database(
     let nonce = cashier_nonce
         .as_deref()
         .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
-    let _lock = crate::cashier::authorize(&state, nonce, "configuration").await?;
+    let _lock = crate::cashier::authorize(&state, nonce, "admin").await?;
     import_seed_database_headless(&state, db_base64)
 }
 
@@ -520,7 +481,8 @@ pub async fn import_store_credentials(
     let nonce = cashier_nonce
         .as_deref()
         .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
-    let _lock = crate::cashier::authorize(&state, nonce, "configuration").await?;
+    let _lock = crate::cashier::authorize(&state, nonce, "admin").await?;
+    super::setup::require_complete(&state)?;
     import_store_credentials_headless(&state, credentials_json)
 }
 
@@ -534,14 +496,15 @@ pub async fn update_sync_config(
     let nonce = cashier_nonce
         .as_deref()
         .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
-    let _lock = crate::cashier::authorize(&state, nonce, "configuration").await?;
+    let _lock = crate::cashier::authorize(&state, nonce, "admin").await?;
+    super::setup::require_complete(&state)?;
     update_sync_config_headless(&state, server_url, sync_token)
 }
 
 #[tauri::command]
 pub async fn update_supervisor_pin(
     state: tauri::State<'_, AppState>,
-    current_pin: String,
+    confirm_pin: String,
     new_pin: String,
     supervisor_name: Option<String>,
     cashier_nonce: Option<String>,
@@ -549,6 +512,7 @@ pub async fn update_supervisor_pin(
     let nonce = cashier_nonce
         .as_deref()
         .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
-    let _lock = crate::cashier::authorize(&state, nonce, "configuration").await?;
-    update_supervisor_pin_headless(&state, current_pin, new_pin, supervisor_name)
+    let _lock = crate::cashier::authorize(&state, nonce, "admin").await?;
+    super::setup::require_complete(&state)?;
+    update_supervisor_pin_headless(&state, confirm_pin, new_pin, supervisor_name)
 }

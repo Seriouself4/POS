@@ -1,3 +1,4 @@
+import { actions } from '../lib/actions';
 import React, { useEffect, useState } from 'react';
 import { closeCorte, getCorteSummary } from '../lib/ipc';
 import { formatCents, parsePesosToCents } from '../lib/format';
@@ -69,7 +70,7 @@ export const CorteView: React.FC<CorteViewProps> = ({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       <div className="panel">
         <div className="panel-header">
-          <h2>Corte de Caja (F6 Corte)</h2>
+          <h2>Corte de Caja ({actions.F5})</h2>
           <div className="row">
             <input
               type="date"

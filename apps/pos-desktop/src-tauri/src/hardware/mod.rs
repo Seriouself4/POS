@@ -2,8 +2,8 @@ pub mod mock_sink;
 pub mod win_spool;
 
 use pos_core::escpos::{
-    DrawerKickConfig, PrinterSink, ReceiptConfig, ReceiptDocument, build_receipt_bytes,
-    drawer_kick_bytes,
+    build_receipt_bytes, drawer_kick_bytes, DrawerKickConfig, PrinterSink, ReceiptConfig,
+    ReceiptDocument,
 };
 
 pub use mock_sink::CapturingMockSink;
@@ -41,8 +41,7 @@ pub fn render_receipt(
 }
 
 pub fn render_drawer_kick() -> Vec<u8> {
-    drawer_kick_bytes(&DrawerKickConfig::default())
-        .unwrap_or_else(|_| vec![0x1B, 0x70, 0, 25, 250])
+    drawer_kick_bytes(&DrawerKickConfig::default()).unwrap_or_else(|_| vec![0x1B, 0x70, 0, 25, 250])
 }
 
 pub fn dispatch_bytes(

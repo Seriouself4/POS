@@ -1,4 +1,5 @@
 import React from 'react';
+import { useCan } from '../lib/session';
 
 interface StockReadoutProps {
   stockQty: number;
@@ -11,6 +12,8 @@ export const StockReadout: React.FC<StockReadoutProps> = ({
   stockKnown = true,
   apartadosQty,
 }) => {
+  const can = useCan();
+  if (!can('stock_local')) return null;
   const stockQty = stockKnown ? qty : 'sin dato';
   return (
     <span className="stock-pair" aria-label={`Existencia ${stockQty}, Apartados ${apartadosQty}`}>

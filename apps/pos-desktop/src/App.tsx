@@ -1,11 +1,12 @@
+import { applyTextScale } from "./lib/textScale";
 import { SessionGate, SignedIn } from './components/SessionGate';
 import { Accounts } from './components/Accounts';
+import { actions, navigation, type ActionKey } from './lib/actions';
 import { useCan } from './lib/session';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   getOverdue60dLayaways,
   getStoreStatus,
-  openCashDrawer,
   reprintLastReceipt,
 } from './lib/ipc';
 import { usePosHotkeys } from './hooks/usePosHotkeys';
@@ -22,6 +23,7 @@ import { CatalogView } from './components/CatalogView';
 import { InventoryView } from './components/InventoryView';
 import { CorteView } from './components/CorteView';
 import { ConfigView } from './components/ConfigView';
+import { HistoryView } from "./components/HistoryView";
 import { ExchangeModal } from './components/ExchangeModal';
 
 const DEFAULT_STORE_STATUS: StoreStatusDto = {
@@ -35,22 +37,31 @@ const DEFAULT_STORE_STATUS: StoreStatusDto = {
   printerName: null,
   cashDrawerEnabled: false,
   hasSyncToken: false,
-  isDefaultEmptyDb: false,
 };
 
-export const App: React.FC = () => (
-  <SessionGate>{props => <Workspace {...props}/>}</SessionGate>
+export const App: React.FC = () => {
+  useEffect(() => {
+    applyTextScale();
+    const preventBrowserPrint = (event: KeyboardEvent) => {
+      if (event.ctrlKey && event.key.toLowerCase() === 'p') event.preventDefault();
+    };
+    window.addEventListener('keydown', preventBrowserPrint, true);
+    return () => window.removeEventListener('keydown', preventBrowserPrint, true);
+  }, []);
+  return (
+  <SessionGate>{props => <Workspace key={JSON.stringify([props.session.account, props.session.nonce, props.session.offline])} {...props}/>}</SessionGate>
 );
+};
 
 function Workspace({session, logout, refresh}: SignedIn) {
   const can = useCan();
   const [accountsModal, setAccountsModal] = useState<'accounts' | 'conflicts' | null>(null);
   const allowed: Record<PosTab,boolean> = {
-    ventas: can('checkout') || can('history'),
+    ventas: can('checkout') || can('history') || can('exchanges') || can('reprint'),
     clientes: can('layaways') || can('clients'),
-    inventario: can('checkout') || can('adjustments') || can('reports') || can('restock'),
-    productos: can('catalog') || can('prices'),
-    config: can('configuration'), corte: can('corte'),
+    inventario: can('stock_local') || can('stock_other') || can('reports_local') || can('reports') || can('restock'),
+    productos: can('products_read') || can('catalog') || can('prices'),
+    config: true, corte: can('corte'),
   };
   const canSell = can('checkout');
   const canLayaway = can('layaways');
@@ -63,7 +74,6 @@ function Workspace({session, logout, refresh}: SignedIn) {
   const [exchangeOpen, setExchangeOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [clientsInitialOnlyOverdue, setClientsInitialOnlyOverdue] = useState(false);
-  const [setupBannerDismissed, setSetupBannerDismissed] = useState(false);
   const [notice, setNotice] = useState<{
     id: number;
     text: string;
@@ -73,6 +83,7 @@ function Workspace({session, logout, refresh}: SignedIn) {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const noticeIdRef = useRef(0);
+  const historyFocus = useRef<HTMLElement | null>(null);
 
   const notify = useCallback((text: string, isError = false) => {
     noticeIdRef.current += 1;
@@ -155,7 +166,10 @@ function Workspace({session, logout, refresh}: SignedIn) {
     });
   }, [selectedCartIdx]);
 
+  const reprinting = useRef(false);
   const handleReprintLast = useCallback(async () => {
+    if (reprinting.current) return;
+    reprinting.current = true;
     try {
       const res = await reprintLastReceipt();
       notify(
@@ -169,22 +183,7 @@ function Workspace({session, logout, refresh}: SignedIn) {
         err instanceof Error ? err.message : 'Error al reimprimir ticket',
         true,
       );
-    }
-  }, [notify]);
-
-  const handleOpenDrawer = useCallback(async () => {
-    try {
-      const res = await openCashDrawer();
-      notify(
-        res.opened ? 'Cajón de dinero abierto.' : 'No se pudo abrir el cajón.',
-        !res.opened,
-      );
-    } catch (err) {
-      notify(
-        err instanceof Error ? err.message : 'Error abriendo cajón de dinero',
-        true,
-      );
-    }
+    } finally { reprinting.current = false; }
   }, [notify]);
 
   const handleOpenCheckout = useCallback(() => {
@@ -196,71 +195,46 @@ function Workspace({session, logout, refresh}: SignedIn) {
     setCheckoutOpen(true);
   }, [cart.length, notify]);
 
-  function permit(ok: boolean) {
-    if (!ok) notify(session.offline ? 'Reconecta para realizar esta acción.' : 'Tu cuenta no tiene permiso para esta acción.', true);
-    return ok;
+  const modalOpen = accountsModal !== null || historyOpen || exchangeOpen || checkoutOpen;
+  const permitted = (key: ActionKey) => {
+    if (modalOpen || document.querySelector('[aria-modal="true"]')) return false;
+    if (key === 'F7') return can('history');
+    if (key === 'F9') return activeTab === 'ventas' && can('exchanges');
+    if (key === 'F10') return activeTab === 'ventas' && can('reprint');
+    if (key === 'F12') return canSell;
+    const item = navigation.find(item => item.key === key);
+    return Boolean(item && allowed[item.tab]);
+  };
+  function dispatch(key: ActionKey) {
+    if (!permitted(key)) return;
+    if (key === 'F7') { historyFocus.current = document.activeElement as HTMLElement; setHistoryOpen(true); return; }
+    if (key === 'F9') { setExchangeOpen(true); return; }
+    if (key === 'F10') { void handleReprintLast(); return; }
+    if (key === 'F12') { handleOpenCheckout(); return; }
+    const item = navigation.find(item => item.key === key);
+    if (!item) return;
+    if (item.tab === 'clientes') setClientsInitialOnlyOverdue(false);
+    setActiveTab(item.tab);
+    if (item.tab === 'ventas') setTimeout(() => searchInputRef.current?.focus(), 0);
   }
-  usePosHotkeys(accountsModal !== null ? {} : {
-    onF1: () => {
-      if (!permit(allowed.ventas)) return;
-      setActiveTab('ventas');
-      setTimeout(() => searchInputRef.current?.focus(), 0);
-    },
-    onF2: () => {
-      if (!permit(allowed.clientes)) return;
-      setClientsInitialOnlyOverdue(false);
-      setActiveTab('clientes');
-    },
-    onF3: () => permit(allowed.productos) && setActiveTab('productos'),
-    onF4: () => permit(allowed.inventario) && setActiveTab('inventario'),
-    onF5: () => {
-      if (!permit(allowed.clientes)) return;
-      setClientsInitialOnlyOverdue(false);
-      setActiveTab('clientes');
-    },
-    onF6: () => permit(allowed.corte) && setActiveTab('corte'),
-    onF7: () => {
-      if (!permit(can('history'))) return;
-      setActiveTab('ventas');
-      setHistoryOpen(true);
-    },
-    onF8: () => permit(allowed.config) && setActiveTab('config'),
-    onF9: () => permit(can('exchanges')) && setExchangeOpen(true),
-    onF10: () => permit(can('history')) && void handleReprintLast(),
-    onF11: () => permit(can('history')) && void handleOpenDrawer(),
-    onF12: () => permit(canSell) && handleOpenCheckout(),
-    onInsert: () => {
-      if (canSell && activeTab === 'ventas') {
-        handleIncrementSelected();
-      }
-    },
-    onDelete: () => {
-      if (canSell && activeTab === 'ventas') {
-        handleRemoveSelected();
-      }
-    },
-    onCtrlP: () => permit(can('history')) && void handleReprintLast(),
-    onEscape: () => {
-      if (historyOpen) {
-        setHistoryOpen(false);
-      } else if (exchangeOpen) {
-        setExchangeOpen(false);
-      } else if (checkoutOpen) {
-        setCheckoutOpen(false);
-      }
+  function closeHistory() {
+    setHistoryOpen(false);
+    setTimeout(() => {
+      if (historyFocus.current?.isConnected) historyFocus.current.focus();
+      else if (activeTab === 'ventas') searchInputRef.current?.focus();
+    }, 0);
+  }
+  usePosHotkeys({
+    ...Object.fromEntries(Object.keys(actions).map(key => [key, () => dispatch(key as ActionKey)])),
+    Delete: () => { if (!modalOpen && canSell && activeTab === 'ventas') handleRemoveSelected(); },
+    Escape: () => {
+      if (historyOpen) closeHistory();
+      else if (exchangeOpen) setExchangeOpen(false);
+      else if (checkoutOpen) setCheckoutOpen(false);
     },
   });
 
-  const navItems: Array<{ tab: PosTab; label: string }> = [
-    { tab: 'ventas', label: 'F1 Venta' },
-    { tab: 'clientes', label: 'F2 Clientes' },
-    { tab: 'productos', label: 'F3 Productos' },
-    { tab: 'inventario', label: 'F4 Inventario' },
-    { tab: 'corte', label: 'F6 Corte' },
-    { tab: 'config', label: 'F8 Config' },
-  ];
-
-  if (accountsModal && can('accounts')) {
+  if (accountsModal && can('admin')) {
     return (
       <Accounts
         initialTab={accountsModal}
@@ -283,7 +257,7 @@ function Workspace({session, logout, refresh}: SignedIn) {
           <span>Cajero: {cashierName}</span>
           <span>Por enviar: {storeStatus.syncPendingCount}</span>
           {session.conflicts > 0 && (
-            can('accounts') ? (
+            can('admin') ? (
               <button
                 type="button"
                 className="btn btn-danger"
@@ -296,7 +270,6 @@ function Workspace({session, logout, refresh}: SignedIn) {
             )
           )}
           {session.offline && <span>Sin conexión · ventas y apartados hasta {session.expiresAt && new Date(session.expiresAt).toLocaleString('es-MX')}</span>}
-          {can('accounts') && <button className="btn" onClick={() => setAccountsModal('accounts')}>Cuentas</button>}
           <button className="btn" onClick={() => {
             if (!cart.length || window.confirm('Se descartará la venta sin cobrar. ¿Cerrar sesión?')) logout();
           }}>Salir / cambiar</button>
@@ -304,63 +277,19 @@ function Workspace({session, logout, refresh}: SignedIn) {
       </header>
 
       <nav className="pos-nav" aria-label="Navegación principal">
-        {navItems.filter(item => allowed[item.tab]).map((item) => (
-          <button
-            key={item.tab}
-            type="button"
-            className={`nav-btn ${activeTab === item.tab ? 'active' : ''}`}
-            onClick={() => {
-              if (item.tab === 'clientes') {
-                setClientsInitialOnlyOverdue(false);
-              }
-              setActiveTab(item.tab);
-            }}
-          >
-            {item.label}
+        {navigation.map(item => (
+          <button key={item.key} type="button"
+            className={`nav-btn ${activeTab === item.tab && item.key !== 'F7' ? 'active' : ''}`}
+            disabled={!permitted(item.key)}
+            title={!permitted(item.key) ? 'Acción no disponible en esta sesión o vista.' : undefined}
+            onClick={() => dispatch(item.key)}>
+            {actions[item.key]}
           </button>
         ))}
-        {can('exchanges') && <button
-          type="button"
-          className="nav-btn action"
-          onClick={() => setExchangeOpen(true)}
-        >
-          F9 Cambio
-        </button>}
-        {can('history') && <button
-          type="button"
-          className="nav-btn action"
-          onClick={() => void handleOpenDrawer()}
-        >
-          F11 Cajón
-        </button>}
-        {canSell && <button
-          type="button"
-          className="nav-btn cobrar"
-          onClick={handleOpenCheckout}
-        >
-          F12 Cobrar
-        </button>}
+        <button type="button" className="nav-btn cobrar" disabled={!permitted('F12')}
+          title={!permitted('F12') ? 'Acción no disponible en esta sesión o vista.' : undefined}
+          onClick={() => dispatch('F12')}>Cobrar</button>
       </nav>
-
-      {allowed.config && storeStatus?.isDefaultEmptyDb && !setupBannerDismissed && (
-        <div className="overdue-banner" role="region" aria-label="Configuración inicial">
-          <span>
-            Base de datos inicial vacía — importa tu archivo .db, store-profile.json o credenciales en F8 Config.
-          </span>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" onClick={() => setActiveTab('config')}>
-              Ir a F8 Config
-            </button>
-            <button
-              type="button"
-              onClick={() => setSetupBannerDismissed(true)}
-              aria-label="Ocultar aviso inicial"
-            >
-              ×
-            </button>
-          </div>
-        </div>
-      )}
 
       {canLayaway && overdueLayaways.length > 0 && (
         <div className="overdue-banner" role="alert">
@@ -374,12 +303,12 @@ function Workspace({session, logout, refresh}: SignedIn) {
               setActiveTab('clientes');
             }}
           >
-            Ver en F2 Clientes
+            Ver en {actions.F2}
           </button>
         </div>
       )}
 
-      <main className="pos-main">
+      <main className="pos-main" inert={historyOpen || exchangeOpen ? true : undefined}>
         {notice && (
           <div
             className={`notice-banner ${notice.isError ? 'notice-error' : 'notice-success'}`}
@@ -400,6 +329,7 @@ function Workspace({session, logout, refresh}: SignedIn) {
         {!allowed[activeTab] && <p className="notice-readonly">Selecciona una acción disponible o solicita permisos al administrador.</p>}
         {allowed.ventas && activeTab === 'ventas' && (
           <SalesView
+            key={storeStatus.storeId}
             searchInputRef={searchInputRef}
             cart={cart}
             selectedCartIdx={selectedCartIdx}
@@ -409,13 +339,12 @@ function Workspace({session, logout, refresh}: SignedIn) {
             onRemoveSelected={handleRemoveSelected}
             onClearCart={() => setCart([])}
             checkoutOpen={canSell && checkoutOpen}
-            onOpenCheckout={handleOpenCheckout}
+            onOpenCheckout={() => dispatch("F12")}
             onCloseCheckout={() => setCheckoutOpen(false)}
-            historyOpen={can('history') && historyOpen}
-            onSetHistoryOpen={setHistoryOpen}
-            onOpenExchange={() => setExchangeOpen(true)}
-            onReprintLast={() => void handleReprintLast()}
-            onOpenDrawer={() => void handleOpenDrawer()}
+            historyOpen={false}
+            onSetHistoryOpen={open => open ? dispatch("F7") : closeHistory()}
+            onOpenExchange={() => dispatch("F9")}
+            onReprintLast={() => dispatch("F10")}
             cashierName={cashierName}
             onNotify={notify}
             onSaleCompleted={() => {
@@ -434,11 +363,11 @@ function Workspace({session, logout, refresh}: SignedIn) {
         )}
 
         {allowed.productos && activeTab === 'productos' && (
-          <CatalogView storeStatus={storeStatus} onNotify={notify} />
+          <CatalogView key={storeStatus.storeId} storeStatus={storeStatus} onNotify={notify} />
         )}
 
         {allowed.inventario && activeTab === 'inventario' && (
-          <InventoryView storeStatus={storeStatus} onNotify={notify} />
+          <InventoryView key={storeStatus.storeId} storeStatus={storeStatus} onNotify={notify} />
         )}
 
         {allowed.corte && activeTab === 'corte' && (
@@ -449,6 +378,7 @@ function Workspace({session, logout, refresh}: SignedIn) {
           <ConfigView
             storeStatus={storeStatus}
             onStatusUpdated={setStoreStatus}
+            onAccounts={() => setAccountsModal("accounts")}
             onNotify={notify}
           />
         )}
@@ -456,20 +386,15 @@ function Workspace({session, logout, refresh}: SignedIn) {
 
       <footer className="pos-footer">
         <span className="hotkey-chip">
-          <kbd>INS</kbd> +1 prenda
-        </span>
-        <span className="hotkey-chip">
           <kbd>DEL</kbd> Quitar línea
-        </span>
-        <span className="hotkey-chip">
-          <kbd>CTRL+P</kbd> Reimprimir
         </span>
         <span className="hotkey-chip">
           <kbd>ESC</kbd> Cerrar modal
         </span>
       </footer>
 
-      <ExchangeModal
+      {historyOpen && can("history") && <HistoryView isOpen onClose={closeHistory} onNotify={notify} />}
+      {exchangeOpen && <ExchangeModal
         open={can('exchanges') && exchangeOpen}
         onClose={() => setExchangeOpen(false)}
         cashierName={cashierName}
@@ -477,7 +402,7 @@ function Workspace({session, logout, refresh}: SignedIn) {
         onExchangeCompleted={() => {
           void refreshStoreStatus();
         }}
-      />
+      />}
     </div>
   );
 };

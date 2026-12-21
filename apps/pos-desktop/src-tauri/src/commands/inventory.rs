@@ -1,10 +1,10 @@
 use chrono::Utc;
 use pos_core::domain::inventory::{TEMP_ALLOW_ZERO_STOCK_QUICK_ADD, TEMP_ZERO_STOCK_REASON};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::commands::catalog::{get_single_product_stock, query_product_stock};
-use crate::db::{AppState, ProductStockDto, active_store_id, enqueue_outbox};
+use crate::db::{active_store_id, enqueue_outbox, AppState, ProductStockDto};
 
 const DENIED: &str = "Sesión vencida o sin permiso. Inicia sesión de nuevo.";
 
@@ -243,8 +243,19 @@ pub async fn list_inventory(
     cashier_nonce: Option<String>,
 ) -> Result<Vec<ProductStockDto>, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
-    let _lock = crate::cashier::authorize(&state, nonce, "").await?;
-    list_inventory_headless(&state, query, store_id)
+    let local = active_store_id(&*state.conn()?)?;
+    let normalized_store_id = store_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let grant = if normalized_store_id.is_some_and(|id| id != local) {
+        "stock_other"
+    } else {
+        "stock_local"
+    };
+    let _lock = crate::cashier::authorize(&state, nonce, grant).await?;
+    super::check_stock(&state, normalized_store_id)?;
+    list_inventory_headless(&state, query, normalized_store_id.map(str::to_string))
 }
 
 #[tauri::command]
@@ -258,6 +269,7 @@ pub async fn adjust_inventory(
 ) -> Result<ProductStockDto, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
     let _lock = crate::cashier::authorize(&state, nonce, "adjustments").await?;
+    super::check_stock(&state, store_id.as_deref())?;
     adjust_inventory_headless(&state, product_id, delta_qty, reason, store_id)
 }
 

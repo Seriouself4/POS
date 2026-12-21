@@ -2,7 +2,7 @@
 //! nonce, never device credentials, offline verifiers or event keys.
 use crate::db::{active_store_id, get_setting, AppState};
 use chrono::{DateTime, Utc};
-use pos_core::accounts::{hash_password, verify_password, Account, SaveAccount, Session, GRANTS};
+use pos_core::accounts::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -47,20 +47,22 @@ pub fn actor_context(c: &Connection) -> Result<Option<ActorContext>> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
-    bootstrap: bool,
-    offline: bool,
-    expires_at: Option<DateTime<Utc>>,
-    account: Option<Account>,
-    conflicts: i64,
-    nonce: Option<String>,
+    pub(crate) setup_stage: String,
+    pub(crate) bootstrap: bool,
+    pub(crate) offline: bool,
+    pub(crate) expires_at: Option<DateTime<Utc>>,
+    pub(crate) account: Option<Account>,
+    pub(crate) conflicts: i64,
+    pub(crate) nonce: Option<String>,
 }
-struct Device {
-    url: String,
-    key: String,
-    id: String,
+pub(crate) struct Device {
+    pub(crate) url: String,
+    pub(crate) key: String,
+    pub(crate) id: String,
+    enrolled: bool,
 }
 impl Device {
-    fn load(c: &Connection) -> Result<Self> {
+    pub(crate) fn load(c: &Connection) -> Result<Self> {
         let url = get_setting(c, "server_url")?
             .unwrap_or_default()
             .trim_end_matches('/')
@@ -68,10 +70,16 @@ impl Device {
         let key = get_setting(c, "sync_token")?.unwrap_or_default();
         let id =
             pos_core::crypto::sha256_hex(format!("{}|{url}|{key}", active_store_id(c)?).as_bytes());
-        Ok(Self { url, key, id })
+        let enrolled = get_setting(c, "production_enrollment")?.as_deref() == Some("true");
+        Ok(Self {
+            url,
+            key,
+            id,
+            enrolled,
+        })
     }
-    fn local(&self) -> bool {
-        self.url.is_empty() && self.key.is_empty()
+    pub(crate) fn local(&self) -> bool {
+        !self.enrolled && self.url.is_empty() && self.key.is_empty()
     }
     fn request(&self, s: &AppState, path: &str) -> Result<reqwest::RequestBuilder> {
         if self.key.is_empty() || self.url.is_empty() {
@@ -90,7 +98,7 @@ pub fn current(c: &Connection) -> Result<Option<Session>> {
     raw.map(|v| serde_json::from_str(&v).map_err(err))
         .transpose()
 }
-fn clear(c: &Connection) -> Result<()> {
+pub(crate) fn clear(c: &Connection) -> Result<()> {
     c.execute("DELETE FROM current_actor", []).map_err(err)?;
     Ok(())
 }
@@ -101,7 +109,7 @@ fn clock(c: &Connection) -> Result<()> {
  }
     Ok(())
 }
-fn status(c: &Connection) -> Result<Status> {
+pub(crate) fn status(c: &Connection) -> Result<Status> {
     let d = Device::load(c)?;
     let bootstrap = d.local()
         && c.query_row(
@@ -110,6 +118,12 @@ fn status(c: &Connection) -> Result<Status> {
             |r| r.get::<_, bool>(0),
         )
         .map_err(err)?;
+    if d.local() && !bootstrap && !local_list(c)?.iter().any(Account::is_admin) {
+        return Err(
+            "No hay un administrador completo. Se requiere resolución explícita del propietario."
+                .into(),
+        );
+    }
     let conflicts = c
         .query_row("SELECT COUNT(*) FROM cashier_conflicts", [], |r| r.get(0))
         .map_err(err)?;
@@ -122,8 +136,10 @@ fn status(c: &Connection) -> Result<Status> {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .map_err(err)?;
-        if id == d.id && s.account.enabled && s.expires_at > Utc::now() {
+        let unchanged = !d.local() || bootstrap || local_list(c)?.iter().any(|a| *a == s.account);
+        if id == d.id && unchanged && s.account.enabled && s.expires_at > Utc::now() {
             return Ok(Status {
+                setup_stage: crate::commands::setup::stage(c)?,
                 bootstrap,
                 offline,
                 expires_at: (!d.local()).then_some(s.expires_at),
@@ -135,6 +151,7 @@ fn status(c: &Connection) -> Result<Status> {
         clear(c)?;
     }
     Ok(Status {
+        setup_stage: crate::commands::setup::stage(c)?,
         bootstrap,
         offline: false,
         expires_at: None,
@@ -143,7 +160,12 @@ fn status(c: &Connection) -> Result<Status> {
         nonce: None,
     })
 }
-fn save_local(c: &mut Connection, input: SaveAccount, actor: Option<Uuid>) -> Result<Account> {
+fn save_local(
+    c: &mut Connection,
+    input: SaveAccount,
+    actor: Option<Uuid>,
+    expected_version: Option<i64>,
+) -> Result<Account> {
     input.validate()?;
     let hash = input.password.as_deref().map(hash_password).transpose()?;
     let tx = c
@@ -151,6 +173,13 @@ fn save_local(c: &mut Connection, input: SaveAccount, actor: Option<Uuid>) -> Re
         .map_err(err)?;
     let id = input.id.unwrap_or_else(Uuid::new_v4);
     let grants = serde_json::to_string(&input.grants).map_err(err)?;
+    let previous = local_list(&tx)?.into_iter().find(|a| a.id == id);
+    if input.id.is_some()
+        && (expected_version.is_none() || previous.as_ref().map(|a| a.version) != expected_version)
+    {
+        return Err("La cuenta cambió. Actualiza la lista.".into());
+    }
+    validate_admin_write(&input.grants, previous.as_ref())?;
     if actor.is_none()
         && tx
             .query_row("SELECT EXISTS(SELECT 1 FROM cashier_accounts)", [], |r| {
@@ -169,6 +198,28 @@ fn save_local(c: &mut Connection, input: SaveAccount, actor: Option<Uuid>) -> Re
         }
     }
     if input.id.is_some() {
+        let old = previous.ok_or(DENIED)?;
+        let old_hash: String = tx
+            .query_row(
+                "SELECT password_hash FROM cashier_accounts WHERE id=?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        let mut old_grants = old.grants.clone();
+        old_grants.sort();
+        let mut new_grants = input.grants.clone();
+        new_grants.sort();
+        if old.username == input.username
+            && old.enabled == input.enabled
+            && old_grants == new_grants
+            && input
+                .password
+                .as_deref()
+                .is_none_or(|p| verify_password(p, &old_hash))
+        {
+            return Ok(old);
+        }
         if tx.execute("UPDATE cashier_accounts SET username=?2,password_hash=coalesce(?3,password_hash),grants=?4,enabled=?5,version=version+1 WHERE id=?1",params![id.to_string(),input.username,hash,grants,input.enabled]).map_err(err)?!=1{return Err(DENIED.into())}
     } else {
         tx.execute(
@@ -178,7 +229,7 @@ fn save_local(c: &mut Connection, input: SaveAccount, actor: Option<Uuid>) -> Re
         .map_err(|_| "No se pudo crear la cuenta. Revisa el usuario.")?;
     }
     let list = local_list(&tx)?;
-    if !list.iter().any(|a| a.allows("accounts")) {
+    if !list.iter().any(Account::is_admin) {
         return Err("Debe quedar al menos un administrador activo.".into());
     }
     tx.execute(
@@ -191,6 +242,18 @@ fn save_local(c: &mut Connection, input: SaveAccount, actor: Option<Uuid>) -> Re
         ],
     )
     .map_err(err)?;
+    if input.id.is_none() {
+        tx.execute(
+            "INSERT INTO cashier_audit VALUES(?1,?2,?3,'policy_2_created',?4)",
+            params![
+                Utc::now().to_rfc3339(),
+                active_store_id(&tx)?,
+                actor.unwrap_or(id).to_string(),
+                id.to_string()
+            ],
+        )
+        .map_err(err)?;
+    }
     tx.commit().map_err(err)?;
     list.into_iter()
         .find(|a| a.id == id)
@@ -279,6 +342,32 @@ fn cached(c: &Connection, d: &Device, name: &str) -> Result<Lease> {
     }
     Ok(lease)
 }
+fn invalidate_account_cache(c: &Connection, d: &Device, account: Uuid) -> Result<()> {
+    let mut stmt = c
+        .prepare("SELECT username,lease FROM cashier_cache WHERE device=?1")
+        .map_err(err)?;
+    let rows = stmt
+        .query_map([&d.id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(err)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(err)?;
+    drop(stmt);
+    for (name, data) in rows {
+        let lease = protect(&data, true)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Lease>(&raw).ok());
+        if lease.is_none_or(|l| l.session.account.id == account) {
+            c.execute(
+                "DELETE FROM cashier_cache WHERE device=?1 AND username=?2",
+                params![d.id, name],
+            )
+            .map_err(err)?;
+        }
+    }
+    Ok(())
+}
 #[cfg(windows)]
 fn protect(data: &[u8], decrypt: bool) -> Result<Vec<u8>> {
     use std::ptr::{null, null_mut};
@@ -343,6 +432,7 @@ pub async fn cashier_bootstrap(
     password: String,
 ) -> Result<Status> {
     let _lock = state.gate.lock().await;
+    *state.last_receipt.lock().map_err(err)? = None;
     let mut c = state.conn()?;
     let d = Device::load(&c)?;
     if !d.local() {
@@ -358,6 +448,7 @@ pub async fn cashier_bootstrap(
             enabled: true,
         },
         None,
+        None,
     )?;
     local(&c, a, &d)
 }
@@ -368,6 +459,7 @@ pub async fn cashier_login(
     password: String,
 ) -> Result<Status> {
     let _lock = state.gate.lock().await;
+    *state.last_receipt.lock().map_err(err)? = None;
     let d = {
         let c = state.conn()?;
         clear(&c)?;
@@ -394,6 +486,7 @@ pub async fn cashier_login(
     };
     match d
         .request(&state, "/login")?
+        .header("x-account-policy", ACCOUNT_POLICY_VERSION.to_string())
         .json(&serde_json::json!({"username":username,"password":password}))
         .send()
         .await
@@ -404,6 +497,7 @@ pub async fn cashier_login(
             if cfg!(windows) {
                 cache(&c, &d, &s, hash_password(&password)?)?;
             }
+            crate::commands::setup::enrolled(&c)?;
             activate(&c, s, false, &d)
         }
         Ok(_) => {
@@ -437,6 +531,7 @@ pub async fn refresh(state: &AppState) -> Result<()> {
     };
     let resp = d
         .request(state, "/refresh")?
+        .header("x-account-policy", ACCOUNT_POLICY_VERSION.to_string())
         .header("x-cashier-session", &s.token)
         .send()
         .await;
@@ -496,13 +591,28 @@ pub async fn authorize<'a>(
     if !grant.is_empty() && !grant.split('|').any(|g| a.allows(g)) {
         return Err(DENIED.into());
     }
-    if !matches!(
-        grant,
-        "" | "checkout" | "layaways" | "layaways|clients" | "lookup"
-    ) {
+    if crate::commands::setup::blocks_work(state)? && !matches!(grant, "" | "admin") {
+        return Err("Completa la configuración inicial.".into());
+    }
+    if !grant.split('|').any(|g| {
+        g.is_empty()
+            || (a.allows(g)
+                && matches!(
+                    g,
+                    "checkout" | "layaways" | "clients" | "products_read" | "stock_local"
+                ))
+    }) {
         refresh(state).await?;
-        if status(&*state.conn()?)?.offline {
+        let next = status(&*state.conn()?)?;
+        if next.offline {
             return Err(OFFLINE.into());
+        }
+        if next.nonce.as_deref() != Some(nonce)
+            || !next
+                .account
+                .is_some_and(|a| grant.split('|').any(|g| a.allows(g)))
+        {
+            return Err(DENIED.into());
         }
     }
     Ok(lock)
@@ -545,16 +655,23 @@ pub async fn cashier_save(
     state: State<'_, AppState>,
     cashier_nonce: String,
     input: SaveAccount,
+    version: Option<i64>,
 ) -> Result<()> {
     let _lock = authorize(&state, &cashier_nonce, "accounts").await?;
     let d = Device::load(&*state.conn()?)?;
     let s = current(&*state.conn()?)?.ok_or(DENIED)?;
     let changed = if d.local() {
-        save_local(&mut *state.conn()?, input, Some(s.account.id))?
+        let mut c = state.conn()?;
+        save_local(&mut c, input, Some(s.account.id), version)?
     } else {
         d.request(&state, "")?
             .header("x-cashier-session", s.token)
-            .json(&input)
+            .header("x-account-policy", ACCOUNT_POLICY_VERSION.to_string())
+            .json(&{
+                let mut body = serde_json::to_value(&input).map_err(err)?;
+                body["version"] = serde_json::json!(version);
+                body
+            })
             .send()
             .await
             .map_err(err)?
@@ -567,13 +684,135 @@ pub async fn cashier_save(
             .map_err(err)?
     };
     let c = state.conn()?;
-    c.execute("DELETE FROM cashier_cache WHERE device=?1", [d.id])
-        .map_err(err)?;
-    if changed.id == s.account.id {
-        clear(&c)?
+    if version != Some(changed.version) {
+        invalidate_account_cache(&c, &d, changed.id)?;
+        if changed.id == s.account.id {
+            clear(&c)?;
+        }
     }
     Ok(())
 }
+fn local_review_candidates(c: &Connection) -> Result<Vec<Account>> {
+    let mut candidates = Vec::new();
+    for account in local_list(c)?.into_iter().filter(Account::review_candidate) {
+        let reviewed: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cashier_audit WHERE target=?1 AND (action LIKE 'policy_2_review_%' OR action='policy_2_created'))",
+            [account.id.to_string()], |r| r.get(0),
+        ).map_err(err)?;
+        if !reviewed {
+            candidates.push(account);
+        }
+    }
+    Ok(candidates)
+}
+
+#[tauri::command]
+pub async fn cashier_review_candidates(
+    state: State<'_, AppState>,
+    cashier_nonce: String,
+) -> Result<Vec<Account>> {
+    let _lock = authorize(&state, &cashier_nonce, "admin").await?;
+    let (d, session) = {
+        let c = state.conn()?;
+        let d = Device::load(&c)?;
+        if d.local() {
+            return local_review_candidates(&c);
+        }
+        (d, current(&c)?.ok_or(DENIED)?)
+    };
+    state
+        .http
+        .get(format!("{}/api/v1/accounts/review", d.url))
+        .bearer_auth(d.key)
+        .header("x-cashier-session", session.token)
+        .header("x-account-policy", ACCOUNT_POLICY_VERSION.to_string())
+        .send()
+        .await
+        .map_err(err)?
+        .error_for_status()
+        .map_err(err)?
+        .json()
+        .await
+        .map_err(err)
+}
+
+fn review_local(c: &mut Connection, input: AccountReview, actor: Uuid) -> Result<()> {
+    let tx = c
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)?;
+    if !local_list(&tx)?
+        .iter()
+        .any(|a| a.id == actor && a.is_admin())
+    {
+        return Err(DENIED.into());
+    }
+    let target = local_review_candidates(&tx)?
+        .into_iter()
+        .find(|a| a.id == input.id && a.version == input.version)
+        .ok_or("La cuenta cambió o ya fue revisada")?;
+    if input.standard {
+        if !target.standard_candidate() {
+            return Err(DENIED.into());
+        }
+        tx.execute(
+            "UPDATE cashier_accounts SET grants=?2, version=version+1 WHERE id=?1",
+            params![
+                target.id.to_string(),
+                serde_json::to_string(ROUTINE_GRANTS).map_err(err)?
+            ],
+        )
+        .map_err(err)?;
+    }
+    tx.execute(
+        "INSERT INTO cashier_audit VALUES(?1,?2,?3,?4,?5)",
+        params![
+            Utc::now().to_rfc3339(),
+            active_store_id(&tx)?,
+            actor.to_string(),
+            input.audit_action(),
+            target.id.to_string()
+        ],
+    )
+    .map_err(err)?;
+    tx.commit().map_err(err)
+}
+
+#[tauri::command]
+pub async fn cashier_review(
+    state: State<'_, AppState>,
+    cashier_nonce: String,
+    input: AccountReview,
+) -> Result<()> {
+    let _lock = authorize(&state, &cashier_nonce, "admin").await?;
+    let (d, s) = {
+        let c = state.conn()?;
+        (Device::load(&c)?, current(&c)?.ok_or(DENIED)?)
+    };
+    let changed = input.standard;
+    let target = input.id;
+    if d.local() {
+        review_local(&mut *state.conn()?, input, s.account.id)?;
+    } else {
+        d.request(&state, "/review")?
+            .header("x-cashier-session", s.token)
+            .header("x-account-policy", ACCOUNT_POLICY_VERSION.to_string())
+            .json(&input)
+            .send()
+            .await
+            .map_err(err)?
+            .error_for_status()
+            .map_err(err)?;
+    }
+    if changed {
+        let c = state.conn()?;
+        invalidate_account_cache(&c, &d, target)?;
+        if target == s.account.id {
+            clear(&c)?;
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn cashier_list_conflicts(
     state: State<'_, AppState>,
@@ -697,8 +936,8 @@ pub async fn cashier_resolve_conflict(
         (Device::load(&c)?, current(&c)?.ok_or(DENIED)?)
     };
     if !d.local() {
-        let event_uuid =
-            Uuid::parse_str(event_id.trim()).map_err(|_| "ID de conflicto inválido.".to_string())?;
+        let event_uuid = Uuid::parse_str(event_id.trim())
+            .map_err(|_| "ID de conflicto inválido.".to_string())?;
         d.request(&state, "/disputes")?
             .header("x-cashier-session", s.token)
             .json(&serde_json::json!({
@@ -776,6 +1015,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn local_review_requires_full_admin_and_preserves_custom() {
+        let state = AppState::open_in_memory().unwrap();
+        let mut c = state.conn().unwrap();
+        let admin_id = Uuid::new_v4();
+        let preset_id = Uuid::new_v4();
+        let custom_id = Uuid::new_v4();
+        let partial_id = Uuid::new_v4();
+        for (id, name, grants, enabled) in [
+            (admin_id, "legacy", LEGACY_GRANTS, true),
+            (preset_id, "preset", &["layaways", "checkout"][..], true),
+            (custom_id, "custom", &["checkout", "layaways"][..], false),
+            (partial_id, "partial", &["accounts"][..], true),
+        ] {
+            c.execute(
+                "INSERT INTO cashier_accounts VALUES(?1,?2,?3,?4,?5,1)",
+                params![
+                    id.to_string(),
+                    name,
+                    "unchanged",
+                    serde_json::to_string(grants).unwrap(),
+                    enabled
+                ],
+            )
+            .unwrap();
+        }
+        assert_eq!(local_review_candidates(&c).unwrap().len(), 3);
+        let standard = AccountReview {
+            id: preset_id,
+            version: 1,
+            standard: true,
+        };
+        assert!(review_local(&mut c, standard.clone(), partial_id).is_err());
+        review_local(&mut c, standard.clone(), admin_id).unwrap();
+        assert!(review_local(&mut c, standard, admin_id).is_err());
+        review_local(
+            &mut c,
+            AccountReview {
+                id: custom_id,
+                version: 1,
+                standard: false,
+            },
+            admin_id,
+        )
+        .unwrap();
+        let list = local_list(&c).unwrap();
+        let preset = list.iter().find(|a| a.id == preset_id).unwrap();
+        assert_eq!(preset.version, 2);
+        assert!(ROUTINE_GRANTS.iter().all(|g| preset.allows(g)));
+        let custom = list.iter().find(|a| a.id == custom_id).unwrap();
+        assert_eq!(custom.version, 1);
+        assert!(!custom.enabled);
+        assert_eq!(local_review_candidates(&c).unwrap()[0].id, partial_id);
+    }
+
     #[tokio::test]
     async fn nonce_rejects_missing_forged_stale_and_invalidates_on_switch() {
         let state = AppState::open_in_memory().unwrap();
@@ -831,7 +1125,7 @@ mod tests {
                 [Utc::now().timestamp() + 86_400],
             )
             .unwrap();
-            let st = local(&conn, make_account("local_admin", &["accounts"]), &d).unwrap();
+            let st = local(&conn, make_account("local_admin", GRANTS), &d).unwrap();
             assert!(st.account.is_some());
             assert!(st.expires_at.is_none());
             let nonce = st.nonce.unwrap();
@@ -884,7 +1178,9 @@ mod tests {
             assert!(current(&conn).unwrap().is_none());
             nonce
         };
-        assert!(authorize(&state_prod, &rollback_nonce, "checkout").await.is_err());
+        assert!(authorize(&state_prod, &rollback_nonce, "checkout")
+            .await
+            .is_err());
     }
 
     #[test]
@@ -963,7 +1259,8 @@ mod tests {
                 let st = local(&*state.conn().unwrap(), make_account("u", &[grant]), &d).unwrap();
                 let nonce = st.nonce.unwrap();
                 assert!(
-                    authorize(&state, &nonce, grant).await.is_ok(),
+                    authorize(&state, &nonce, grant).await.is_ok()
+                        == !matches!(grant, "accounts" | "configuration"),
                     "role={role} should allow grant={grant}"
                 );
                 for &other in MAPPED_GRANTS {

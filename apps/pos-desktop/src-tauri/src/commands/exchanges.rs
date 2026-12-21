@@ -1,11 +1,11 @@
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
 use crate::db::{
+    active_store_id, enqueue_outbox, ensure_default_cashier, next_folio, verify_supervisor_pin_db,
     AppState, CompleteExchangeInput, ExchangeItemInput, ExchangePinVerifyDto, ExchangePreviewDto,
-    ExchangePreviewInput, ExchangeResultDto, active_store_id, enqueue_outbox,
-    ensure_default_cashier, next_folio, verify_supervisor_pin_db,
+    ExchangePreviewInput, ExchangeResultDto,
 };
 
 fn normalize_payment_method(raw: &str) -> Result<&'static str, String> {
@@ -19,46 +19,79 @@ fn normalize_payment_method(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-fn compute_items_total(
+fn price_items(
     conn: &Connection,
+    store_id: &str,
     items: &[ExchangeItemInput],
     original_ticket_id: Option<&str>,
-) -> Result<i64, String> {
-    let mut total: i64 = 0;
+) -> Result<Vec<(String, i64, i64)>, String> {
+    let mut quantities = std::collections::BTreeMap::<String, i64>::new();
     for item in items {
         if item.qty <= 0 {
-            return Err("Exchange item quantity must be positive".to_string());
+            return Err("Exchange item quantity must be positive".into());
         }
-        let unit_price: i64 = if let Some(tid) = original_ticket_id {
-            let from_ticket: Option<i64> = conn
-                .query_row(
-                    "SELECT unit_price_cents FROM sales_ticket_items WHERE ticket_id = ?1 AND product_id = ?2 LIMIT 1",
-                    params![tid, item.product_id],
-                    |r| r.get(0),
-                )
-                .optional()
+        let qty = quantities.entry(item.product_id.clone()).or_default();
+        *qty = qty.checked_add(item.qty).ok_or("Invalid quantity")?;
+    }
+    if let Some(ticket) = original_ticket_id {
+        let valid: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sales_tickets WHERE id=?1 AND store_id=?2 AND status='completed')",
+            params![ticket, store_id], |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        if !valid {
+            return Err("Invalid original ticket for this store".into());
+        }
+    }
+    let mut priced = Vec::new();
+    for (product_id, mut qty) in quantities {
+        if let Some(ticket) = original_ticket_id {
+            let mut stmt = conn.prepare(
+                "SELECT s.unit_price_cents, SUM(s.quantity) - COALESCE((
+                    SELECT SUM(r.quantity) FROM exchange_returned_items r JOIN exchanges e ON e.id=r.exchange_id
+                    WHERE e.original_ticket_id=?1 AND r.product_id=?2 AND r.unit_price_cents=s.unit_price_cents
+                ),0) FROM sales_ticket_items s WHERE s.ticket_id=?1 AND s.product_id=?2
+                GROUP BY s.unit_price_cents ORDER BY s.unit_price_cents"
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![ticket, product_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
                 .map_err(|e| e.to_string())?;
-            if let Some(p) = from_ticket {
-                p
-            } else {
-                conn.query_row(
-                    "SELECT price_cents FROM products WHERE id = ?1",
-                    params![item.product_id],
-                    |r| r.get(0),
-                )
-                .map_err(|_| format!("Product '{}' not found", item.product_id))?
+            for row in rows {
+                let (price, remaining) = row.map_err(|e| e.to_string())?;
+                let take = qty.min(remaining.max(0));
+                if take > 0 {
+                    priced.push((product_id.clone(), take, price));
+                    qty -= take;
+                }
+            }
+            if qty > 0 {
+                return Err("Returned quantity exceeds remaining quantity on the ticket".into());
             }
         } else {
-            conn.query_row(
-                "SELECT price_cents FROM products WHERE id = ?1",
-                params![item.product_id],
-                |r| r.get(0),
-            )
-            .map_err(|_| format!("Product '{}' not found", item.product_id))?
-        };
-        total += unit_price * item.qty;
+            let unit_price = conn
+                .query_row(
+                    "SELECT price_cents FROM products WHERE id=?1",
+                    params![product_id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| format!("Product '{}' not found", product_id))?;
+            priced.push((product_id, qty, unit_price));
+        }
     }
-    Ok(total)
+    Ok(priced)
+}
+
+fn total(priced: &[(String, i64, i64)]) -> Result<i64, String> {
+    priced.iter().try_fold(0i64, |sum, (_, qty, price)| {
+        qty.checked_mul(*price)
+            .and_then(|value| sum.checked_add(value))
+            .ok_or("Invalid exchange total".into())
+    })
+}
+
+fn requires_pin(conn: &Connection, ticket: Option<&str>) -> Result<bool, String> {
+    Ok(ticket.is_none() && !crate::cashier::current(conn)?.is_some_and(|s| s.account.is_admin()))
 }
 
 pub fn verify_exchange_pin_headless(
@@ -92,26 +125,23 @@ pub fn preview_exchange_headless(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if let Some(tid) = orig_id {
-        let exists: Option<String> = conn
-            .query_row(
-                "SELECT id FROM sales_tickets WHERE id = ?1",
-                params![tid],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        if exists.is_none() {
-            return Err(format!("Original ticket '{tid}' not found"));
-        }
-    }
-
-    let return_credit_cents = compute_items_total(&conn, &input.returned_items, orig_id)?;
-    let replacement_total_cents = compute_items_total(&conn, &input.replacement_items, None)?;
+    let store_id = active_store_id(&conn)?;
+    let return_credit_cents = total(&price_items(
+        &conn,
+        &store_id,
+        &input.returned_items,
+        orig_id,
+    )?)?;
+    let replacement_total_cents = total(&price_items(
+        &conn,
+        &store_id,
+        &input.replacement_items,
+        None,
+    )?)?;
     let net_due_cents = (replacement_total_cents - return_credit_cents).max(0);
 
     Ok(ExchangePreviewDto {
-        requires_pin: orig_id.is_none(),
+        requires_pin: requires_pin(&conn, orig_id)?,
         return_credit_cents,
         replacement_total_cents,
         net_due_cents,
@@ -135,20 +165,26 @@ pub fn complete_exchange_headless(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
     let mut pin_authorized_by: Option<String> = None;
-    if orig_id.is_none() {
+    if requires_pin(&tx, orig_id.as_deref())? {
         let pin = input
             .supervisor_pin
             .as_deref()
             .ok_or_else(|| "Supervisor PIN required for exchange without receipt".to_string())?;
-        let supervisor = verify_supervisor_pin_db(&conn, pin)?
+        let supervisor = verify_supervisor_pin_db(&tx, pin)?
             .ok_or_else(|| "Invalid supervisor PIN".to_string())?;
         pin_authorized_by = Some(supervisor);
     }
 
-    let return_credit_cents =
-        compute_items_total(&conn, &input.returned_items, orig_id.as_deref())?;
-    let replacement_total_cents = compute_items_total(&conn, &input.replacement_items, None)?;
+    let returned = price_items(&tx, &store_id, &input.returned_items, orig_id.as_deref())?;
+    let return_credit_cents = total(&returned)?;
+    let replacement_total_cents = total(&price_items(
+        &tx,
+        &store_id,
+        &input.replacement_items,
+        None,
+    )?)?;
     let net_due_cents = (replacement_total_cents - return_credit_cents).max(0);
 
     let extra_paid: i64 = input.extra_payments.iter().map(|p| p.amount_cents).sum();
@@ -171,8 +207,12 @@ pub fn complete_exchange_headless(
     let mut replacement_ticket_id: Option<String> = None;
     let mut folio: Option<String> = None;
 
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let cashier_id = ensure_default_cashier(&tx, &input.cashier_name, &store_id)?;
+    let actor = crate::cashier::current(&tx)?;
+    let cashier_name = actor
+        .as_ref()
+        .map(|s| s.account.username.as_str())
+        .unwrap_or(&input.cashier_name);
+    let cashier_id = ensure_default_cashier(&tx, cashier_name, &store_id)?;
 
     if !input.replacement_items.is_empty() {
         let new_tid = format!("sale-{}", Uuid::new_v4());
@@ -342,18 +382,16 @@ pub fn complete_exchange_headless(
     )
     .map_err(|e| e.to_string())?;
 
-    for item in &input.returned_items {
+    for (product_id, qty, unit_price) in returned {
         let (barcode, product_name): (String, String) = tx
             .query_row(
                 "SELECT barcode, name FROM products WHERE id = ?1",
-                params![item.product_id],
+                params![product_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .map_err(|_| format!("Product '{}' not found", item.product_id))?;
+            .map_err(|_| format!("Product '{}' not found", product_id))?;
 
-        let line_total_cents =
-            compute_items_total(&tx, std::slice::from_ref(item), orig_id.as_deref())?;
-        let unit_price = line_total_cents / item.qty;
+        let line_total_cents = unit_price * qty;
         let ret_id = format!("exret-{}", Uuid::new_v4());
         tx.execute(
             "INSERT INTO exchange_returned_items (
@@ -363,10 +401,10 @@ pub fn complete_exchange_headless(
             params![
                 ret_id,
                 exchange_id,
-                item.product_id,
+                product_id,
                 barcode,
                 product_name,
-                item.qty,
+                qty,
                 unit_price,
                 line_total_cents
             ],
@@ -376,7 +414,7 @@ pub fn complete_exchange_headless(
         let current_stock: i64 = tx
             .query_row(
                 "SELECT quantity FROM store_inventory WHERE store_id = ?1 AND product_id = ?2",
-                params![store_id, item.product_id],
+                params![store_id, product_id],
                 |r| r.get(0),
             )
             .optional()
@@ -388,7 +426,7 @@ pub fn complete_exchange_headless(
              ON CONFLICT(store_id, product_id) DO UPDATE SET
                quantity = excluded.quantity,
                updated_at = excluded.updated_at",
-            params![store_id, item.product_id, current_stock + item.qty, now],
+            params![store_id, product_id, current_stock + qty, now],
         )
         .map_err(|e| e.to_string())?;
 
@@ -403,8 +441,8 @@ pub fn complete_exchange_headless(
                 mov_id,
                 event_id,
                 store_id,
-                item.product_id,
-                item.qty,
+                product_id,
+                qty,
                 exchange_id,
                 cashier_id,
                 now

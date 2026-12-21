@@ -85,8 +85,8 @@ flowchart TB
   - **ES:** El "cascarón" nativo de Windows que convierte la aplicación en un programa real de escritorio (`POS Boutique.exe`) usando el visor WebView2 integrado de Windows y un núcleo en Rust.
   - **EN:** The native Windows desktop wrapper that turns the app into a real Windows program (`POS Boutique.exe`) using Windows WebView2 and a Rust backend.
 - **Qué hace / What it does:**
-  - **ES:** Abre la ventana del punto de venta, guarda datos en SQLite local, aplica **permisos compartidos por cajero** con paridad entre host (`Master`) y satélites, imprime tickets directo a impresoras térmicas ESC/POS, abre el cajón de dinero y lee archivos de perfil (`F8 Config`).
-  - **EN:** Runs the POS window, reads/writes local SQLite, enforces **shared human cashier grants** with host/satellite parity, prints directly to ESC/POS thermal printers, pops the cash drawer, and imports store profiles (`F8 Config`).
+  - **ES:** Abre la ventana del punto de venta, guarda datos en SQLite local, aplica **permisos compartidos por cajero** con paridad entre host (`Master`) y satélites, imprime tickets directo a impresoras térmicas ESC/POS, abre automáticamente el cajón de dinero e importa perfiles durante la configuración inicial.
+  - **EN:** Runs the POS window, reads/writes local SQLite, enforces **shared human cashier grants** with host/satellite parity, prints directly to ESC/POS thermal printers, opens the cash drawer automatically, and imports store profiles during first setup.
 - **Por qué se usa / Why we use it:**
   - **ES:** Ocupa mucha menos memoria RAM y disco que otras tecnologías (como Electron), arranca rápido en PCs de mostrador y tiene acceso directo y seguro al hardware USB/Serial de la tienda.
   - **EN:** Uses far less RAM and disk space than alternatives like Electron, starts quickly on counter PCs, and talks directly and safely to store hardware.
@@ -94,6 +94,8 @@ flowchart TB
 ### 2. React + TypeScript (`apps/pos-desktop`)
 - **Qué es / What it is:**
   - **ES:** Las herramientas con las que está dibujada la pantalla de caja: botones, tablas de productos, buscador, modales de cobro y atajos de teclado (`F1` Venta, `F2` Clientes, `F12` Cobrar, etc.).
+  - **ES:** El Cajero estándar consulta existencias y reportes de su sucursal, imprime el ticket inicial y requiere PIN para cambios sin ticket. La reimpresión, ajustes, precios, reportes de todas las sucursales y administración requieren sus permisos respectivos.
+  - **EN:** Standard cashiers can read their store stock and reports, print the initial receipt, and use a supervisor PIN for receiptless exchanges. Reprinting, adjustments, prices, all-store reports and administration require their respective grants.
   - **EN:** The user-interface layer that renders every button, product table, checkout dialog, and keyboard shortcut (`F1` Sale, `F2` Customers, `F12` Pay, etc.).
 - **Qué hace / What it does:**
   - **ES:** Muestra el carrito de venta, valida precios, muestra alertas (como apartados vencidos `>60 días`), refleja las acciones habilitadas según la **concesión compartida del cajero** (mismas reglas en host y satélites) y evita errores de captura antes de guardar una operación.
@@ -165,8 +167,8 @@ flowchart TB
     - `fdb-migrator.exe` (versión Win32 x86): migrador de bases legadas.
   - **EN:** Two portable command-line utilities included in both `.zip` kits: `store-port-wizard.exe` (hardware/profile assistant) and 32-bit `fdb-migrator.exe` (legacy DB migrator).
 - **Qué hace / What it does:**
-  - **ES:** `store-port-wizard` detecta impresora térmica, cajón y escáner, los prueba en vivo y genera `store-profile.json` firmado con Ed25519 para importarlo en `F8 Config`. `fdb-migrator` inspecciona `PDVDATA.FDB`, analiza variantes sin colapsar prendas distintas (por ejemplo, `caballero bombacho` se conserva aparte y `"black"` vs `"negro"` no se fusionan), genera los CSV de deduplicación revisable (`product-outcomes.csv`, `product-merges.csv` y `layaway-review.csv`) y carga los datos validados a PostgreSQL/SQLite.
-  - **EN:** `store-port-wizard` tests printer, drawer, and scanner live and writes an Ed25519-signed `store-profile.json` for `F8 Config`. `fdb-migrator` inspects `PDVDATA.FDB`, parses variants without collapsing distinct items (`caballero bombacho` kept distinct, `"black"` vs `"negro"` kept distinct), produces reviewable dedup CSVs (`product-outcomes.csv`, `product-merges.csv`, `layaway-review.csv`), and writes approved records to PostgreSQL/SQLite.
+  - **ES:** `store-port-wizard` detecta impresora térmica, cajón y escáner, los prueba en vivo y genera `store-profile.json` firmado con Ed25519 para importarlo durante la configuración inicial. `fdb-migrator` inspecciona `PDVDATA.FDB`, analiza variantes sin colapsar prendas distintas (por ejemplo, `caballero bombacho` se conserva aparte y `"black"` vs `"negro"` no se fusionan), genera los CSV de deduplicación revisable (`product-outcomes.csv`, `product-merges.csv` y `layaway-review.csv`) y carga los datos validados a PostgreSQL/SQLite.
+  - **EN:** `store-port-wizard` tests printer, drawer, and scanner live and writes an Ed25519-signed `store-profile.json` for first setup. `fdb-migrator` inspects `PDVDATA.FDB`, parses variants without collapsing distinct items (`caballero bombacho` kept distinct, `"black"` vs `"negro"` kept distinct), produces reviewable dedup CSVs (`product-outcomes.csv`, `product-merges.csv`, `layaway-review.csv`), and writes approved records to PostgreSQL/SQLite.
 - **Por qué se usa / Why we use it:**
   - **ES:** Separa la detección de hardware y la revisión humana de datos antiguos del funcionamiento diario de la caja, reduciendo errores en el día de arranque.
   - **EN:** Keeps hardware testing and human CSV review separate from daily cashier operations, preventing cutover-day surprises.
