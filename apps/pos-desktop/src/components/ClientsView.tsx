@@ -14,7 +14,7 @@ import {
   returnExpiredLayaway,
   searchProducts,
 } from '../lib/ipc';
-import { formatCents } from '../lib/format';
+import { formatCents, formatLocalTime } from '../lib/format';
 import type {
   ClientDto,
   LayawayDetailDto,
@@ -62,6 +62,45 @@ const STATUS_TABS: Array<{ id: LayawayStatusTab; label: string }> = [
   { id: 'all', label: 'Todos' },
 ];
 
+function stockEffectLabel(effect?: string | null): string {
+  switch (effect) {
+    case 'reservation_released':
+      return 'Reservación liberada (sin cambio en existencia física)';
+    case 'restored_deducted_stock':
+      return 'Existencia previamente descontada restaurada';
+    case 'no_stock_change':
+      return 'Sin movimiento de inventario';
+    default:
+      return effect ?? 'No registrado';
+  }
+}
+
+function formatDateTimeLocal(iso?: string | null): string {
+  if (!iso) return '—';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const datePart = date.toLocaleDateString('es-MX', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const timePart = formatLocalTime(iso);
+  return timePart ? `${datePart} ${timePart}` : datePart;
+}
+
+function getClosureResolutionLabel(layaway: LayawayDto): string {
+  if (layaway.closedReason === 'expired_return') {
+    return 'Devolución por vencimiento (>60 días)';
+  }
+  if (layaway.status === 'cancelled') {
+    return 'Cancelado';
+  }
+  if (layaway.status === 'paid') {
+    return 'Liquidado';
+  }
+  return getLayawayStatusBadge(layaway).label;
+}
+
 export const ClientsView: React.FC<ClientsViewProps> = ({
   cashierName,
   initialOnlyOverdue = false,
@@ -91,8 +130,6 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   const [statusTab, setStatusTab] = useState<LayawayStatusTab>(
     initialOnlyOverdue ? 'overdue' : 'open',
   );
-  const [dateFrom, setDateFrom] = useState('');
-  const [dateTo, setDateTo] = useState('');
   const [layaways, setLayaways] = useState<LayawayDto[]>([]);
   const [loadingLayaways, setLoadingLayaways] = useState(false);
   const listReqIdRef = useRef(0);
@@ -107,7 +144,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
     null,
   );
 
-  // Detail modal state ("Ver prendas")
+  // Detail modal state (triggered by clicking folio)
   const [detailModalOpen, setDetailModalOpen] = useState(false);
   const [detailTargetId, setDetailTargetId] = useState<string | null>(null);
   const [detailData, setDetailData] = useState<LayawayDetailDto | null>(null);
@@ -163,24 +200,15 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   );
 
   const loadLayaways = useCallback(
-    async (opts?: {
-      q?: string;
-      tab?: LayawayStatusTab;
-      from?: string;
-      to?: string;
-    }) => {
-      const q = opts?.q ?? layawayQuery;
+    async (opts?: { q?: string; tab?: LayawayStatusTab }) => {
+      const q = (opts?.q ?? layawayQuery).trim();
       const tab = opts?.tab ?? statusTab;
-      const from = opts?.from ?? dateFrom;
-      const to = opts?.to ?? dateTo;
       const reqId = ++listReqIdRef.current;
       setLoadingLayaways(true);
       try {
         const list = await listLayaways({
           statusFilter: tab,
-          query: q.trim() || undefined,
-          dateFrom: from || undefined,
-          dateTo: to || undefined,
+          query: q || undefined,
         });
         if (reqId === listReqIdRef.current) {
           setLayaways(list);
@@ -198,7 +226,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
         }
       }
     },
-    [layawayQuery, statusTab, dateFrom, dateTo, onNotify],
+    [layawayQuery, statusTab, onNotify],
   );
 
   useEffect(() => {
@@ -213,10 +241,8 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
     void loadLayaways({
       q: layawayQuery,
       tab: statusTab,
-      from: dateFrom,
-      to: dateTo,
     });
-  }, [canLayaway, statusTab, dateFrom, dateTo, layawayQuery, loadLayaways]);
+  }, [canLayaway, statusTab, layawayQuery, loadLayaways]);
 
   async function refreshAllAfterMutation() {
     await Promise.all([
@@ -515,9 +541,12 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
       : 'El sistema aplicará automáticamente el efecto exacto según si el inventario fue descontado previamente.';
 
   return (
-    <div className="grid-2" style={{ alignItems: 'start' }}>
+    <div className="clients-layout-grid" style={{ alignItems: 'start' }}>
       {/* Left column: Client Search + Select + Inline New Client + Open Layaway */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div
+        className="clients-col"
+        style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+      >
         <div className="panel">
           <div className="panel-header">
             <h2>Clientes ({actions.F2})</h2>
@@ -947,7 +976,10 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
 
       {/* Right column: Store-scoped Searchable Layaways History */}
       {canLayaway && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div
+          className="clients-col"
+          style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+        >
           <div className="panel">
             <div className="panel-header">
               <h2>Apartados e Historial</h2>
@@ -964,7 +996,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
             </div>
 
             <div
-              className="layaway-status-tabs"
+              className="layaway-status-tabs layaway-tabs"
               role="tablist"
               aria-label="Filtrar apartados por estado"
             >
@@ -994,34 +1026,6 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                 placeholder="Buscar por folio, cliente o teléfono..."
                 style={{ flex: 1, minWidth: 180 }}
               />
-              <div className="layaway-date-range">
-                <label htmlFor="layaway-date-from">Desde</label>
-                <input
-                  id="layaway-date-from"
-                  type="date"
-                  value={dateFrom}
-                  onChange={(e) => setDateFrom(e.target.value)}
-                />
-                <label htmlFor="layaway-date-to">Hasta</label>
-                <input
-                  id="layaway-date-to"
-                  type="date"
-                  value={dateTo}
-                  onChange={(e) => setDateTo(e.target.value)}
-                />
-                {(dateFrom || dateTo) && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => {
-                      setDateFrom('');
-                      setDateTo('');
-                    }}
-                  >
-                    Limpiar fechas
-                  </button>
-                )}
-              </div>
               <button
                 type="button"
                 className="btn"
@@ -1062,10 +1066,25 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                     layaways.map((l) => {
                       const badge = getLayawayStatusBadge(l);
                       const isOpen = l.status === 'open';
+                      const hasClosureAudit =
+                        l.status !== 'open' ||
+                        Boolean(l.closedReason) ||
+                        Boolean(l.closedAt) ||
+                        Boolean(l.closedByName) ||
+                        Boolean(l.closedStockEffect);
                       return (
                         <tr key={l.id}>
                           <td>
-                            <div style={{ fontWeight: 700 }}>{l.folio}</div>
+                            <div style={{ fontWeight: 700 }}>
+                              <button
+                                type="button"
+                                className="btn-link"
+                                onClick={() => void openDetailModal(l.id)}
+                                aria-label={`Ver detalle y pagos de ${l.folio}`}
+                              >
+                                {l.folio}
+                              </button>
+                            </div>
                             <span className={badge.className}>
                               {badge.label}
                             </span>
@@ -1079,9 +1098,70 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                                 color: 'var(--text-muted)',
                               }}
                             >
-                              {l.clientPhone ?? 'Sin teléfono'} ·{' '}
-                              {l.items.length} prenda(s)
+                              {l.clientPhone ?? 'Sin teléfono'}
                             </div>
+                            {l.items.length === 0 ? (
+                              <div
+                                style={{
+                                  fontSize:
+                                    'calc(11px * var(--pos-text-scale, 1))',
+                                  color: 'var(--text-muted)',
+                                }}
+                              >
+                                Sin prendas registradas
+                              </div>
+                            ) : (
+                              <ul className="layaway-items-inline">
+                                {l.items.map((item, idx) => {
+                                  const variant = [
+                                    item.sizeSnapshot,
+                                    item.colorSnapshot,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ');
+                                  return (
+                                    <li key={`${item.productId}-${idx}`}>
+                                      {item.qty}× {item.productName}
+                                      {variant ? ` (${variant})` : ''} —{' '}
+                                      {formatCents(item.unitPriceCents)}
+                                      {item.qty > 1
+                                        ? ` (${formatCents(item.qty * item.unitPriceCents)})`
+                                        : ''}
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            )}
+                            {hasClosureAudit && (
+                              <div
+                                className="layaway-closure-audit-inline"
+                                data-testid="layaway-closure-audit"
+                              >
+                                <div>
+                                  <strong>{getClosureResolutionLabel(l)}</strong>
+                                </div>
+                                <div>
+                                  <strong>Cerrado por:</strong>{' '}
+                                  {l.closedByName ?? 'No registrado'}
+                                </div>
+                                <div>
+                                  <strong>Fecha:</strong>{' '}
+                                  {formatDateTimeLocal(l.closedAt)}
+                                </div>
+                                <div>
+                                  <strong>Inventario:</strong>{' '}
+                                  {stockEffectLabel(l.closedStockEffect)}
+                                </div>
+                                {l.status === 'cancelled' && (
+                                  <div
+                                    className="layaway-no-refund-notice"
+                                    data-testid="no-auto-refund-notice"
+                                  >
+                                    Sin reembolso automático
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </td>
                           <td>{l.daysOpen}d</td>
                           <td className="num">{formatCents(l.totalCents)}</td>
@@ -1090,14 +1170,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                             {formatCents(l.balanceCents)}
                           </td>
                           <td>
-                            <div className="layaway-row-actions">
-                              <button
-                                type="button"
-                                className="btn"
-                                onClick={() => void openDetailModal(l.id)}
-                              >
-                                Ver prendas
-                              </button>
+                            <div className="layaway-row-actions layaway-row-actions-stacked">
                               {isOpen && (
                                 <>
                                   <button
@@ -1210,7 +1283,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
         onConfirm={handleConfirmPaymentModal}
       />
 
-      {/* Detail modal ("Ver prendas") */}
+      {/* Detail modal (triggered by clicking folio) */}
       <LayawayDetailModal
         open={detailModalOpen}
         detail={detailData}

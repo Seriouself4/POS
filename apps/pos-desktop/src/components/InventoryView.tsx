@@ -31,11 +31,13 @@ type InventoryTab = 'stock' | 'summary' | 'restock' | 'reports';
 interface InventoryViewProps {
   storeStatus: StoreStatusDto;
   onNotify: (msg: string, isError?: boolean) => void;
+  isOffline?: boolean;
 }
 
 export const InventoryView: React.FC<InventoryViewProps> = ({
   storeStatus,
   onNotify,
+  isOffline,
 }) => {
   const can = useCan();
   const canAdjust = can('adjustments');
@@ -400,6 +402,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           storeStatus={storeStatus}
           stores={stores}
           onNotify={onNotify}
+          isOffline={isOffline}
+          onOpenInventorySummary={() => setActiveTab('summary')}
         />
       )}
 
@@ -547,6 +551,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             </div>
           )}
           <input
+            id="inv-filter-input"
             type="text"
             value={query}
             onChange={(e) => {

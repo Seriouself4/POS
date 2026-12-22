@@ -42,12 +42,13 @@ function exportSelection(rows: IndividualSaleRowDto[]) {
   downloadCsv({ filename: 'seleccion-ventas.csv', savedPath: '', csvContent: '\ufeff' + [header, ...data].map(row => row.map(csvField).join(',')).join('\r\n') });
 }
 
-export function SalesHeatmap({ report, includeApprox, onIncludeApproxChange, metric: externalMetric, onMetricChange }: {
+export function SalesHeatmap({ report, includeApprox, onIncludeApproxChange, metric: externalMetric, onMetricChange, compactMode }: {
   report: SalesReportResponseDto;
   includeApprox: boolean;
   onIncludeApproxChange: (value: boolean) => void;
   metric?: Metric;
   onMetricChange?: (metric: Metric) => void;
+  compactMode?: boolean;
 }) {
   const [localMetric, setMetric] = useState<Metric>('salesCount');
   const metric = externalMetric ?? localMetric;
@@ -134,6 +135,7 @@ export function SalesHeatmap({ report, includeApprox, onIncludeApproxChange, met
       <label><input type="checkbox" checked={includeApprox} onChange={event => onIncludeApproxChange(event.target.checked)} /> Incluir registros históricos con hora aproximada</label>
       <label>Horas <select value={range} onChange={event => setRange(event.target.value)}><option value="active">Horas activas</option><option value="all">24 horas</option></select></label>
     </div>
+    <div className={compactMode ? 'heatmap-container is-compact' : 'heatmap-container'}>
     <div className="heatmap-workspace">
       <div className="heatmap-main">
         <div className="heatmap-scroll" tabIndex={0} role="region" aria-label="Matriz desplazable">
@@ -149,6 +151,27 @@ export function SalesHeatmap({ report, includeApprox, onIncludeApproxChange, met
             })}</tbody>
             <tfoot><tr><th>Total</th>{hours.map(hour => <td key={hour} className="heatmap-total">{cells.filter(cell => cell.hour === hour).every(cell => cell.state === 'out_of_range') ? '—' : format(cells.filter(cell => cell.hour === hour).reduce((sum, cell) => sum + cell[metric], 0), metric)}</td>)}<td className="heatmap-total">{format(bucketed[metric], metric)}</td></tr></tfoot>
           </table>
+        </div>
+        <div className="heatmap-compact-days" data-testid="heatmap-compact-days">
+          {days.map((day, idx) => {
+            const weekday = idx + 1;
+            const row = cells.slice(idx * 24, (idx + 1) * 24);
+            const allOutOfRange = row.every(cell => cell.state === 'out_of_range');
+            const dayTotal = row.reduce((sum, cell) => sum + cell[metric], 0);
+            let peakCell: Cell | null = null;
+            for (const candidate of row) {
+              if (candidate.rows.length === 0) continue;
+              if (!peakCell || candidate[metric] > peakCell[metric] || (candidate[metric] === peakCell[metric] && Math.abs(candidate[metric]) > Math.abs(peakCell[metric]))) {
+                peakCell = candidate;
+              }
+            }
+            const targetKey = keyOf(weekday, peakCell ? peakCell.hour : 0);
+            return <button key={day} type="button" className="day-summary-card" data-weekday={weekday} aria-pressed={selectedCell?.weekday === weekday} onClick={() => choose(targetKey)}>
+              <span className="day-summary-name">{day}</span>
+              <strong className="day-summary-total">{allOutOfRange ? '—' : format(dayTotal, metric)}</strong>
+              <span className="day-summary-peak">{peakCell ? `Franja pico: ${hourLabel(peakCell.hour)}:00` : 'Sin actividad'}</span>
+            </button>;
+          })}
         </div>
         <div className="heatmap-readout" aria-live="polite">{previewCell ? <><strong>{days[previewCell.weekday - 1]} · {hourLabel(previewCell.hour)}:00–{hourLabel(previewCell.hour)}:59</strong><span>{previewText(previewCell)}</span></> : <span>Mapa · {describe(bucketed)}</span>}</div>
         <div className="heatmap-legend">{[['zero', 'Cero'], ['low', 'Bajo'], ['medium', 'Medio'], ['high', `Alto (${format(max, metric)})`], ['negative', 'Negativo'], ['outside', '— Fuera del periodo']].map(([css, label]) => <span key={css}><i className={css} /> {label}</span>)}</div>
@@ -169,6 +192,7 @@ export function SalesHeatmap({ report, includeApprox, onIncludeApproxChange, met
           <div className="heatmap-transactions">{selectedRows.slice(page * 50, (page + 1) * 50).map(row => <article key={`${row.storeId}:${row.txId}`}><strong>{row.folio || 'Sin folio'} · {row.storeName}</strong><span className="heatmap-tx-id">{row.txId}</span><p>{sources[row.sourceType]} · {formatCents(row.netRevenueCents)} · {row.netQty} prendas netas</p><p>{row.occurredAtLocal?.replace('T', ' ') ?? row.localDate ?? 'Sin fecha'} · {precision[row.timestampPrecision]}</p></article>)}</div>
         </>}
       </aside>
+    </div>
     </div>
   </section>;
 }

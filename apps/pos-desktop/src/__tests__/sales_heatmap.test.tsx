@@ -78,9 +78,9 @@ function makeReport(
   };
 }
 
-function Heatmap({ report }: { report: SalesReportResponseDto }) {
+function Heatmap({ report, compactMode }: { report: SalesReportResponseDto; compactMode?: boolean }) {
   const [includeApprox, setIncludeApprox] = useState(true);
-  return <SalesHeatmap report={report} includeApprox={includeApprox} onIncludeApproxChange={setIncludeApprox} />;
+  return <SalesHeatmap report={report} includeApprox={includeApprox} onIncludeApproxChange={setIncludeApprox} compactMode={compactMode} />;
 }
 
 function cell(weekday: number, hour: number, grid = screen.getByRole('grid', { name: 'Ventas por día y hora' })): HTMLElement {
@@ -208,5 +208,23 @@ describe('Sales heatmap HM-B', () => {
     expect(csv).not.toContain('ARCHIVO-1');
     expect(csv).not.toContain('CAMBIO-2');
     expect(csv).not.toContain('SIN-HORA-1');
+  });
+
+  it('D4-B: renders 7 Lun-Dom compact day summary cards and selects peak active cell on click', () => {
+    render(<Heatmap report={makeReport()} compactMode={true} />);
+    expect(document.querySelector('.heatmap-container.is-compact')).not.toBeNull();
+    const compactDays = screen.getByTestId('heatmap-compact-days');
+    const cards = within(compactDays).getAllByRole('button');
+    expect(cards).toHaveLength(7);
+    expect(cards.every(btn => btn.classList.contains('day-summary-card'))).toBe(true);
+    expect(cards.map(btn => btn.querySelector('.day-summary-name')?.textContent)).toEqual([
+      'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom',
+    ]);
+
+    fireEvent.click(cards[0]);
+    expect(cards[0]).toHaveAttribute('aria-pressed', 'true');
+    const detail = screen.getByRole('complementary', { name: 'Detalle de transacciones' });
+    expect(within(detail).getByText('Lun · 10:00–10:59')).toBeInTheDocument();
+    expect(within(detail).getByText('AP-1')).toBeInTheDocument();
   });
 });

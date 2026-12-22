@@ -809,6 +809,16 @@ describe('ClientsView cancel and expired return flows without PIN', () => {
     const cancelBtn = await screen.findByRole('button', {
       name: 'Eliminar / Cancelar',
     });
+
+    // D1-A: date filters removed, no "Ver prendas" row button, inline items & prices, Abonar/Liquidar, folio opens modal
+    expect(document.querySelector('#layaway-date-from')).toBeNull();
+    expect(document.querySelector('#layaway-date-to')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Ver prendas' })).not.toBeInTheDocument();
+    expect(screen.getByText(/1× Botín Piel Negro/)).toBeInTheDocument();
+    expect(screen.getByText(/Botín Piel Negro.*\$600\.00/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Abonar' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Liquidar' })).toBeInTheDocument();
+
     fireEvent.click(cancelBtn);
 
     await waitFor(() => {
@@ -907,6 +917,37 @@ describe('ClientsView cancel and expired return flows without PIN', () => {
     });
 
     expect(await screen.findByText('AP-VENCIDO')).toBeInTheDocument();
+    expect(screen.getByTestId('layaway-closure-audit')).toHaveTextContent(
+      'Devolución por vencimiento (>60 días)',
+    );
+    expect(screen.getByTestId('layaway-closure-audit')).toHaveTextContent('Cajero');
+  });
+
+  it('clicking layaway folio opens LayawayDetailModal', async () => {
+    const activeLayaway = makeLayaway({
+      id: 'lay-folio',
+      folio: 'APT-0999',
+      status: 'open',
+      isOverdue60d: false,
+    });
+    mockedIpc.listLayaways.mockResolvedValue([activeLayaway]);
+    mockedIpc.getLayawayDetail.mockResolvedValue(
+      makeLayawayDetail({}, activeLayaway),
+    );
+
+    render(
+      <Grants.Provider value={admin}>
+        <ClientsView cashierName="Cajero" onNotify={vi.fn()} />
+      </Grants.Provider>,
+    );
+
+    const folioBtn = await screen.findByRole('button', { name: /APT-0999/ });
+    fireEvent.click(folioBtn);
+
+    await waitFor(() => {
+      expect(mockedIpc.getLayawayDetail).toHaveBeenCalledWith('lay-folio');
+    });
+    expect(await screen.findByText('Ver prendas — APT-0999')).toBeInTheDocument();
   });
 });
 

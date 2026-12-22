@@ -770,6 +770,41 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     fireEvent.keyDown(window, { key: 'ArrowLeft' });
     expect(cardRadio).toHaveAttribute('aria-checked', 'true');
   });
+
+  it('D4-B: shows offline capabilities panel and toggles compact cards in SalesReportPanel', async () => {
+    mockedIpc.getSalesReport.mockResolvedValue({
+      ...SAMPLE_REPORT,
+      offlineFallback: true,
+      offlineNotice: 'Sin conexión al Master.',
+    });
+
+    render(
+      <Grants.Provider value={admin}>
+        <SalesReportPanel
+          storeStatus={MASTER_STATUS}
+          stores={STORES}
+          onNotify={vi.fn()}
+          isOffline={true}
+          onOpenInventorySummary={vi.fn()}
+        />
+      </Grants.Provider>,
+    );
+
+    const caps = await screen.findByTestId('report-offline-capabilities');
+    expect(caps).toHaveTextContent('Inventario CSV');
+    expect(caps).toHaveTextContent('Disponible local');
+    expect(caps).toHaveTextContent('Reportes consolidados / Ventas CSV');
+
+    await screen.findByTestId('report-total-qty');
+    const toggle = screen.getByTestId('report-compact-toggle');
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    expect(document.querySelector('.report-breakdown.is-compact')).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    expect(document.querySelector('.report-breakdown.is-compact')).not.toBeNull();
+    expect(screen.getByTestId('report-compact-cards')).toBeInTheDocument();
+  });
 });
 
 it('rejects ISO week 53 in a 52-week year instead of returning the next year', () => {

@@ -704,14 +704,14 @@ describe('POS Desktop App', () => {
         await Promise.resolve();
         await Promise.resolve();
       });
-      expect(screen.getByRole('status')).toHaveTextContent(
+      expect(document.querySelector('.notice-banner')).toHaveTextContent(
         'No hay ticket reciente para reimprimir.',
       );
 
       await act(async () => {
         vi.advanceTimersByTime(3000);
       });
-      expect(screen.getByRole('status')).toHaveTextContent(
+      expect(document.querySelector('.notice-banner')).toHaveTextContent(
         'No hay ticket reciente para reimprimir.',
       );
 
@@ -725,14 +725,14 @@ describe('POS Desktop App', () => {
       await act(async () => {
         vi.advanceTimersByTime(3000);
       });
-      expect(screen.getByRole('status')).toHaveTextContent(
+      expect(document.querySelector('.notice-banner')).toHaveTextContent(
         'No hay ticket reciente para reimprimir.',
       );
 
       await act(async () => {
         vi.advanceTimersByTime(2500);
       });
-      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+      expect(document.querySelector('.notice-banner')).not.toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }
@@ -1457,5 +1457,109 @@ describe('POS Desktop App', () => {
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('En revisión: 2');
     expect(screen.queryByRole('button', { name: 'En revisión: 2' })).not.toBeInTheDocument();
+  });
+
+  it('D2-A: ConfigView uses layout grid classes and preserves #cfg-* inputs for admin and cashier', () => {
+    const { container, unmount } = render(
+      <Grants.Provider value={Object.keys(labels) as Grant[]}>
+        <ConfigView storeStatus={MASTER_STATUS} onStatusUpdated={vi.fn()} onNotify={vi.fn()} />
+      </Grants.Provider>,
+    );
+    expect(container.querySelector('.config-layout-grid')).not.toBeNull();
+    expect(container.querySelectorAll('.config-col').length).toBeGreaterThanOrEqual(2);
+    expect(container.querySelector('.config-fields-grid')).not.toBeNull();
+    expect(container.querySelector('#cfg-server-url')).not.toBeNull();
+    expect(container.querySelector('#cfg-sync-token')).toHaveAttribute('type', 'password');
+    expect(container.querySelector('#cfg-printer-name')).not.toBeNull();
+    expect(container.querySelector('#cfg-text-scale')).not.toBeNull();
+    unmount();
+
+    const cashier = render(
+      <Grants.Provider value={routine}>
+        <ConfigView storeStatus={MASTER_STATUS} onStatusUpdated={vi.fn()} onNotify={vi.fn()} />
+      </Grants.Provider>,
+    );
+    expect(cashier.container.querySelector('.config-layout-grid')).not.toBeNull();
+    expect(cashier.container.querySelectorAll('.config-col').length).toBeGreaterThanOrEqual(2);
+    expect(cashier.container.querySelector('.config-fields-grid')).not.toBeNull();
+    expect(cashier.container.querySelector('#cfg-printer-name')).not.toBeNull();
+    expect(cashier.container.querySelector('#cfg-text-scale')).not.toBeNull();
+  });
+
+  it('D3-B: F2-F6 focus view heading and jump button focuses primary control without breaking other shortcuts', async () => {
+    mockedIpc.listClients.mockResolvedValue([]);
+    mockedIpc.listLayaways.mockResolvedValue([]);
+    mockedIpc.listInventory.mockResolvedValue(SAMPLE_PRODUCTS);
+    mockedIpc.listSalesHistory.mockResolvedValue([]);
+    mockedIpc.getCorteSummary.mockResolvedValue({
+      date: '2026-12-21', salesCount: 0, salesTotalCents: 0,
+      cashCents: 0, cardCents: 0, transferCents: 0, voucherCents: 0,
+      layawayDepositsCents: 0, exchangesNetCents: 0, expectedDrawerCents: 0,
+    });
+    vi.mocked(invoke).mockImplementation(async (cmd) =>
+      cmd === 'cashier_status' ? signedIn(Object.keys(labels) as Grant[]) : [],
+    );
+
+    render(<App />);
+    await screen.findByText('Ticket de Venta Actual');
+
+    const cases: Array<[string, string]> = [
+      ['F2', '#client-search-input'],
+      ['F3', '#prod-barcode'],
+      ['F4', '#inv-scan-barcode'],
+      ['F5', 'input[aria-label="Fecha del corte"]'],
+      ['F6', '#cfg-text-scale'],
+    ];
+
+    for (const [key, selector] of cases) {
+      fireEvent.keyDown(window, { key });
+      const heading = await screen.findByTestId('view-focus-heading');
+      await waitFor(() => expect(heading).toHaveFocus());
+      fireEvent.keyDown(heading, { key: 'Enter' });
+      await waitFor(() => {
+        const target = document.querySelector(selector);
+        expect(target).not.toBeNull();
+        expect(target).toHaveFocus();
+      });
+      heading.focus();
+      const jumpBtn = screen.getByRole('button', { name: 'Ir al control principal' });
+      fireEvent.click(jumpBtn);
+      await waitFor(() => {
+        const target = document.querySelector(selector);
+        expect(target).not.toBeNull();
+        expect(target).toHaveFocus();
+      });
+    }
+
+    fireEvent.keyDown(window, { key: 'F1' });
+    await screen.findByText('Ticket de Venta Actual');
+    fireEvent.keyDown(window, { key: 'F7' });
+    await screen.findByRole('dialog');
+    fireEvent.keyDown(window, { key: 'Escape' });
+  });
+
+  it('D4-B: shows network status pill, offline capabilities banner, and reconnect toast on offline->online transition', async () => {
+    let isOfflineState = true;
+    mockedIpc.getStoreStatus.mockImplementation(async () => ({
+      ...MASTER_STATUS,
+      lastSyncError: isOfflineState ? 'timeout' : null,
+    }));
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+      if (cmd === 'cashier_status') return { ...signedIn(Object.keys(labels) as Grant[]), offline: isOfflineState };
+      return [];
+    });
+
+    render(<App />);
+    const pill = await screen.findByTestId('network-status-pill');
+    expect(pill).toHaveTextContent('Sin conexión · Solo local');
+    const banner = await screen.findByTestId('offline-capabilities-banner');
+    expect(banner).toHaveTextContent('Local disponible');
+    expect(banner).toHaveTextContent('Requiere servidor');
+
+    isOfflineState = false;
+    fireEvent(window, new Event('focus'));
+    await waitFor(() => expect(screen.getByTestId('network-status-pill')).toHaveTextContent('En línea'));
+    expect(screen.queryByTestId('offline-capabilities-banner')).not.toBeInTheDocument();
+    expect(await screen.findByText('Conexión restablecida con el servidor Master.')).toBeInTheDocument();
   });
 });

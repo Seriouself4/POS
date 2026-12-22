@@ -26,6 +26,22 @@ import { ConfigView } from './components/ConfigView';
 import { HistoryView } from "./components/HistoryView";
 import { ExchangeModal } from './components/ExchangeModal';
 
+const PRIMARY_CONTROL_SELECTORS: Partial<Record<PosTab, string>> = {
+  clientes: '#client-search-input',
+  productos: '#prod-barcode:not(:disabled), #prod-name:not(:disabled), #prod-price:not(:disabled)',
+  inventario: '#inv-scan-barcode, #inv-filter-input, [role="tablist"] button[aria-selected="true"]',
+  corte: 'input[aria-label="Fecha del corte"], #corte-counted',
+  config: '#cfg-text-scale, #cfg-server-url, #cfg-printer-name',
+};
+
+const VIEW_FOCUS_LABELS: Partial<Record<PosTab, string>> = {
+  clientes: `${actions.F2} · Clientes y apartados`,
+  productos: `${actions.F3} · Productos`,
+  inventario: `${actions.F4} · Inventario`,
+  corte: `${actions.F5} · Corte de caja`,
+  config: `${actions.F6} · Configuración`,
+};
+
 const DEFAULT_STORE_STATUS: StoreStatusDto = {
   storeId: 'local',
   storeName: 'Sucursal Ropa',
@@ -50,6 +66,7 @@ const DEFAULT_STORE_STATUS: StoreStatusDto = {
 };
 
 export const App: React.FC = () => {
+  const prevOfflineRef = useRef<boolean | null>(null);
   useEffect(() => {
     applyTextScale();
     const preventBrowserPrint = (event: KeyboardEvent) => {
@@ -59,11 +76,11 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', preventBrowserPrint, true);
   }, []);
   return (
-  <SessionGate>{props => <Workspace key={JSON.stringify([props.session.account, props.session.nonce, props.session.offline])} {...props}/>}</SessionGate>
+  <SessionGate>{props => <Workspace key={JSON.stringify([props.session.account, props.session.nonce, props.session.offline])} prevOfflineRef={prevOfflineRef} {...props}/>}</SessionGate>
 );
 };
 
-function Workspace({session, logout, refresh}: SignedIn) {
+function Workspace({session, logout, refresh, prevOfflineRef}: SignedIn & { prevOfflineRef: React.MutableRefObject<boolean | null> }) {
   const can = useCan();
   const [accountsModal, setAccountsModal] = useState<'accounts' | 'conflicts' | null>(null);
   const allowed: Record<PosTab,boolean> = {
@@ -92,8 +109,15 @@ function Workspace({session, logout, refresh}: SignedIn) {
   const cashierName = session.account!.username;
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+  const viewFocusRef = useRef<HTMLDivElement | null>(null);
+  const modalOpenRef = useRef(false);
   const noticeIdRef = useRef(0);
   const historyFocus = useRef<HTMLElement | null>(null);
+  const [focusAnnouncement, setFocusAnnouncement] = useState('');
+
+  const isOffline = Boolean(session.offline || storeStatus?.lastSyncError);
+  modalOpenRef.current = historyOpen || exchangeOpen;
 
   const notify = useCallback((text: string, isError = false) => {
     noticeIdRef.current += 1;
@@ -134,6 +158,55 @@ function Workspace({session, logout, refresh}: SignedIn) {
     void refreshStoreStatus();
     void refreshOverdue();
   }, [refreshStoreStatus, refreshOverdue]);
+
+  useEffect(() => {
+    const prev = prevOfflineRef.current;
+    if (prev === true && !isOffline) {
+      notify('Conexión restablecida con el servidor Master.', false);
+    }
+    prevOfflineRef.current = isOffline;
+  }, [isOffline, notify, prevOfflineRef]);
+
+  const handleJumpToPrimaryControl = useCallback(
+    (event?: React.MouseEvent<HTMLElement>) => {
+      event?.preventDefault();
+      const selector = PRIMARY_CONTROL_SELECTORS[activeTab];
+      if (!selector) {
+        if (activeTab === 'ventas' && searchInputRef.current) {
+          searchInputRef.current.focus();
+          searchInputRef.current.select();
+          return;
+        }
+        mainRef.current?.focus();
+        return;
+      }
+      const target = selector
+        .split(',')
+        .map((part) => mainRef.current?.querySelector<HTMLElement>(part.trim()))
+        .find((el): el is HTMLElement => Boolean(el));
+      if (target) {
+        target.focus();
+        if (
+          target instanceof HTMLInputElement &&
+          (target.type === 'text' || target.type === 'search')
+        ) {
+          target.select();
+        }
+      }
+    },
+    [activeTab],
+  );
+
+  useEffect(() => {
+    const label = VIEW_FOCUS_LABELS[activeTab];
+    if (!label || modalOpenRef.current) return;
+    const timer = setTimeout(() => {
+      if (modalOpenRef.current) return;
+      viewFocusRef.current?.focus();
+      setFocusAnnouncement(label);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [activeTab]);
 
   const handleAddProduct = useCallback(
     (product: ProductStockDto, qty = 1) => {
@@ -255,6 +328,13 @@ function Workspace({session, logout, refresh}: SignedIn) {
   }
   return (
     <div className="pos-shell">
+      <a
+        className="skip-link"
+        href="#pos-main-content"
+        onClick={handleJumpToPrimaryControl}
+      >
+        Saltar al control principal
+      </a>
       <header className="pos-topbar">
         <div className="pos-brand">
           <h1>Boutique PDV</h1>
@@ -265,6 +345,12 @@ function Workspace({session, logout, refresh}: SignedIn) {
         <div className="pos-status-strip">
           <span>{storeStatus.storeName}</span>
           <span>Cajero: {cashierName}</span>
+          <span
+            className={isOffline ? 'status-pill status-offline' : 'status-pill status-online'}
+            data-testid="network-status-pill"
+          >
+            {isOffline ? 'Sin conexión · Solo local' : 'En línea'}
+          </span>
           <span>Por enviar: {storeStatus.syncPendingCount}</span>
           {session.conflicts > 0 && (
             can('admin') ? (
@@ -285,6 +371,30 @@ function Workspace({session, logout, refresh}: SignedIn) {
           }}>Salir / cambiar</button>
         </div>
       </header>
+
+      {isOffline && (
+        <div
+          className="offline-capabilities-banner"
+          role="status"
+          data-testid="offline-capabilities-banner"
+        >
+          <div className="offline-cap-grid">
+            <div className="offline-cap-card">
+              <span className="offline-cap-badge is-local">Local disponible</span>
+              <span>Venta (F1), Apartados (F2), Inventario CSV (F4)</span>
+            </div>
+            <div className="offline-cap-card">
+              <span className="offline-cap-badge is-offline">Requiere servidor</span>
+              <span>Reportes consolidados, Sincronización entre cajas</span>
+            </div>
+          </div>
+          {storeStatus?.lastSyncAt && (
+            <span className="muted-note">
+              Última sincronización: {new Date(storeStatus.lastSyncAt).toLocaleString('es-MX')}
+            </span>
+          )}
+        </div>
+      )}
 
       <nav className="pos-nav" aria-label="Navegación principal">
         {navigation.map(item => (
@@ -318,7 +428,41 @@ function Workspace({session, logout, refresh}: SignedIn) {
         </div>
       )}
 
-      <main className="pos-main" inert={historyOpen || exchangeOpen ? true : undefined}>
+      <main
+        className="pos-main"
+        id="pos-main-content"
+        tabIndex={-1}
+        ref={mainRef}
+        inert={historyOpen || exchangeOpen ? true : undefined}
+      >
+        <div className="sr-only" aria-live="polite" role="status">
+          {focusAnnouncement}
+        </div>
+        {VIEW_FOCUS_LABELS[activeTab] && (
+          <div className="view-focus-bar">
+            <div
+              className="view-focus-heading"
+              tabIndex={-1}
+              ref={viewFocusRef}
+              data-testid="view-focus-heading"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleJumpToPrimaryControl();
+                }
+              }}
+            >
+              {VIEW_FOCUS_LABELS[activeTab]}
+            </div>
+            <button
+              type="button"
+              className="btn-link view-jump-btn"
+              onClick={handleJumpToPrimaryControl}
+            >
+              Ir al control principal
+            </button>
+          </div>
+        )}
         {notice && (
           <div
             className={`notice-banner ${notice.isError ? 'notice-error' : 'notice-success'}`}
@@ -377,7 +521,12 @@ function Workspace({session, logout, refresh}: SignedIn) {
         )}
 
         {allowed.inventario && activeTab === 'inventario' && (
-          <InventoryView key={storeStatus.storeId} storeStatus={storeStatus} onNotify={notify} />
+          <InventoryView
+            key={storeStatus.storeId}
+            storeStatus={storeStatus}
+            onNotify={notify}
+            isOffline={isOffline}
+          />
         )}
 
         {allowed.corte && activeTab === 'corte' && (

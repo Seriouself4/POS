@@ -344,9 +344,9 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
   }
 
   return (
-    <div className="grid-2" style={{ alignItems: 'start' }}>
+    <div className="config-layout-grid">
       {/* Store Status & Sync */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div className="config-col">
         <div className="panel">
           <div className="panel-header">
             <h2>Estado de Sucursal y Sincronización ({actions.F6})</h2>
@@ -360,7 +360,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
             </button>}
           </div>
 
-          <div className="grid-2">
+          <div className="config-fields-grid">
             <div className="kpi-card">
               <div className="kpi-label">Sucursal</div>
               <div className="kpi-value" style={{ fontSize: 'calc(15px * var(--pos-text-scale, 1))' }}>
@@ -419,7 +419,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
       </div>
 
       {/* Right Column: Sync, Credentials, Supervisor PIN & Printer */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div className="config-col">
         {canConfig && <><div className="panel">
           <div className="panel-header">
             <h2>Credenciales y Servidor Sync</h2>
@@ -608,7 +608,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               />
             </div>
 
-            <div className="grid-3">
+            <div className="config-fields-grid">
               <div className="field">
                 <label htmlFor="cfg-label-width-dots">Ancho (200–832 puntos)</label>
                 <NumericInput
@@ -638,7 +638,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               </div>
             </div>
 
-            <div className="grid-2">
+            <div className="config-fields-grid">
               <div className="field">
                 <label htmlFor="cfg-label-x-offset">
                   Desplazamiento X (-100–100 puntos)
@@ -663,7 +663,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               </div>
             </div>
 
-            <div className="grid-2">
+            <div className="config-fields-grid">
               <div className="field">
                 <label htmlFor="cfg-label-rotation">Rotación</label>
                 <select

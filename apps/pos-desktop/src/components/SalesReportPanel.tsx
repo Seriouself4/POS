@@ -19,6 +19,8 @@ interface SalesReportPanelProps {
   storeStatus: StoreStatusDto;
   stores: StoreDto[];
   onNotify: (msg: string, isError?: boolean) => void;
+  isOffline?: boolean;
+  onOpenInventorySummary?: () => void;
 }
 
 const MONTH_NAMES = [
@@ -118,6 +120,8 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
   storeStatus,
   stores,
   onNotify,
+  isOffline,
+  onOpenInventorySummary,
 }) => {
   const can = useCan();
   const multiStore = can('reports');
@@ -156,6 +160,7 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
 
   const [includeApprox, setIncludeApprox] = useState(true);
   const [metric, setMetric] = useState<'salesCount' | 'revenueCents' | 'unitsSold'>('salesCount');
+  const [compactView, setCompactView] = useState(false);
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
 
@@ -254,6 +259,14 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
       : storeOptions.find((s) => s.id === storeId)?.name ?? storeId;
 
   const activeGroupBy = report?.groupBy ?? groupBy;
+  const showOfflineCapabilities =
+    Boolean(isOffline) || Boolean(report?.offlineFallback) || Boolean(error);
+  const consolidatedStatus =
+    isOffline || Boolean(error)
+      ? { label: 'Requiere conexión', tone: 'is-offline' }
+      : report?.offlineFallback
+        ? { label: 'Datos locales', tone: 'is-local' }
+        : { label: 'Disponible en red', tone: 'is-online' };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -264,10 +277,52 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
         </div>
       )}
 
+      {showOfflineCapabilities && (
+        <div
+          className="offline-cap-grid"
+          data-testid="report-offline-capabilities"
+        >
+          <div className="offline-cap-card">
+            <div className="offline-cap-head">
+              <strong>Inventario CSV</strong>
+              <span className="offline-cap-badge is-local">
+                Disponible local
+              </span>
+            </div>
+            {onOpenInventorySummary && (
+              <button
+                type="button"
+                className="btn"
+                onClick={onOpenInventorySummary}
+              >
+                Ir a Conteo / Resumen
+              </button>
+            )}
+          </div>
+          <div className="offline-cap-card">
+            <div className="offline-cap-head">
+              <strong>Reportes consolidados / Ventas CSV</strong>
+              <span className={`offline-cap-badge ${consolidatedStatus.tone}`}>
+                {consolidatedStatus.label}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="panel">
         <div className="panel-header">
           <h2>Ventas / Reportes</h2>
           <div className="row">
+            <button
+              type="button"
+              className={`btn ${compactView ? 'btn-primary' : ''}`}
+              data-testid="report-compact-toggle"
+              aria-pressed={compactView}
+              onClick={() => setCompactView((prev) => !prev)}
+            >
+              {compactView ? 'Vista completa' : 'Vista compacta'}
+            </button>
             <button
               type="button"
               className="btn"
@@ -448,8 +503,11 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
           onIncludeApproxChange={setIncludeApprox}
           metric={metric}
           onMetricChange={setMetric}
+          compactMode={compactView}
         />
+        <div className={compactView ? 'report-breakdown is-compact' : 'report-breakdown'}>
         {activeGroupBy === 'by_sale' ? <IndividualSales report={report} /> :
+        <>
         <div className="pos-table-wrap">
           <table className="pos-table">
             <thead>
@@ -554,7 +612,54 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
               )}
             </tbody>
           </table>
-        </div>}
+        </div>
+        <div className="report-compact-cards" data-testid="report-compact-cards">
+          {!report || report.rows.length === 0 ? (
+            <div className="report-compact-empty">
+              Sin ventas netas registradas en el periodo seleccionado.
+            </div>
+          ) : (
+            report.rows.map((row) => (
+              <article key={row.groupKey} className="report-compact-card">
+                <div className="report-compact-card-head">
+                  <strong className="report-compact-card-title">
+                    {`${activeGroupBy === 'category' ? 'Categoría' : 'Producto'}: ${
+                      activeGroupBy === 'category'
+                        ? row.category || row.label
+                        : row.productName || row.label
+                    }`}
+                  </strong>
+                  <span className="report-compact-card-revenue">
+                    {formatCents(row.netRevenueCents)}
+                  </span>
+                </div>
+                <div className="report-compact-card-meta">
+                  {activeGroupBy !== 'category' && (
+                    <span>Categoría: {row.category || '-'}</span>
+                  )}
+                  {(activeGroupBy === 'product_color' ||
+                    activeGroupBy === 'product_color_size' ||
+                    activeGroupBy === 'sku_detail') && (
+                    <span>Color: {row.color || '-'}</span>
+                  )}
+                  {(activeGroupBy === 'product_color_size' ||
+                    activeGroupBy === 'sku_detail') && (
+                    <span>Talla: {row.size || '-'}</span>
+                  )}
+                  {activeGroupBy === 'sku_detail' && (
+                    <>
+                      <span>Código: {row.barcode || '-'}</span>
+                      <span>SKU: {row.sku || '-'}</span>
+                    </>
+                  )}
+                  <span>Piezas netas: {row.netQty}</span>
+                </div>
+              </article>
+            ))
+          )}
+        </div>
+        </>}
+        </div>
         </>}
       </div>
     </div>
@@ -593,6 +698,7 @@ function IndividualSales({ report }: { report: SalesReportResponseDto }) {
     </p>}
     {report.missingTimestampCount > 0 && <p>Sin hora registrada ({report.missingTimestampCount})</p>}
     {!rows.length ? <p role="status">Sin ventas ni ajustes en el periodo seleccionado.</p> :
+      <>
       <div className="pos-table-wrap" tabIndex={0} role="region" aria-label="Ventas y ajustes">
         <table className="pos-table">
           <thead><tr>
@@ -615,6 +721,30 @@ function IndividualSales({ report }: { report: SalesReportResponseDto }) {
             </tr>
           )}</tbody>
         </table>
-      </div>}
+      </div>
+      <div className="report-compact-cards" data-testid="report-compact-cards">
+        {rows.slice(start, start + PAGE_SIZE).map(row => (
+          <article key={row.txId} className="report-compact-card">
+            <div className="report-compact-card-head">
+              <strong className="report-compact-card-title">
+                Folio: {row.folio || 'Sin folio'} · {row.storeName}
+              </strong>
+              <span className="report-compact-card-revenue">
+                {formatCents(row.netRevenueCents)}
+              </span>
+            </div>
+            <div className="report-compact-card-meta">
+              <span>Tipo: {sources[row.sourceType]}</span>
+              <span>ID: {row.txId}</span>
+              <span>
+                Hora local: {row.occurredAtLocal ? row.occurredAtLocal.replace('T', ' ') : 'Sin hora registrada'}
+                {row.timestampPrecision === 'archive_approx' ? ' · Aprox.' : ''}
+              </span>
+              <span>Piezas netas: {row.netQty}</span>
+            </div>
+          </article>
+        ))}
+      </div>
+      </>}
   </section>;
 }

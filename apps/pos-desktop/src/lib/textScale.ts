@@ -12,6 +12,7 @@ export function getTextScale(): number {
 
 export function applyTextScale(scale = getTextScale()) {
   document.documentElement.style.setProperty('--pos-text-scale', String(scale / 100));
+  document.documentElement.dataset.textScaleHigh = scale >= 130 ? 'true' : 'false';
 }
 
 export function setTextScale(scale: number) {
