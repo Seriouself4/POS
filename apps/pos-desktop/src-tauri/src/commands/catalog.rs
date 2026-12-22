@@ -210,7 +210,9 @@ pub fn find_product_by_barcode(
 
     let exact_sql = format!(
         "{PRODUCT_STOCK_SELECT}
-         WHERE p.is_active = 1 AND p.barcode = ?2
+         WHERE p.is_active = 1 AND p.id = COALESCE(
+              (SELECT product_id FROM legacy_scan_aliases WHERE barcode = ?2),
+              (SELECT id FROM products WHERE barcode = ?2))
          LIMIT 1"
     );
     if let Some(found) = conn
@@ -229,9 +231,12 @@ pub fn find_product_by_barcode(
         let fallback_sql = format!(
             "{PRODUCT_STOCK_SELECT}
              WHERE p.is_active = 1
-               AND p.barcode GLOB '[0-9]*'
-               AND NOT p.barcode GLOB '*[^0-9]*'
-               AND LTRIM(p.barcode, '0') = ?2
+               AND p.id IN (
+                 SELECT id FROM products WHERE barcode GLOB '[0-9]*'
+                  AND barcode NOT GLOB '*[^0-9]*' AND LTRIM(barcode, '0') = ?2
+                  AND barcode NOT IN (SELECT barcode FROM legacy_scan_aliases)
+                 UNION SELECT product_id FROM legacy_scan_aliases WHERE barcode GLOB '[0-9]*'
+                  AND barcode NOT GLOB '*[^0-9]*' AND LTRIM(barcode, '0') = ?2)
              LIMIT 2"
         );
         let mut stmt = conn.prepare(&fallback_sql).map_err(|e| e.to_string())?;

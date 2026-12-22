@@ -1,0 +1,23 @@
+# Catalog cleanup review
+
+Run the migrator's existing `inspect` command with all shops in one inspection, in a new private plan directory. Restore .fbk backups into temporary writable databases with the bundled Win32 gbak first. Never open original databases for writing.
+
+Inspection writes `cleanup-review.csv` alongside the ordinary import plan. Import barcode columns as **text** and prices as centavos. Each row identifies a shop and its original product. Compare target, target name, category, size, color, price and target shop stock. A repeated target stock value represents the same total and must only be counted once per shop and target.
+
+* Filter active to true and target_active to false for all proposed catalog removals. Review positive_stock first. Deactivation retains historical products and ticket snapshots.
+* A merge sums stock by shop. Local scan aliases resolve older codes in the exported SQLite databases. Conflicting variants stay separate with shop suffixes where necessary. Check the original barcode in each shop.
+* A blank category needs review. Accesorios has no subcategory. All other paths use the literal separator ` > `.
+* Unknown activity alone never proves inactivity. The cutoff is five calendar years before inspection. The legacy sources provide sale and inventory history. For size disagreements prefer Blanco, for matching descriptions prefer the higher price, and keep incompatible items separate for review. A lack of sales in 2026 alone never authorizes deactivation. Review actual stock against the recorded quantity. The independently calculated five-year cutoff still applies. A specific, rarer variant can retain the scan code while the generic price lookup stays on a separate reference for its own stock and layaways. Neither inventory history nor CHECADO_EN is treated as a price-change timestamp.
+* Cleanup skips accounts whose latest open ticket predates the inspection date by more than one calendar year. It imports and protects the remaining positive balances, including those with undated tickets. The cutoff applies to the whole account. Archived tickets remain intact. The ordinary plan's merge and write-off defaults do not apply in this mode.
+
+Reviewed merchandise decisions in `src/cleanup/reviewed.rs` run before conflict detection. Mom items share a price of $499 and group by size across washes. Store-specific exclusions keep their stock on an inactive historical reference. A proposed discontinuation tied to an open layaway stays available for review.
+
+Only after confirming the entire proposal, copy the exact review file to `cleanup-approved.csv` in that plan directory. For explicitly confirmed catalog removals only, set decision to `DEACTIVATE` and target_active to `false` in the approval copy for every active row sharing that source barcode or destination. This preserves inventory, linked layaways and ticket records. The loader recomputes the review and rejects other changes, missing rows and partial removals. If a decision needs changing, revise the rules or the private input fixture and inspect again in a fresh directory. Without the approval file, `apply` uses the ordinary migration plan, including its own layaway defaults. Use a fresh output directory for a disposable SQLite preview. Existing exports at the same paths are replaced.
+
+To verify the desktop scanner function, set POS_SAMPLE_DB to an exported SQLite file and POS_SAMPLE_CODES to a UTF-8 file containing one barcode per line. Run `cargo test -p pos-desktop --lib audit_sample_scans -- --ignored --nocapture` for each shop. An empty result means no unique active match.
+
+## Windows and Linux catalog cleanup
+
+Both Windows migration launchers pass `apply --catalog-cleanup`. Map master to Blanco, store2 to Gómez Palacio and store3 to Carranza. Use `tools/linux-pos apply --session NAME --catalog-cleanup` for the same behavior. This validates the current cleanup review against the snapshot. A separately supplied approval must still match exactly. Reinspect in a fresh directory if an older approval is rejected. Ordinary CLI apply without a cleanup option or approval still uses the ordinary merge and layaway files.
+
+The 105 v5 deactivations (38 source codes) appear as `v5 deactivation` in the new review. They retain inventory, tickets and layaway references. A change of source identity in a group prevents automatic v5 removal of that group. The file `src/cleanup/v5.txt` contains sorted UUIDv5 identifiers with URL namespace, one per confirmed DEACTIVATE row, computed from the exact UTF-8 store, barcode, name and department joined with NUL bytes. Never commit the private source CSV. Review differences by source identity, since the generated target can change.

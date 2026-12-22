@@ -521,9 +521,9 @@ try {
     $kitRoot = Get-ProductionKitRoot
 
     $fdbSources = @{
-        master = Resolve-StoreFdb -StoreKey "master" -StoreLabel "Tienda 1 (master)" -ExplicitPath $MasterFdb -KitRoot $kitRoot
-        store2 = Resolve-StoreFdb -StoreKey "store2" -StoreLabel "Tienda 2 (store2)" -ExplicitPath $Store2Fdb -KitRoot $kitRoot
-        store3 = Resolve-StoreFdb -StoreKey "store3" -StoreLabel "Tienda 3 (store3)" -ExplicitPath $Store3Fdb -KitRoot $kitRoot
+        master = Resolve-StoreFdb -StoreKey "master" -StoreLabel "Blanco (master)" -ExplicitPath $MasterFdb -KitRoot $kitRoot
+        store2 = Resolve-StoreFdb -StoreKey "store2" -StoreLabel "Gomez Palacio (store2)" -ExplicitPath $Store2Fdb -KitRoot $kitRoot
+        store3 = Resolve-StoreFdb -StoreKey "store3" -StoreLabel "Carranza (store3)" -ExplicitPath $Store3Fdb -KitRoot $kitRoot
     }
 
     $rawPaths = @{}
@@ -560,8 +560,8 @@ try {
 
     Write-Host ""
     Write-Host "Revise los CSV generados en '$planDir':" -ForegroundColor Yellow
-    Write-Host "  - product-merges.csv"
-    Write-Host "  - layaway-review.csv (deje IMPORT o cambie a WRITE_OFF antes de aplicar)"
+    Write-Host "  cleanup-review.csv: limpieza de catalogo y bajas v5. Se conservan existencias e historial."
+    Write-Host "  Se omiten cuentas cuyo ultimo ticket abierto supera un anio. No se usan las acciones de layaway-review.csv ni product-merges.csv."
 
     $doApply = $Apply.IsPresent
     if (-not $doApply) {
@@ -597,7 +597,7 @@ try {
 
     Write-Host ""
     Write-Host "Ejecutando fdb-migrator apply hacia PostgreSQL y SQLite..." -ForegroundColor Cyan
-    & $migratorExe apply `
+    & $migratorExe apply --catalog-cleanup `
         --plan "$planDir" `
         --postgres-url "$PostgresUrl" `
         --server-url "$ServerUrl" `

@@ -19,6 +19,9 @@ pub mod sqlite {
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(SQLITE_INITIAL_MIGRATION)?;
         conn.execute_batch(include_str!("../migrations/sqlite/0002_accounts.sql"))?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS legacy_scan_aliases (
+            barcode TEXT PRIMARY KEY, product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE
+        );")?;
         let mut stmt = conn.prepare("PRAGMA table_info(sync_outbox)")?;
         let existing_cols: std::collections::HashSet<String> = stmt
             .query_map([], |row| row.get::<_, String>(1))?

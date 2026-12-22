@@ -13,8 +13,8 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::dedup::{
-    deduplicate_products, read_product_merges_csv, write_product_merges_csv,
-    DedupOutput, MergeAction, StoreProductRecord,
+    deduplicate_products, read_product_merges_csv, write_product_merges_csv, DedupOutput,
+    MergeAction, StoreProductRecord,
 };
 use crate::epoch::EpochSignals;
 use crate::firebird::{extract_store, StoreExtract};
@@ -158,7 +158,11 @@ pub fn inspect_stores(stores: &[(String, PathBuf)], out_dir: &Path) -> Result<In
         extracts.push(extract);
     }
 
-    crate::outcomes::validate(extracts.iter().map(|s| (s.store_code.as_str(), s.products.as_slice())))?;
+    crate::outcomes::validate(
+        extracts
+            .iter()
+            .map(|s| (s.store_code.as_str(), s.products.as_slice())),
+    )?;
     let dedup: DedupOutput = deduplicate_products(&all_products, None, now);
     let layaway_out: LayawayReconcileOutput = reconcile_layaways(&all_accounts, now, None);
 
@@ -185,9 +189,19 @@ pub fn inspect_stores(stores: &[(String, PathBuf)], out_dir: &Path) -> Result<In
         stores: extracts,
     };
 
+    fs::write(
+        out_dir.join("cleanup-review.csv"),
+        crate::cleanup::propose(&snapshot)?.1,
+    )?;
     crate::outcomes::write(out_dir, &crate::outcomes::reconcile(&all_products, &dedup)?)?;
-    write_product_merges_csv(&out_dir.join("product-merges.csv"), &dedup.merge_manifest_rows)?;
-    write_layaway_review_csv(&out_dir.join("layaway-review.csv"), &layaway_out.review_rows)?;
+    write_product_merges_csv(
+        &out_dir.join("product-merges.csv"),
+        &dedup.merge_manifest_rows,
+    )?;
+    write_layaway_review_csv(
+        &out_dir.join("layaway-review.csv"),
+        &layaway_out.review_rows,
+    )?;
 
     let summary_json = serde_json::to_string_pretty(&audit_summary)?;
     fs::write(out_dir.join("audit-summary.json"), summary_json)?;
@@ -385,6 +399,7 @@ struct CashMovementRow {
 }
 
 struct MigrationBundle {
+    cleaned: bool,
     outcomes: Vec<crate::outcomes::Outcome>,
     stores: Vec<StoreRow>,
     departments: Vec<DepartmentRow>,
@@ -422,6 +437,7 @@ fn normalize_movement_type(raw: &str) -> String {
 
 fn build_migration_bundle(
     snapshot: &PlanSnapshot,
+    cleanup: Option<DedupOutput>,
     product_overrides: Option<&HashMap<String, MergeAction>>,
     layaway_overrides: Option<&HashMap<(String, i64), LayawayAction>>,
 ) -> Result<MigrationBundle> {
@@ -458,19 +474,54 @@ fn build_migration_bundle(
         .iter()
         .flat_map(|s| s.products.iter().cloned())
         .collect();
-    crate::outcomes::validate(snapshot.stores.iter().map(|s| (s.store_code.as_str(), s.products.as_slice())))?;
-    let dedup = deduplicate_products(&all_products, product_overrides, now);
+    crate::outcomes::validate(
+        snapshot
+            .stores
+            .iter()
+            .map(|s| (s.store_code.as_str(), s.products.as_slice())),
+    )?;
+    let cleaned = cleanup.is_some();
+    let dedup =
+        cleanup.unwrap_or_else(|| deduplicate_products(&all_products, product_overrides, now));
     let outcomes = crate::outcomes::reconcile(&all_products, &dedup)?;
-    let source_ids: HashMap<_,_> = outcomes.iter().map(|row|
-        ((row.store.as_str(), row.source_barcode.trim()), row.product_id)
-    ).collect();
+    let source_ids: HashMap<_, _> = outcomes
+        .iter()
+        .map(|row| {
+            (
+                (row.store.as_str(), row.source_barcode.trim()),
+                row.product_id,
+            )
+        })
+        .collect();
 
     let all_accounts: Vec<LegacyLayawayAccount> = snapshot
         .stores
         .iter()
         .flat_map(|s| s.layaway_accounts.iter().cloned())
         .collect();
-    let layaway_out = reconcile_layaways(&all_accounts, now, layaway_overrides);
+    // Match the catalog protection cutoff. WriteOff skips the entire account,
+    // including clients, line items and payments. Archived tickets load separately.
+    let imports: HashMap<_, _> = all_accounts
+        .iter()
+        .map(|a| {
+            let last = a.open_credit_tickets.iter().map(|t| t.sold_at).max();
+            let action = if crate::cleanup::expired_layaway(last, now) {
+                LayawayAction::WriteOff
+            } else {
+                LayawayAction::Import
+            };
+            ((a.store_code.clone(), a.legacy_client_id), action)
+        })
+        .collect();
+    let layaway_out = reconcile_layaways(
+        &all_accounts,
+        now,
+        if cleaned {
+            Some(&imports)
+        } else {
+            layaway_overrides
+        },
+    );
 
     // Departments (deduplicated case-insensitively on name to respect UNIQUE(name))
     let mut dept_by_norm: BTreeMap<String, DepartmentRow> = BTreeMap::new();
@@ -491,7 +542,7 @@ fn build_migration_bundle(
         dept_id_by_raw_name.insert(trimmed.to_string(), row.id);
     };
 
-    for s in &snapshot.stores {
+    for s in snapshot.stores.iter().filter(|_| !cleaned) {
         for d in &s.departments {
             register_dept(&d.name, &mut dept_by_norm, &mut dept_id_by_raw_name);
         }
@@ -577,50 +628,48 @@ fn build_migration_bundle(
 
     // Helper closure to resolve or create stub inactive product for deleted historical barcodes
     let mut stub_products_created = 0usize;
-    let mut resolve_or_stub_product = |shop: &str, raw_barcode: &str,
-                                       fallback_name: &str,
-                                       unit_price_cents: i64|
-     -> Uuid {
-        let barcode = if raw_barcode.trim().is_empty() {
-            "UNKNOWN".to_string()
-        } else {
-            raw_barcode.trim().to_string()
+    let mut resolve_or_stub_product =
+        |shop: &str, raw_barcode: &str, fallback_name: &str, unit_price_cents: i64| -> Uuid {
+            let barcode = if raw_barcode.trim().is_empty() {
+                "UNKNOWN".to_string()
+            } else {
+                raw_barcode.trim().to_string()
+            };
+            if let Some(&id) = source_ids.get(&(shop, barcode.as_str())) {
+                return id;
+            }
+            if let Some(&id) = barcode_to_product_id.get(&barcode) {
+                return id;
+            }
+            let id = deterministic_uuid("product", &barcode);
+            let name = if fallback_name.trim().is_empty() {
+                barcode.clone()
+            } else {
+                fallback_name.trim().to_string()
+            };
+            products.push(ProductRow {
+                id,
+                barcode: barcode.clone(),
+                name,
+                size: None,
+                color: None,
+                department_id: None,
+                cost_cents: 0,
+                price_cents: unit_price_cents,
+                wholesale_cents: 0,
+                wholesale_min_qty: 1,
+                tracks_inventory: false,
+                min_stock: 0,
+                price_updated_at: now,
+                price_updated_by_store_id: master_store_id,
+                is_active: false,
+                created_at: now,
+                updated_at: now,
+            });
+            barcode_to_product_id.insert(barcode, id);
+            stub_products_created += 1;
+            id
         };
-        if let Some(&id) = source_ids.get(&(shop, barcode.as_str())) {
-            return id;
-        }
-        if let Some(&id) = barcode_to_product_id.get(&barcode) {
-            return id;
-        }
-        let id = deterministic_uuid("product", &barcode);
-        let name = if fallback_name.trim().is_empty() {
-            barcode.clone()
-        } else {
-            fallback_name.trim().to_string()
-        };
-        products.push(ProductRow {
-            id,
-            barcode: barcode.clone(),
-            name,
-            size: None,
-            color: None,
-            department_id: None,
-            cost_cents: 0,
-            price_cents: unit_price_cents,
-            wholesale_cents: 0,
-            wholesale_min_qty: 1,
-            tracks_inventory: false,
-            min_stock: 0,
-            price_updated_at: now,
-            price_updated_by_store_id: master_store_id,
-            is_active: false,
-            created_at: now,
-            updated_at: now,
-        });
-        barcode_to_product_id.insert(barcode, id);
-        stub_products_created += 1;
-        id
-    };
 
     // Layaways (only IMPORT actions)
     let mut clients = Vec::new();
@@ -854,6 +903,7 @@ fn build_migration_bundle(
     }
 
     Ok(MigrationBundle {
+        cleaned,
         outcomes,
         stores,
         departments,
@@ -1210,13 +1260,7 @@ fn export_store_sqlite(
              VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
         )?;
         for s in &bundle.stores {
-            stmt.execute(params![
-                s.id.to_string(),
-                s.code,
-                s.name,
-                s.role,
-                now_str,
-            ])?;
+            stmt.execute(params![s.id.to_string(), s.code, s.name, s.role, now_str,])?;
         }
     }
 
@@ -1226,11 +1270,7 @@ fn export_store_sqlite(
              VALUES (?1, ?2, ?3, NULL)",
         )?;
         for d in &bundle.departments {
-            stmt.execute(params![
-                d.id.to_string(),
-                d.name,
-                d.updated_at.to_rfc3339(),
-            ])?;
+            stmt.execute(params![d.id.to_string(), d.name, d.updated_at.to_rfc3339(),])?;
         }
     }
 
@@ -1262,6 +1302,27 @@ fn export_store_sqlite(
                 p.size,
                 p.color,
             ])?;
+        }
+    }
+
+    if bundle.cleaned {
+        // Splits are local to the shop. Merged barcodes work at every shop.
+        let codes: HashSet<_> = bundle.products.iter().map(|p| p.barcode.as_str()).collect();
+        let mut alias = tx.prepare(
+            "INSERT OR IGNORE INTO legacy_scan_aliases (barcode,product_id) VALUES (?1,?2)",
+        )?;
+        for row in &bundle.outcomes {
+            // Generic price lookups retain source history without shadowing the shared scan.
+            if row.target_barcode
+                == crate::cleanup::lookup_reference(&row.source_barcode, &row.store)
+            {
+                continue;
+            }
+            if row.source_barcode != row.target_barcode
+                && (row.store == target_store.code || !codes.contains(row.source_barcode.as_str()))
+            {
+                alias.execute(params![row.source_barcode, row.product_id.to_string()])?;
+            }
         }
     }
 
@@ -1558,7 +1619,10 @@ fn export_store_sqlite(
     let store_id_str = target_store_id.to_string();
     let app_settings = [
         ("active_store_id", serde_json::to_string(&store_id_str)?),
-        ("active_store_name", serde_json::to_string(&target_store.name)?),
+        (
+            "active_store_name",
+            serde_json::to_string(&target_store.name)?,
+        ),
         ("store_role", serde_json::to_string(&target_store.role)?),
         ("server_url", serde_json::to_string(server_url)?),
         ("sync_token", serde_json::to_string(sync_token)?),
@@ -1577,7 +1641,10 @@ fn export_store_sqlite(
     Ok(())
 }
 
-fn load_snapshot_and_bundle(plan_dir: &Path) -> Result<(PlanSnapshot, MigrationBundle)> {
+fn load_snapshot_and_bundle(
+    plan_dir: &Path,
+    catalog_cleanup: bool,
+) -> Result<(PlanSnapshot, MigrationBundle)> {
     let snapshot_path = plan_dir.join("plan-snapshot.json");
     let raw_snapshot = fs::read_to_string(&snapshot_path)
         .with_context(|| format!("reading {}", snapshot_path.display()))?;
@@ -1598,8 +1665,21 @@ fn load_snapshot_and_bundle(plan_dir: &Path) -> Result<(PlanSnapshot, MigrationB
         None
     };
 
+    let approved = plan_dir.join("cleanup-approved.csv");
+    let cleanup = if approved.exists() {
+        Some(crate::cleanup::approved(&snapshot, &fs::read(approved)?)?)
+    } else if catalog_cleanup {
+        let (catalog, review) = crate::cleanup::propose(&snapshot)?;
+        if fs::read(plan_dir.join("cleanup-review.csv"))? != review {
+            bail!("cleanup-review.csv changed or is stale; inspect again before applying");
+        }
+        Some(catalog)
+    } else {
+        None
+    };
     let bundle = build_migration_bundle(
         &snapshot,
+        cleanup,
         product_overrides.as_ref(),
         layaway_overrides.as_ref(),
     )?;
@@ -1680,7 +1760,17 @@ pub async fn apply_plan(
     export_sqlite_dir: &Path,
     server_url: &str,
 ) -> Result<ApplyReport> {
-    let (snapshot, bundle) = load_snapshot_and_bundle(plan_dir)?;
+    apply_plan_with_cleanup(plan_dir, postgres_url, export_sqlite_dir, server_url, false).await
+}
+
+pub async fn apply_plan_with_cleanup(
+    plan_dir: &Path,
+    postgres_url: &str,
+    export_sqlite_dir: &Path,
+    server_url: &str,
+    catalog_cleanup: bool,
+) -> Result<ApplyReport> {
+    let (snapshot, bundle) = load_snapshot_and_bundle(plan_dir, catalog_cleanup)?;
 
     let pool = PgPoolOptions::new()
         .max_connections(4)
@@ -1700,11 +1790,16 @@ pub async fn apply_plan(
 }
 
 /// Applies a reviewed `inspect` plan directory to per-store SQLite databases only, skipping PostgreSQL.
-pub fn apply_plan_sqlite_only(
+pub fn apply_plan_sqlite_only(plan_dir: &Path, export_sqlite_dir: &Path) -> Result<ApplyReport> {
+    apply_plan_sqlite_only_with_cleanup(plan_dir, export_sqlite_dir, false)
+}
+
+pub fn apply_plan_sqlite_only_with_cleanup(
     plan_dir: &Path,
     export_sqlite_dir: &Path,
+    catalog_cleanup: bool,
 ) -> Result<ApplyReport> {
-    let (snapshot, bundle) = load_snapshot_and_bundle(plan_dir)?;
+    let (snapshot, bundle) = load_snapshot_and_bundle(plan_dir, catalog_cleanup)?;
     export_bundle_sqlite_dir(&bundle, snapshot.generated_at, export_sqlite_dir, "", None)
 }
 
@@ -1718,6 +1813,7 @@ mod tests {
         let now = Utc::now();
         let store_id = deterministic_uuid("store", "master");
         let bundle = MigrationBundle {
+            cleaned: false,
             outcomes: vec![],
             stores: vec![StoreRow {
                 id: store_id,

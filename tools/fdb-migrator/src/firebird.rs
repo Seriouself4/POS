@@ -486,16 +486,19 @@ fn extract_firebird_fdb(
     let paths = FirebirdPaths::from_env();
     let (_work_dir, db_path) = prepare_queryable_fdb(&paths, src)?;
 
+    // Pure v2 backups predate CLIENTESV2 and use CODIGO as the product PK.
+    let pure_v2 = query_rows(&paths, &db_path,
+        "SELECT RDB$RELATION_NAME AS REL FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'CLIENTESV2';")?.iter().all(|row| !row.contains_key("REL"));
     // 1. Epoch detection
     let epoch_rows = query_rows(
         &paths,
         &db_path,
-        "SELECT
+        if pure_v2 { "SELECT (SELECT MAX(CREADO_EN) FROM VENTATICKETS) AS OVERALL_MAX_SOLD_AT, (SELECT MAX(DTFECHA) FROM ABONOS) AS V2_MAX_ABONO_AT FROM RDB$DATABASE;" } else { "SELECT
             (SELECT MAX(CREADO_EN) FROM VENTATICKETS) AS OVERALL_MAX_SOLD_AT,
             (SELECT MAX(CREADO_EN) FROM VENTATICKETS WHERE CLIENTESV2_CREDITO_ID IS NOT NULL) AS V4V5_MAX_SOLD_AT,
             (SELECT MAX(DTFECHA) FROM ABONOS) AS V2_MAX_ABONO_AT,
             (SELECT MAX(PAGADO_EN) FROM ABONOS) AS V4V5_MAX_ABONO_AT
-         FROM RDB$DATABASE;",
+         FROM RDB$DATABASE;" },
     )?;
     let epoch_signals = epoch_rows
         .first()
@@ -536,14 +539,21 @@ fn extract_firebird_fdb(
     let last_sold_rows = query_rows(
         &paths,
         &db_path,
-        "SELECT REPLACE(REPLACE(COALESCE(a.PRODUCTO_CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS CODIGO,
+        if pure_v2 { "SELECT REPLACE(REPLACE(COALESCE(a.PRODUCTO_CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS CODIGO,
+                MAX(COALESCE(t.VENDIDO_EN, a.PAGADO_EN)) AS LAST_SOLD_AT
+         FROM VENTATICKETS_ARTICULOS a
+         INNER JOIN VENTATICKETS t ON t.ID = a.TICKET_ID
+         WHERE a.PRODUCTO_CODIGO IS NOT NULL
+           AND COALESCE(t.ESTA_CANCELADO, 'f') NOT IN ('t', 'T', '1', 's', 'S')
+           AND COALESCE(a.FUE_DEVUELTO, 'f') NOT IN ('t', 'T', '1', 's', 'S')
+         GROUP BY REPLACE(REPLACE(COALESCE(a.PRODUCTO_CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ');" } else { "SELECT REPLACE(REPLACE(COALESCE(a.PRODUCTO_CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS CODIGO,
                 MAX(COALESCE(t.VENDIDO_EN, a.PAGADO_EN, a.AGREGADO_EN)) AS LAST_SOLD_AT
          FROM VENTATICKETS_ARTICULOS a
          INNER JOIN VENTATICKETS t ON t.ID = a.TICKET_ID
          WHERE a.PRODUCTO_CODIGO IS NOT NULL
            AND COALESCE(t.ESTA_CANCELADO, 'f') NOT IN ('t', 'T', '1', 's', 'S')
            AND COALESCE(a.FUE_DEVUELTO, 'f') NOT IN ('t', 'T', '1', 's', 'S')
-         GROUP BY REPLACE(REPLACE(COALESCE(a.PRODUCTO_CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ');",
+         GROUP BY REPLACE(REPLACE(COALESCE(a.PRODUCTO_CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ');" },
     )?;
     let mut last_sold_by_barcode: HashMap<String, DateTime<Utc>> = HashMap::new();
     for r in &last_sold_rows {
@@ -612,12 +622,17 @@ fn extract_firebird_fdb(
     let prod_rows = query_rows(
         &paths,
         &db_path,
-        "SELECT ID,
+        if pure_v2 { "SELECT
+                REPLACE(REPLACE(COALESCE(CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS CODIGO,
+                REPLACE(REPLACE(COALESCE(DESCRIPCION, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS DESCRIPCION,
+                PCOSTO, PVENTA, MAYOREO, DEPT, DINVENTARIO, DINVMINIMO, CHECADO_EN, CASE WHEN DINVENTARIO IS NULL THEN 'f' ELSE 't' END AS USA_INVENTARIO
+         FROM PRODUCTOS
+         WHERE CODIGO IS NOT NULL;" } else { "SELECT ID,
                 REPLACE(REPLACE(COALESCE(CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS CODIGO,
                 REPLACE(REPLACE(COALESCE(DESCRIPCION, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS DESCRIPCION,
                 PCOSTO, PVENTA, MAYOREO, DEPT, DINVENTARIO, DINVMINIMO, CHECADO_EN, USA_INVENTARIO, ELIMINADO_EN
          FROM PRODUCTOS
-         WHERE CODIGO IS NOT NULL;",
+         WHERE CODIGO IS NOT NULL;" },
     )?;
     let mut products = Vec::with_capacity(prod_rows.len());
     for r in &prod_rows {
@@ -664,11 +679,11 @@ fn extract_firebird_fdb(
     }
 
     // 5. Client mapping + abonos + tickets
-    let v2_map_rows = query_rows(
+    let v2_map_rows = if pure_v2 { Vec::new() } else { query_rows(
         &paths,
         &db_path,
         "SELECT ID, OLD_CLIENTE_ID FROM CLIENTESV2 WHERE OLD_CLIENTE_ID IS NOT NULL;",
-    )?;
+    )? };
     let mut v2_to_old_client: HashMap<i64, i64> = HashMap::new();
     for r in &v2_map_rows {
         if let (Some(v2_id), Some(old_id)) = (row_i64(r, "ID"), row_i64(r, "OLD_CLIENTE_ID")) {
@@ -680,11 +695,15 @@ fn extract_firebird_fdb(
     let item_rows = query_rows(
         &paths,
         &db_path,
-        "SELECT TICKET_ID,
+        if pure_v2 { "SELECT TICKET_ID,
+                REPLACE(REPLACE(COALESCE(PRODUCTO_CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS PRODUCTO_CODIGO,
+                REPLACE(REPLACE(COALESCE(PRODUCTO_NOMBRE, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS PRODUCTO_NOMBRE,
+                CANTIDAD, PRECIO_USADO, PRECIO_USADO * CANTIDAD AS TOTAL_ARTICULO, PORCENTAJE_DESCUENTO, USA_MAYOREO, FUE_DEVUELTO
+         FROM VENTATICKETS_ARTICULOS;" } else { "SELECT TICKET_ID,
                 REPLACE(REPLACE(COALESCE(PRODUCTO_CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS PRODUCTO_CODIGO,
                 REPLACE(REPLACE(COALESCE(PRODUCTO_NOMBRE, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS PRODUCTO_NOMBRE,
                 CANTIDAD, PRECIO_USADO, PRECIO_FINAL, TOTAL_ARTICULO, PORCENTAJE_DESCUENTO, USA_MAYOREO, FUE_DEVUELTO
-         FROM VENTATICKETS_ARTICULOS;",
+         FROM VENTATICKETS_ARTICULOS;" },
     )?;
     let mut items_by_ticket: HashMap<i64, Vec<LegacySalesTicketItem>> = HashMap::new();
     for r in &item_rows {
@@ -725,14 +744,14 @@ fn extract_firebird_fdb(
     }
 
     // Mixed payments grouped by TICKET_ID
-    let pm_rows = query_rows(
+    let pm_rows = if pure_v2 { Vec::new() } else { query_rows(
         &paths,
         &db_path,
         "SELECT TICKET_ID, FORMA_DE_PAGO, MONTO,
                 REPLACE(REPLACE(COALESCE(REFERENCIA, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS REFERENCIA
          FROM PAGOS_MIXTOS
          WHERE TICKET_ID IS NOT NULL;",
-    )?;
+    )? };
     let mut pm_by_ticket: HashMap<i64, Vec<LegacyMixedPayment>> = HashMap::new();
     for r in &pm_rows {
         let Some(ticket_id) = row_i64(r, "TICKET_ID") else {
@@ -757,8 +776,8 @@ fn extract_firebird_fdb(
     let abono_rows = query_rows(
         &paths,
         &db_path,
-        "SELECT ID, CLIENTE_ID, CLIENTESV2_CREDITO_ID, DMONTO, DTFECHA, PAGADO_EN, FORMA_DE_PAGO, DEVUELTO_EN
-         FROM ABONOS;",
+        if pure_v2 { "SELECT ID, CLIENTE_ID, DMONTO, DTFECHA FROM ABONOS;" } else { "SELECT ID, CLIENTE_ID, CLIENTESV2_CREDITO_ID, DMONTO, DTFECHA, PAGADO_EN, FORMA_DE_PAGO, DEVUELTO_EN
+         FROM ABONOS;" },
     )?;
     let mut abonos_by_client: HashMap<i64, Vec<LegacyAbono>> = HashMap::new();
     for r in &abono_rows {
@@ -804,11 +823,15 @@ fn extract_firebird_fdb(
     let ticket_rows = query_rows(
         &paths,
         &db_path,
-        "SELECT ID, FOLIO, CREADO_EN, VENDIDO_EN, PAGADO_EN, SUBTOTAL, TOTAL, TOTAL_AHORRADO,
+        if pure_v2 { "SELECT ID, FOLIO, CREADO_EN, VENDIDO_EN, PAGADO_EN, SUBTOTAL, TOTAL,
+                ESTA_CANCELADO, FORMA_PAGO, PAGO_CON,
+                REPLACE(REPLACE(COALESCE(REFERENCIA, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS REFERENCIA,
+                CLIENTE_ID
+         FROM VENTATICKETS;" } else { "SELECT ID, FOLIO, CREADO_EN, VENDIDO_EN, PAGADO_EN, SUBTOTAL, TOTAL, TOTAL_AHORRADO,
                 ESTA_CANCELADO, FORMA_PAGO, PAGO_CON,
                 REPLACE(REPLACE(COALESCE(REFERENCIA, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS REFERENCIA,
                 CLIENTE_ID, CLIENTESV2_ID, CLIENTESV2_CREDITO_ID
-         FROM VENTATICKETS;",
+         FROM VENTATICKETS;" },
     )?;
     let mut open_credit_by_client: HashMap<i64, Vec<LegacyCreditTicket>> = HashMap::new();
     let mut sales_tickets = Vec::with_capacity(ticket_rows.len());

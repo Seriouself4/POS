@@ -630,14 +630,13 @@ try {
 
     Write-Host ""
     Write-Host "Archivos generados para revisión en '$planDir':" -ForegroundColor Yellow
-    Write-Host "  1. product-merges.csv  -> Revisión de catálogo normalizado / duplicados (CP1252 -> UTF-8 NFC)."
-    Write-Host "  2. layaway-review.csv  -> Apartados activos agrupados en <=60d, 61-365d y >365d."
-    Write-Host "                            Columna 'action': deje IMPORT o cambie a WRITE_OFF antes de -Apply."
+    Write-Host "  cleanup-review.csv: limpieza de catalogo y bajas v5. Se conservan existencias e historial."
+    Write-Host "  Se omiten cuentas cuyo ultimo ticket abierto supera un anio. No se usan las acciones de layaway-review.csv ni product-merges.csv."
 
     if ($Apply) {
         Write-Host ""
         Write-Host "Ejecutando fdb-migrator apply (--sqlite-only)..." -ForegroundColor Cyan
-        & $migratorExe apply --plan "$planDir" --sqlite-only --export-sqlite-dir "$dataDir"
+        & $migratorExe apply --catalog-cleanup --plan "$planDir" --sqlite-only --export-sqlite-dir "$dataDir"
         if ($LASTEXITCODE -ne 0) {
             throw "fdb-migrator apply falló con código de salida $LASTEXITCODE"
         }

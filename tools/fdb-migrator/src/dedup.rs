@@ -2034,3 +2034,7 @@ mod tests {
                 && r.notes == "No size token in name; kept separate for review"));
     }
 }
+
+pub(crate) fn combined(code:&str,group:&[&StoreProductRecord],winner:&StoreProductRecord,now:DateTime<Utc>)->CanonicalProduct {
+    build_canonical_entry(code.to_owned(),group,winner,now,None).0
+}

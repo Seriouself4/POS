@@ -449,26 +449,22 @@ async fn inspect_and_apply_creates_stubs_loads_postgres_and_exports_three_sqlite
     }
     write_product_merges_csv(&merges_csv, &merge_rows).unwrap();
 
-    // Prepare isolated PostgreSQL database `pos_migrator_test`
-    let admin_url = "postgres://postgres@127.0.0.1:55432/postgres";
+    let admin_url = std::env::var("TEST_DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres@127.0.0.1:55432/postgres".to_string());
     let admin_pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(admin_url)
+        .max_connections(1)
+        .connect(&admin_url)
         .await
-        .expect("connect to local postgres admin db on 55432");
-    sqlx::query("DROP DATABASE IF EXISTS pos_migrator_test WITH (FORCE)")
+        .expect("connect to test postgres cluster");
+    let db_name = format!("pos_migrator_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE {db_name}"))
         .execute(&admin_pool)
         .await
         .unwrap();
-    sqlx::query("CREATE DATABASE pos_migrator_test")
-        .execute(&admin_pool)
-        .await
-        .unwrap();
-    admin_pool.close().await;
-
-    let test_pg_url = "postgres://postgres@127.0.0.1:55432/pos_migrator_test";
+    let (base, _) = admin_url.rsplit_once('/').unwrap();
+    let test_pg_url = format!("{base}/{db_name}");
     let server_url = "https://master.tailnet.ts.net:8443";
-    let apply_res = apply_plan(&plan_dir, test_pg_url, &sqlite_dir, server_url)
+    let apply_res = apply_plan(&plan_dir, &test_pg_url, &sqlite_dir, server_url)
         .await
         .unwrap();
     assert_eq!(apply_res.stores_loaded, 3);
@@ -484,7 +480,7 @@ async fn inspect_and_apply_creates_stubs_loads_postgres_and_exports_three_sqlite
     // Verify PostgreSQL state
     let pg = PgPoolOptions::new()
         .max_connections(2)
-        .connect(test_pg_url)
+        .connect(&test_pg_url)
         .await
         .unwrap();
 
@@ -540,6 +536,11 @@ async fn inspect_and_apply_creates_stubs_loads_postgres_and_exports_three_sqlite
         .get("all_ro");
     assert!(corte_ro);
     pg.close().await;
+    sqlx::query(&format!("DROP DATABASE {db_name}"))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    admin_pool.close().await;
 
     // Verify all 3 SQLite DBs
     for (code, expected_inv_rows) in [("master", 2_i64), ("store2", 2_i64), ("store3", 1_i64)] {
@@ -878,7 +879,7 @@ fn reviewed_variant_stock_and_price_decrease_survive_restart() {
         ("009-L".into(),"34".into(),Some("azul marino".into()),41000,Some(0)),
         ("009-M".into(),"32".into(),Some("negro".into()),41000,Some(0)),
         ("009-N".into(),"32".into(),Some("azul marino".into()),41000,None),
-        ("8710328".into(),"32".into(),None,41000,Some(4)),
+        ("8710328".into(),"32".into(),Some("stone".into()),41000,Some(4)),
     ]);
     assert!(inspect_stores(&[("shop".into(),fixture.clone()),("shop".into(),fixture)], &plan).is_err());
 }
@@ -1120,4 +1121,52 @@ fn split_barcode_ticket_lookup_and_layaway_payoff_rules() {
     assert!(fresh_last.completed);
     assert!(fresh_last.deduct_stock);
     assert!(fresh_last.delete_client);
+}
+
+#[test]
+fn windows_cleanup_archives_reviewed_conflicts_and_rejects_stale_review() {
+    use fdb_migrator::loader::apply_plan_sqlite_only_with_cleanup;
+    let tmp = TempDir::new().unwrap();
+    let plan = tmp.path().join("plan");
+    let db = tmp.path().join("db");
+    let mut inputs = vec![];
+    for (rank, (code, name, department)) in [
+        ("master", "P Elefante", "- Sin Departamento -"),
+        ("store2", "Bleach 36", "CABALLERO BERMUDA"),
+        ("store3", "Bleach 36", "CABALLERO BERMUDA"),
+    ].into_iter().enumerate() {
+        let fixture = tmp.path().join(format!("{code}.json"));
+        let store = StoreExtract {
+            store_code: code.into(),
+            store_rank: rank,
+            store_name: code.into(),
+            epoch: SchemaEpoch::V2xActive,
+            epoch_signals: EpochSignals::default(),
+            departments: vec![],
+            products: vec![prod_rec(code, rank, "4582090", name, Some(department),
+                                    45000, 2, Some(Utc::now()))],
+            layaway_accounts: vec![],
+            sales_tickets: vec![],
+            cortes: vec![],
+            cash_movements: vec![],
+        };
+        write_json_fixture(&fixture, &store);
+        inputs.push((code.to_owned(), fixture));
+    }
+    inspect_stores(&inputs, &plan).unwrap();
+    let review = plan.join("cleanup-review.csv");
+    assert_eq!(fs::read_to_string(&review).unwrap().matches("v5 deactivation").count(), 3);
+    apply_plan_sqlite_only_with_cleanup(&plan, &db, true).unwrap();
+    for (code, _) in inputs {
+        let conn = Connection::open(db.join(format!("pos-{code}.db"))).unwrap();
+        let counts: (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), SUM(is_active) FROM products WHERE barcode LIKE '4582090%'",
+            [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(counts, (3, 0));
+        let qty: i64 = conn.query_row("SELECT SUM(quantity) FROM store_inventory", [],
+            |r| r.get(0)).unwrap();
+        assert_eq!(qty, 2);
+    }
+    fs::write(review, "stale").unwrap();
+    assert!(apply_plan_sqlite_only_with_cleanup(&plan, &db, true).is_err());
 }

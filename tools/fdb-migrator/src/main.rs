@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
-use fdb_migrator::loader::{apply_plan, apply_plan_sqlite_only, inspect_stores, parse_store_spec};
+use fdb_migrator::loader::{
+    apply_plan_sqlite_only_with_cleanup, apply_plan_with_cleanup, inspect_stores, parse_store_spec,
+};
 use fdb_migrator::reconcile_labels::{self, ReconcileArgs};
 
 #[derive(Debug, Parser)]
@@ -38,8 +40,15 @@ enum Commands {
         #[arg(long = "postgres-url", required_unless_present = "sqlite_only")]
         postgres_url: Option<String>,
         /// Export SQLite databases only without connecting to PostgreSQL.
-        #[arg(long = "sqlite-only", default_value_t = false, conflicts_with = "postgres_url")]
+        #[arg(
+            long = "sqlite-only",
+            default_value_t = false,
+            conflicts_with = "postgres_url"
+        )]
         sqlite_only: bool,
+        /// Use the current cleanup review, including confirmed v5 removals and account cutoffs.
+        #[arg(long)]
+        catalog_cleanup: bool,
         /// Directory where `pos-<store_code>.db` SQLite databases will be exported.
         #[arg(long = "export-sqlite-dir")]
         export_sqlite_dir: PathBuf,
@@ -112,19 +121,21 @@ async fn main() -> Result<()> {
             plan,
             postgres_url,
             sqlite_only,
+            catalog_cleanup,
             export_sqlite_dir,
             server_url,
         } => {
             let report = if sqlite_only {
-                apply_plan_sqlite_only(&plan, &export_sqlite_dir)?
+                apply_plan_sqlite_only_with_cleanup(&plan, &export_sqlite_dir, catalog_cleanup)?
             } else {
-                apply_plan(
+                apply_plan_with_cleanup(
                     &plan,
                     postgres_url
                         .as_deref()
                         .expect("required unless --sqlite-only"),
                     &export_sqlite_dir,
                     &server_url,
+                    catalog_cleanup,
                 )
                 .await?
             };

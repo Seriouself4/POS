@@ -6,8 +6,13 @@ fn unique(values: BTreeSet<String>) -> Option<String> {
     (values.len() == 1).then(|| values.into_iter().next().unwrap())
 }
 
+fn is_inseam(w: &str) -> bool {
+    matches!(w, "l36" | "largo" | "l")
+}
 fn infer(name: &str) -> (Option<String>, Option<String>) {
-    let normalized = normalize_product_name(name);
+    let normalized = normalize_product_name(&name.replace("1/2", "media"))
+        .replace("lgo", "l")
+        .replace("skyblue", "sky blue");
     let words: Vec<_> = normalized.split_whitespace().collect();
     let trousers = words.iter().any(|w| {
         matches!(
@@ -21,12 +26,35 @@ fn infer(name: &str) -> (Option<String>, Option<String>) {
                 | "vaquero"
                 | "bleach"
                 | "stone"
+                | "suav"
+                | "suavizado"
+                | "dirthy"
+                | "sky"
+                | "camisa"
+                | "camisola"
+                | "chaleco"
+                | "mao"
+                | "abrigo"
+                | "gabardina"
+                | "polo"
+                | "chamarra"
+                | "chamara"
+                | "cham"
+                | "blusa"
+                | "playera"
+                | "dama"
+                | "campana"
+                | "mom"
+                | "cintura"
+                | "elefante"
+                | "poliester"
                 | "bombacho"
                 | "skinny"
                 | "cargo"
                 | "capri"
         )
     });
+    let trousers = trousers || words.iter().any(|w| is_inseam(w));
     let mut sizes = BTreeSet::new();
     let mut colors = BTreeSet::new();
     let is_length_num = |idx: usize| -> bool {
@@ -64,7 +92,7 @@ fn infer(name: &str) -> (Option<String>, Option<String>) {
                     next,
                     Some("bombacho" | "skinny" | "cargo" | "capri" | "bermuda")
                 ))
-            && matches!(numeric, Some(22..=60))
+            && matches!(numeric, Some(0..=60))
             && !words[..i]
                 .iter()
                 .enumerate()
@@ -79,6 +107,9 @@ fn infer(name: &str) -> (Option<String>, Option<String>) {
             sizes.insert(word.to_uppercase());
         }
         let color = match word {
+            "bleach" | "stone" | "dirthy" | "indigo" => word,
+            "suav" | "suavizado" => "suav",
+            "sky" if next == Some("blue") => "sky blue",
             "black" => "black",
             "kaki" | "kaqui" | "khaky" | "caqui" | "khaki" => "khaki",
             "azul" | "negro" | "negra" | "rojo" | "roja" | "verde" | "blanco" | "blanca"
@@ -97,11 +128,60 @@ fn infer(name: &str) -> (Option<String>, Option<String>) {
         };
         colors.insert(shade);
     }
-    (unique(sizes), unique(colors))
+    let color = unique(colors).map(|mut color| {
+        if matches!(
+            color.as_str(),
+            "bleach" | "stone" | "dirthy" | "suav" | "sky blue" | "indigo"
+        ) {
+            if words
+                .iter()
+                .any(|w| matches!(*w, "stretch" | "str" | "strech" | "strch" | "stetch"))
+            {
+                color.push_str(" stretch");
+            }
+            if words.contains(&"hs")
+                || words.contains(&"handsand")
+                || normalized.contains("hand sand")
+            {
+                color.push_str(" hs");
+            }
+        }
+        color
+    });
+    (unique(sizes), color)
 }
 
 pub(crate) fn enrich(product: &mut StoreProductRecord) {
-    let (size, color) = infer(&product.name);
+    let dept = normalize_product_name(&crate::cleanup::spelling(
+        product.department_name.as_deref().unwrap_or(""),
+    ));
+    let jeans = dept.split_whitespace().any(|w| {
+        matches!(
+            w,
+            "pantalon"
+                | "vaquero"
+                | "cintura"
+                | "rigido"
+                | "stretch"
+                | "strech"
+                | "stetch"
+                | "moda"
+                | "poliester"
+                | "bombacho"
+                | "skinny"
+        )
+    });
+    let prefix = if dept.contains("str") && jeans {
+        "jeans stretch "
+    } else if jeans {
+        "jeans "
+    } else {
+        ""
+    };
+    let (size, color) = infer(&format!(
+        "{prefix}{}",
+        crate::cleanup::spelling(&product.name)
+    ));
     if product.size.as_deref().unwrap_or("").trim().is_empty() {
         product.size = size;
     }
@@ -131,13 +211,37 @@ fn conservative_sizes_and_colors() {
     assert_eq!(infer("Rojo / azul M"), (Some("M".into()), None));
     assert_eq!(infer("Mod. 32"), (None, None));
     assert_eq!(infer(""), (None, None));
-    assert_eq!(infer("Pantalon Black 32"), (Some("32".into()), Some("black".into())));
-    assert_eq!(infer("Pantalon Kaki Obscuro 34"), (Some("34".into()), Some("khaki oscuro".into())));
-    assert_eq!(infer("Pantalon Caqui 34"), (Some("34".into()), Some("khaki".into())));
-    assert_eq!(infer("Pantalon Bleach L-36"), (None, None));
-    assert_eq!(infer("Pantalon Bleach L 36"), (None, None));
-    assert_eq!(infer("Pantalon Bleach L36"), (None, None));
-    assert_eq!(infer("L-36 Bleach 36"), (Some("36".into()), None));
+    assert_eq!(
+        infer("Pantalon Black 32"),
+        (Some("32".into()), Some("black".into()))
+    );
+    assert_eq!(
+        infer("Pantalon Kaki Obscuro 34"),
+        (Some("34".into()), Some("khaki oscuro".into()))
+    );
+    assert_eq!(
+        infer("Pantalon Caqui 34"),
+        (Some("34".into()), Some("khaki".into()))
+    );
+    assert_eq!(infer("Pantalon Bleach L-36"), (None, Some("bleach".into())));
+    assert_eq!(infer("Pantalon Bleach L 36"), (None, Some("bleach".into())));
+    assert_eq!(infer("Pantalon Bleach L36"), (None, Some("bleach".into())));
+    assert_eq!(
+        infer("L-36 Bleach 36"),
+        (Some("36".into()), Some("bleach".into()))
+    );
     assert_eq!(infer("Pantalon Vaquero 32 L36"), (Some("32".into()), None));
     assert_eq!(infer("Camisa L"), (Some("L".into()), None));
+}
+
+#[test]
+fn garment_washes_and_sizes() {
+    for (name, size, color) in [
+        ("1/2 Campana Black 21", "21", "black"),
+        ("HS Stone Stretch 9", "9", "stone stretch hs"),
+        ("Skyblue 13", "13", "sky blue"),
+        ("Bleach Lgo36 32", "32", "bleach"),
+    ] {
+        assert_eq!(infer(name), (Some(size.into()), Some(color.into())));
+    }
 }

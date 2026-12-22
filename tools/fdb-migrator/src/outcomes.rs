@@ -18,7 +18,7 @@ pub(super) struct Outcome {
     source_active: bool,
     source_stock: Option<i64>,
     pub product_id: Uuid,
-    target_barcode: String,
+    pub target_barcode: String,
     target_name: String,
     target_size: Option<String>,
     target_color: Option<String>,
