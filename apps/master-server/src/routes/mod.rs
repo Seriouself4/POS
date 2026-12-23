@@ -110,6 +110,10 @@ pub fn build_router(state: AppState) -> Router {
             get(reports::get_sales_report),
         )
         .route(
+            "/api/v1/admin/reports/corte",
+            get(reports::get_corte_report),
+        )
+        .route(
             "/api/v1/admin/reports/restock-queue",
             get(reports::get_restock_queue),
         )

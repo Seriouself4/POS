@@ -33,6 +33,7 @@ export interface Session {
   setupStage?: string;
   bootstrap: boolean; offline: boolean; expiresAt: string | null;
   account: Account | null; conflicts: number; nonce: string | null;
+  isAdmin?: boolean;
 }
 export const Grants = createContext<Grant[]>([]);
 export function useCan() {

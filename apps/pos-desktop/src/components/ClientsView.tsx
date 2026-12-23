@@ -124,6 +124,17 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   const [products, setProducts] = useState<ProductStockDto[]>([]);
   const [draftLines, setDraftLines] = useState<DraftLayawayLine[]>([]);
   const [submittingOpen, setSubmittingOpen] = useState(false);
+  const prodSearchSeqRef = useRef(0);
+  const prodTimerRef = useRef<number | null>(null);
+
+  const clearProdTimer = useCallback(() => {
+    if (prodTimerRef.current !== null) {
+      window.clearTimeout(prodTimerRef.current);
+      prodTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearProdTimer, [clearProdTimer]);
 
   // Layaway history & filter state
   const [layawayQuery, setLayawayQuery] = useState('');
@@ -186,14 +197,19 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
 
   const loadProducts = useCallback(
     async (q: string) => {
+      const reqId = ++prodSearchSeqRef.current;
       try {
         const list = await searchProducts({ query: q.trim(), limit: 50 });
-        setProducts(list);
+        if (reqId === prodSearchSeqRef.current) {
+          setProducts(list);
+        }
       } catch (err) {
-        onNotify(
-          err instanceof Error ? err.message : 'Error cargando prendas',
-          true,
-        );
+        if (reqId === prodSearchSeqRef.current) {
+          onNotify(
+            err instanceof Error ? err.message : 'Error cargando prendas',
+            true,
+          );
+        }
       }
     },
     [onNotify],
@@ -232,9 +248,10 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   useEffect(() => {
     void loadClients('');
     if (canLayaway) {
+      clearProdTimer();
       void loadProducts('');
     }
-  }, [canLayaway, loadClients, loadProducts]);
+  }, [canLayaway, clearProdTimer, loadClients, loadProducts]);
 
   useEffect(() => {
     if (!canLayaway) return;
@@ -245,6 +262,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   }, [canLayaway, statusTab, layawayQuery, loadLayaways]);
 
   async function refreshAllAfterMutation() {
+    clearProdTimer();
     await Promise.all([
       loadLayaways(),
       loadClients(clientQuery),
@@ -316,10 +334,12 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
     fetchSuggestions: (q) => completeProducts(q, 'sale_search', 20),
     getCanonicalText: (p) => p.name,
     onFillText: (text) => {
+      clearProdTimer();
       setProdQuery(text);
       void loadProducts(text);
     },
     onSelect: (p) => {
+      clearProdTimer();
       handleAddDraftProduct(p);
       setProdQuery('');
       void loadProducts('');
@@ -649,6 +669,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                   void loadClients(e.target.value);
                 }}
                 onKeyDown={clientCompletion.onKeyDown}
+                onFocus={clientCompletion.onFocus}
                 onBlur={clientCompletion.onBlur}
                 placeholder="Buscar cliente por nombre o teléfono..."
                 style={{ width: '100%' }}
@@ -811,10 +832,22 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                       }
                       value={prodQuery}
                       onChange={(e) => {
-                        setProdQuery(e.target.value);
-                        void loadProducts(e.target.value);
+                        const next = e.target.value;
+                        setProdQuery(next);
+                        clearProdTimer();
+                        prodTimerRef.current = window.setTimeout(() => {
+                          prodTimerRef.current = null;
+                          void loadProducts(next);
+                        }, 120);
                       }}
-                      onKeyDown={layawayProductCompletion.onKeyDown}
+                      onFocus={layawayProductCompletion.onFocus}
+                      onKeyDown={(e) => {
+                        layawayProductCompletion.onKeyDown(e);
+                        if (e.key === 'Enter' && !e.defaultPrevented) {
+                          clearProdTimer();
+                          void loadProducts(prodQuery);
+                        }
+                      }}
                       onBlur={layawayProductCompletion.onBlur}
                       placeholder="Código, nombre, talla o color..."
                       style={{ width: '100%' }}

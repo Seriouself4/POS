@@ -7,9 +7,34 @@ use uuid::Uuid;
 use crate::commands::{MAX_MONEY_CENTS, MAX_QTY};
 use crate::db::{
     active_store_id, enqueue_outbox, ensure_default_cashier, get_setting, load_printer_config,
-    next_folio, AppState, CreateSaleInput, PaymentInput, ReprintDto, SaleDetailDto,
-    SaleDetailItemDto, SaleReceiptDto, SaleReceiptItemDto, SaleSummaryDto,
+    next_folio, verify_supervisor_pin_db, AppState, CreateSaleInput, PaymentInput, ReprintDto,
+    SaleDetailDto, SaleDetailItemDto, SaleReceiptDto, SaleReceiptItemDto, SaleSummaryDto,
 };
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscountPinVerifyDto {
+    pub valid: bool,
+    pub authorizer_name: Option<String>,
+}
+
+pub fn verify_discount_pin_headless(
+    state: &AppState,
+    pin: String,
+) -> Result<DiscountPinVerifyDto, String> {
+    let conn = state.conn()?;
+    match verify_supervisor_pin_db(&conn, &pin)? {
+        Some(name) => Ok(DiscountPinVerifyDto {
+            valid: true,
+            authorizer_name: Some(name),
+        }),
+        None => Ok(DiscountPinVerifyDto {
+            valid: false,
+            authorizer_name: None,
+        }),
+    }
+}
 use crate::hardware::{dispatch_bytes, render_receipt};
 
 fn normalize_payment_method(raw: &str) -> Result<&'static str, String> {
@@ -224,6 +249,8 @@ pub fn create_sale_headless(
         return Err("Sale must contain at least one payment".to_string());
     }
 
+    let mut subtotal_total_cents: i64 = 0;
+    let mut discount_total_cents: i64 = 0;
     let mut total_cents: i64 = 0;
     let mut requested_by_product = std::collections::BTreeMap::<String, i64>::new();
     for item in &input.items {
@@ -235,10 +262,24 @@ pub fn create_sale_headless(
                 "Unit price must be between 0 and {MAX_MONEY_CENTS} cents"
             ));
         }
-        let line_total = item
+        let line_subtotal = item
             .qty
             .checked_mul(item.unit_price_cents)
             .ok_or_else(|| "Item line total overflow".to_string())?;
+        if item.discount_cents < 0 || item.discount_cents > line_subtotal {
+            return Err(
+                "Item discount must be between 0 and the line subtotal".to_string(),
+            );
+        }
+        let line_total = line_subtotal
+            .checked_sub(item.discount_cents)
+            .ok_or_else(|| "Item line total underflow".to_string())?;
+        subtotal_total_cents = subtotal_total_cents
+            .checked_add(line_subtotal)
+            .ok_or_else(|| "Sale subtotal overflow".to_string())?;
+        discount_total_cents = discount_total_cents
+            .checked_add(item.discount_cents)
+            .ok_or_else(|| "Sale discount overflow".to_string())?;
         total_cents = total_cents
             .checked_add(line_total)
             .ok_or_else(|| "Sale total overflow".to_string())?;
@@ -268,6 +309,26 @@ pub fn create_sale_headless(
 
     let (ticket_id, folio, created_at, date_label, receipt_items, store_name, printer_cfg) = {
         let mut conn = state.conn()?;
+        let discount_authorized_by = if discount_total_cents > 0 {
+            if let Some(session) = crate::cashier::current(&conn)?.filter(|s| s.account.is_admin()) {
+                Some(session.account.username)
+            } else {
+                let pin = input
+                    .discount_auth_pin
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "Se requiere autorización de administrador o PIN para aplicar descuentos."
+                            .to_string()
+                    })?;
+                let authorizer = verify_supervisor_pin_db(&conn, pin)?
+                    .ok_or_else(|| "PIN de autorización de descuento inválido.".to_string())?;
+                Some(authorizer)
+            }
+        } else {
+            None
+        };
         let store_id = active_store_id(&conn)?;
         let store_name =
             get_setting(&conn, "active_store_name")?.unwrap_or_else(|| "Tienda".to_string());
@@ -296,12 +357,14 @@ pub fn create_sale_headless(
             "INSERT INTO sales_tickets (
                 id, store_id, ticket_number, cashier_id, subtotal_cents, discount_cents,
                 total_cents, status, is_readonly_archive, sold_at, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?5, 'completed', 0, ?6, ?6)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'completed', 0, ?8, ?8)",
             params![
                 ticket_id,
                 store_id,
                 folio,
                 cashier_id,
+                subtotal_total_cents,
+                discount_total_cents,
                 total_cents,
                 created_at
             ],
@@ -309,13 +372,16 @@ pub fn create_sale_headless(
         .map_err(|e| e.to_string())?;
 
         for (product_id, requested_qty) in &requested_by_product {
-            let product_name: String = tx
+            let (product_name, is_active): (String, i64) = tx
                 .query_row(
-                    "SELECT name FROM products WHERE id = ?1",
+                    "SELECT name, is_active FROM products WHERE id = ?1",
                     params![product_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(|_| format!("Product '{product_id}' not found"))?;
+            if is_active == 0 {
+                return Err(format!("El producto '{product_name}' está desactivado."));
+            }
             let available_qty =
                 crate::commands::catalog::query_available_qty(&tx, &store_id, product_id)?;
             if available_qty < *requested_qty {
@@ -366,16 +432,19 @@ pub fn create_sale_headless(
             )
             .map_err(|e| e.to_string())?;
 
-            let subtotal_cents = item
+            let line_subtotal = item
                 .qty
                 .checked_mul(item.unit_price_cents)
                 .ok_or_else(|| "Item line total overflow".to_string())?;
+            let subtotal_cents = line_subtotal
+                .checked_sub(item.discount_cents)
+                .ok_or_else(|| "Item line total underflow".to_string())?;
             let line_id = format!("sitem-{}", Uuid::new_v4());
             tx.execute(
                 "INSERT INTO sales_ticket_items (
                     id, ticket_id, product_id, barcode_snapshot, product_name_snapshot,
                     quantity, unit_price_cents, discount_cents, line_total_cents, used_wholesale
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, 0)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
                 params![
                     line_id,
                     ticket_id,
@@ -384,6 +453,7 @@ pub fn create_sale_headless(
                     product_name,
                     item.qty,
                     item.unit_price_cents,
+                    item.discount_cents,
                     subtotal_cents
                 ],
             )
@@ -459,6 +529,9 @@ pub fn create_sale_headless(
             "folio": folio,
             "storeId": store_id,
             "cashierName": input.cashier_name,
+            "subtotalCents": subtotal_total_cents,
+            "discountCents": discount_total_cents,
+            "discountAuthorizedBy": discount_authorized_by,
             "totalCents": total_cents,
             "items": receipt_items,
             "payments": normalized_payments,
@@ -499,8 +572,8 @@ pub fn create_sale_headless(
                 line_total: Money::from_cents(it.subtotal_cents),
             })
             .collect(),
-        subtotal: Money::from_cents(total_cents),
-        discount: Money::ZERO,
+        subtotal: Money::from_cents(subtotal_total_cents),
+        discount: Money::from_cents(discount_total_cents),
         total: Money::from_cents(total_cents),
         payments: allocated_legs
             .iter()
@@ -752,6 +825,19 @@ pub fn reprint_last_receipt_headless(state: &AppState) -> Result<ReprintDto, Str
         reprinted: true,
         ticket_id: Some(ticket_id),
     })
+}
+
+#[tauri::command]
+pub async fn verify_discount_pin(
+    state: tauri::State<'_, AppState>,
+    pin: String,
+    cashier_nonce: Option<String>,
+) -> Result<DiscountPinVerifyDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "checkout").await?;
+    verify_discount_pin_headless(&state, pin)
 }
 
 #[tauri::command]

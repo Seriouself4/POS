@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>D2 · Opción A · F6 Configuración</title>
+  <link rel="stylesheet" href="heatmap.css">
+  <link rel="stylesheet" href="hub.css">
+  <link rel="stylesheet" href="study.css">
+</head>
+<body>
+  <header>
+    <strong>POS · F6 Configuración</strong>
+    <div class="study-header-links">
+      <span class="variant-tag is-a">D2-A · Conservadora</span>
+      <a href="index.html" data-keep-params>← Volver a decisiones</a>
+    </div>
+  </header>
+  <nav class="variant-bar" aria-label="Variantes de D2">
+    <div class="variant-pills">
+      <span>D2 · Configuración:</span>
+      <a class="variant-pill is-base" href="d2-config-baseline.html" data-keep-params>BASE · Actual</a>
+      <a class="variant-pill" href="d2-config-opcion-a.html" aria-current="page" data-keep-params>Opción A · Conservadora</a>
+      <a class="variant-pill" href="d2-config-opcion-b.html" data-keep-params>Opción B · Moderna</a>
+    </div>
+    <span class="subtle">Simulación local · datos ficticios</span>
+  </nav>
+  <div class="controls">
+    <label>Resolución <select id="viewport"></select></label>
+    <label>Tamaño de texto <select id="scale"></select></label>
+    <button id="reset" type="button">Restablecer</button>
+  </div>
+
+  <main class="shell">
+    <div class="heading">
+      <div>
+        <p class="eyebrow">Decisión D2 · Opción A (Conservadora)</p>
+        <h1>Configuración de estación</h1>
+        <p class="subtle">Cuadrícula fluida con mínimo de 240 px y barra de acciones que se acomoda en varias líneas. Todos los campos quedan visibles sin recorte horizontal a 1024×768 @ 150%.</p>
+      </div>
+      <span class="status-pill status-active">Sin recorte horizontal</span>
+    </div>
+
+    <div id="overflowStatus" class="overflow-ok" role="status"></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <section class="role-bar" aria-label="Rol de sesión">
+      <div>
+        <strong>Sesión activa: <span id="roleLabel">Administrador (estudio)</span></strong>
+        <p class="subtle" id="roleDesc" style="margin:0">Puedes editar credenciales de sincronización, hardware de caja y preferencias visuales.</p>
+      </div>
+      <div class="role-toggle" role="group" aria-label="Cambiar rol de sesión">
+        <button type="button" id="roleAdmin" class="primary" aria-pressed="true">Administrador (estudio)</button>
+        <button type="button" id="roleCashier" aria-pressed="false">Cajero (caja)</button>
+      </div>
+    </section>
+
+    <section class="panel" data-overflow-watch data-overflow-status="#overflowStatus">
+      <div class="cfg-grid-a">
+        <article class="cfg-card" id="cardSyncAdmin">
+          <div>
+            <h2>Sincronización</h2>
+            <p class="subtle">Disponible para Administrador (estudio).</p>
+          </div>
+          <div class="cfg-field">
+            <label for="cfg-credentials-file">Archivo de credenciales</label>
+            <input id="cfg-credentials-file" type="text" value="C:\POS\estudio\credenciales-sync.json">
+            <small>Ruta local al archivo de identidad de la tienda.</small>
+          </div>
+          <div class="cfg-field">
+            <label for="cfg-server-url">Servidor central (red privada)</label>
+            <input id="cfg-server-url" type="text" value="pos-central.red-tienda:8443">
+            <small>Dirección interna sobre VPN de sucursales.</small>
+          </div>
+          <div class="cfg-field">
+            <label for="cfg-sync-token">Clave de sincronización</label>
+            <input id="cfg-sync-token" type="password" value="tok_estudio_9420_demo">
+            <small>Protegida con máscara de contraseña.</small>
+          </div>
+          <div class="cfg-actions-bar">
+            <button type="button" id="btnToggleToken" class="ghost">Mostrar clave</button>
+            <button type="button" id="btnSaveSync" class="primary">Guardar Sync</button>
+          </div>
+        </article>
+
+        <article class="cfg-card" id="cardSyncLocked" hidden>
+          <div>
+            <h2>Sincronización bloqueada</h2>
+            <p class="subtle">Rol actual: Cajero (caja).</p>
+          </div>
+          <p>Los campos de credenciales, servidor central y clave solo se editan con una sesión de <strong>Administrador (estudio)</strong>.</p>
+          <p class="subtle">El trabajo diario de cobro y sincronización automática sigue operando en segundo plano.</p>
+        </article>
+
+        <article class="cfg-card" id="cardPrinters">
+          <div>
+            <h2>Impresoras y etiquetas</h2>
+            <p class="subtle">Configuración de hardware de mostrador.</p>
+          </div>
+          <div class="cfg-field">
+            <label for="cfg-printer-name">Impresora de tickets</label>
+            <input id="cfg-printer-name" type="text" value="EPSON TM-T20III Mostrador">
+            <small>Nombre exacto de la cola en Windows.</small>
+          </div>
+          <div class="cfg-field">
+            <label for="cfg-serial-port">Puerto serie (báscula o cajón)</label>
+            <input id="cfg-serial-port" type="text" value="COM3">
+            <small>Puerto local asignado al adaptador.</small>
+          </div>
+          <div class="cfg-field">
+            <label for="cfg-label-printer-name">Impresora de etiquetas</label>
+            <input id="cfg-label-printer-name" type="text" value="Zebra ZD220 Prendas">
+            <small>Etiqueta térmica de prenda (50×25 mm).</small>
+          </div>
+          <div class="cfg-field">
+            <label for="cfg-label-gap-dots">Separación de etiqueta (dots)</label>
+            <input id="cfg-label-gap-dots" type="number" min="0" max="120" step="1" value="24">
+            <small>Espacio vertical entre etiquetas.</small>
+          </div>
+          <div class="cfg-actions-bar">
+            <button type="button" id="btnTestPrint" class="ghost">Probar ticket</button>
+            <button type="button" id="btnSavePrinters" class="primary">Guardar hardware</button>
+          </div>
+        </article>
+
+        <article class="cfg-card" id="cardAppearance">
+          <div>
+            <h2>Apariencia y sucursal</h2>
+            <p class="subtle">Lectura cómoda para caja y estudio.</p>
+          </div>
+          <div class="cfg-field">
+            <label for="cfg-store-name">Nombre de sucursal</label>
+            <input id="cfg-store-name" type="text" value="Sucursal Centro">
+          </div>
+          <div class="cfg-field">
+            <label for="cfg-font-preset">Tamaño base de interfaz</label>
+            <select id="cfg-font-preset">
+              <option value="normal">Estándar (100%)</option>
+              <option value="grande" selected>Cómoda (120%)</option>
+              <option value="amplia">Amplia (140%)</option>
+            </select>
+          </div>
+          <div class="cfg-field">
+            <label for="cfg-ticket-footer">Pie de ticket</label>
+            <textarea id="cfg-ticket-footer" rows="3">Gracias por su compra. Cambios dentro de 15 días presentando este ticket.</textarea>
+          </div>
+        </article>
+      </div>
+
+      <div class="cfg-actions-bar" style="margin-top:.85rem">
+        <span class="subtle" id="footerNote">Cambios simulados en memoria local de esta página.</span>
+        <div class="row-actions">
+          <button type="button" id="btnRestoreDefaults">Restaurar valores</button>
+          <button type="button" id="btnSaveAll" class="primary">Guardar toda la configuración</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="viewport.js"></script>
+  <script src="study.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      var btnAdmin = document.getElementById('roleAdmin');
+      var btnCashier = document.getElementById('roleCashier');
+      var roleLabel = document.getElementById('roleLabel');
+      var roleDesc = document.getElementById('roleDesc');
+      var cardSyncAdmin = document.getElementById('cardSyncAdmin');
+      var cardSyncLocked = document.getElementById('cardSyncLocked');
+      var toastEl = document.getElementById('toast');
+      var tokenEl = document.getElementById('cfg-sync-token');
+      var btnToggleToken = document.getElementById('btnToggleToken');
+      var footerNote = document.getElementById('footerNote');
+
+      function applyRole(nextRole) {
+        var isAdmin = nextRole === 'estudio';
+        btnAdmin.className = isAdmin ? 'primary' : '';
+        btnCashier.className = isAdmin ? '' : 'primary';
+        btnAdmin.setAttribute('aria-pressed', String(isAdmin));
+        btnCashier.setAttribute('aria-pressed', String(!isAdmin));
+        roleLabel.textContent = isAdmin ? 'Administrador (estudio)' : 'Cajero (caja)';
+        roleDesc.textContent = isAdmin
+          ? 'Puedes editar credenciales de sincronización, hardware de caja y preferencias visuales.'
+          : 'Solo puedes ajustar hardware local y apariencia. Sincronización está protegida.';
+        cardSyncAdmin.hidden = !isAdmin;
+        cardSyncLocked.hidden = isAdmin;
+        window.StudyUI.checkOverflow();
+      }
+
+      btnAdmin.addEventListener('click', function () {
+        applyRole('estudio');
+      });
+      btnCashier.addEventListener('click', function () {
+        applyRole('caja');
+      });
+
+      btnToggleToken.addEventListener('click', function () {
+        var masked = tokenEl.type === 'password';
+        tokenEl.type = masked ? 'text' : 'password';
+        btnToggleToken.textContent = masked ? 'Ocultar clave' : 'Mostrar clave';
+      });
+
+      document.getElementById('btnSaveSync').addEventListener('click', function () {
+        var srv = document.getElementById('cfg-server-url').value.trim();
+        var cred = document.getElementById('cfg-credentials-file').value.trim();
+        var tok = tokenEl.value.trim();
+        if (!srv || !cred || !tok) {
+          window.StudyUI.showToast(toastEl, 'Revisa archivo de credenciales, servidor central y clave antes de guardar.', 'danger');
+          return;
+        }
+        footerNote.textContent = 'Sincronización guardada para ' + srv + '.';
+        window.StudyUI.showToast(toastEl, 'Guardar Sync completado para ' + srv + ' (simulación local).', 'ok');
+      });
+
+      document.getElementById('btnTestPrint').addEventListener('click', function () {
+        var printer = document.getElementById('cfg-printer-name').value.trim() || 'Impresora sin definir';
+        window.StudyUI.showToast(toastEl, 'Prueba enviada a "' + printer + '" (simulación sin hardware).', 'warn');
+      });
+
+      document.getElementById('btnSavePrinters').addEventListener('click', function () {
+        var printer = document.getElementById('cfg-printer-name').value.trim();
+        var port = document.getElementById('cfg-serial-port').value.trim();
+        var gap = document.getElementById('cfg-label-gap-dots').value;
+        footerNote.textContent = 'Hardware guardado: ' + (printer || 'sin cola') + ' · ' + (port || 'sin puerto') + '.';
+        window.StudyUI.showToast(toastEl, 'Impresoras y etiquetas guardadas (separación: ' + gap + ' dots).', 'ok');
+      });
+
+      document.getElementById('btnRestoreDefaults').addEventListener('click', function () {
+        document.getElementById('cfg-credentials-file').value = 'C:\\POS\\estudio\\credenciales-sync.json';
+        document.getElementById('cfg-server-url').value = 'pos-central.red-tienda:8443';
+        tokenEl.value = 'tok_estudio_9420_demo';
+        document.getElementById('cfg-printer-name').value = 'EPSON TM-T20III Mostrador';
+        document.getElementById('cfg-serial-port').value = 'COM3';
+        document.getElementById('cfg-label-printer-name').value = 'Zebra ZD220 Prendas';
+        document.getElementById('cfg-label-gap-dots').value = '24';
+        document.getElementById('cfg-store-name').value = 'Sucursal Centro';
+        document.getElementById('cfg-font-preset').value = 'grande';
+        document.getElementById('cfg-ticket-footer').value = 'Gracias por su compra. Cambios dentro de 15 días presentando este ticket.';
+        window.StudyUI.showToast(toastEl, 'Valores de demostración restablecidos.', 'ok');
+      });
+
+      document.getElementById('btnSaveAll').addEventListener('click', function () {
+        footerNote.textContent = 'Configuración general actualizada en esta vista.';
+        window.StudyUI.showToast(toastEl, 'Todos los cambios visibles se guardaron correctamente (simulación local).', 'ok');
+      });
+
+      applyRole('estudio');
+    })();
+  </script>
+</body>
+</html>

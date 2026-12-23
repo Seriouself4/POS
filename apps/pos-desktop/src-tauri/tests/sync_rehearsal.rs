@@ -105,6 +105,7 @@ async fn desktop_push_pull_ack_round_trip() {
                 product_id: product.id.clone(),
                 qty: 2,
                 unit_price_cents: 100,
+                discount_cents: 0,
             }],
             payments: vec![PaymentInput {
                 method: "cash".into(),
@@ -114,6 +115,7 @@ async fn desktop_push_pull_ack_round_trip() {
             }],
             cashier_name: "fixture".into(),
             print_receipt: Some(false),
+            discount_auth_pin: None,
         },
     )
     .unwrap();
@@ -145,6 +147,7 @@ async fn desktop_push_pull_ack_round_trip() {
                 product_id: product.id.clone(),
                 qty: 1,
                 unit_price_cents: 100,
+                discount_cents: 0,
             }],
             deposit_cents: 40,
             payment_method: "card".into(),
@@ -172,6 +175,7 @@ async fn desktop_push_pull_ack_round_trip() {
                 product_id: product.id.clone(),
                 qty: 1,
                 unit_price_cents: 100,
+                discount_cents: 0,
             }],
             deposit_cents: 100,
             payment_method: "card".into(),
@@ -266,6 +270,7 @@ fn exchange_preview_and_completion_check_remaining_receipt_quantity() {
                 product_id: product.id.clone(),
                 qty: 2,
                 unit_price_cents: 100,
+                discount_cents: 0,
             }],
             payments: vec![PaymentInput {
                 method: "cash".into(),
@@ -275,6 +280,7 @@ fn exchange_preview_and_completion_check_remaining_receipt_quantity() {
             }],
             cashier_name: "fixture".into(),
             print_receipt: Some(false),
+            discount_auth_pin: None,
         },
     )
     .unwrap();

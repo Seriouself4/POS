@@ -12,7 +12,7 @@ use self::barcode::{classify_symbology, code128_auto_module_count, LabelSymbolog
 pub const DEFAULT_LABEL_WIDTH_DOTS: u16 = 400;
 pub const DEFAULT_LABEL_HEIGHT_DOTS: u16 = 200;
 pub const DEFAULT_LABEL_GAP_DOTS: u16 = 24;
-pub const MAX_LABEL_TEXT_CHARS: usize = 28;
+pub const MAX_LABEL_TEXT_CHARS: usize = 80;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EplError {
@@ -106,7 +106,7 @@ pub fn normalize_and_clamp_label_text(raw: &str) -> String {
         .to_string()
 }
 
-/// Returns normalized `label_text` if non-empty, else an uppercase `<=28`-char fallback preserving `size`.
+/// Returns normalized `label_text` if non-empty, else an uppercase `<=80`-char fallback preserving `size`.
 pub fn effective_label_text(label_text: Option<&str>, name: &str, size: Option<&str>) -> String {
     if let Some(raw) = label_text {
         let normalized = normalize_and_clamp_label_text(raw);
@@ -265,6 +265,131 @@ fn validate_config(cfg: &LabelPrinterConfig) -> Result<(), EplError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptiveTextLine {
+    pub text: String,
+    pub y: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdaptiveDescLayout {
+    pub font: u8,
+    pub char_width: i32,
+    pub char_height: i32,
+    pub max_chars_per_line: usize,
+    pub lines: Vec<AdaptiveTextLine>,
+}
+
+fn wrap_into_two_lines(text: &str, max_chars: usize) -> Option<[String; 2]> {
+    let mut line1 = String::new();
+    let mut words = text.split_whitespace().peekable();
+    while let Some(&word) = words.peek() {
+        let word_len = word.chars().count();
+        let next_len = if line1.is_empty() {
+            word_len
+        } else {
+            line1.chars().count() + 1 + word_len
+        };
+        if next_len <= max_chars {
+            if !line1.is_empty() {
+                line1.push(' ');
+            }
+            line1.push_str(word);
+            words.next();
+        } else {
+            break;
+        }
+    }
+    if line1.is_empty() {
+        return None;
+    }
+    let line2 = words.collect::<Vec<_>>().join(" ");
+    if line2.is_empty() || line2.chars().count() > max_chars {
+        return None;
+    }
+    Some([line1, line2])
+}
+
+fn hard_split_two_lines(text: &str, max_chars: usize) -> [String; 2] {
+    let chars: Vec<char> = text.chars().collect();
+    let split = max_chars.min(chars.len());
+    let l1: String = chars[..split].iter().collect::<String>().trim_end().to_string();
+    let l2: String = chars[split..]
+        .iter()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_start()
+        .to_string();
+    [l1, l2]
+}
+
+/// Computes the 5-tier adaptive 50x25 mm header layout strictly within `y = 4..37`.
+pub fn compute_adaptive_desc_layout(text: &str) -> AdaptiveDescLayout {
+    let text_len = text.chars().count();
+    if text_len <= 26 {
+        return AdaptiveDescLayout {
+            font: 4,
+            char_width: 14,
+            char_height: 24,
+            max_chars_per_line: 26,
+            lines: vec![AdaptiveTextLine {
+                text: text.to_string(),
+                y: 8,
+            }],
+        };
+    }
+    if text_len <= 30 {
+        return AdaptiveDescLayout {
+            font: 3,
+            char_width: 12,
+            char_height: 20,
+            max_chars_per_line: 30,
+            lines: vec![AdaptiveTextLine {
+                text: text.to_string(),
+                y: 10,
+            }],
+        };
+    }
+    if text_len <= 36 {
+        return AdaptiveDescLayout {
+            font: 2,
+            char_width: 10,
+            char_height: 16,
+            max_chars_per_line: 36,
+            lines: vec![AdaptiveTextLine {
+                text: text.to_string(),
+                y: 12,
+            }],
+        };
+    }
+    if text_len <= 72 {
+        if let Some([l1, l2]) = wrap_into_two_lines(text, 36) {
+            return AdaptiveDescLayout {
+                font: 2,
+                char_width: 10,
+                char_height: 16,
+                max_chars_per_line: 36,
+                lines: vec![
+                    AdaptiveTextLine { text: l1, y: 4 },
+                    AdaptiveTextLine { text: l2, y: 21 },
+                ],
+            };
+        }
+    }
+    let [l1, l2] = wrap_into_two_lines(text, 46).unwrap_or_else(|| hard_split_two_lines(text, 46));
+    let mut lines = vec![AdaptiveTextLine { text: l1, y: 6 }];
+    if !l2.is_empty() {
+        lines.push(AdaptiveTextLine { text: l2, y: 20 });
+    }
+    AdaptiveDescLayout {
+        font: 1,
+        char_width: 8,
+        char_height: 12,
+        max_chars_per_line: 46,
+        lines,
+    }
+}
+
 /// Renders a complete EPL2 print job for a single 50x25 mm product label (`copies` in `1..=100`).
 pub fn render_label_epl(
     data: &LabelData,
@@ -283,7 +408,7 @@ pub fn render_label_epl(
         &data.product_name,
         data.size.as_deref(),
     );
-    let text_len = text.chars().count() as i32;
+    let desc_layout = compute_adaptive_desc_layout(&text);
     let price = format_label_price(data.price_cents);
     let price_len = price.chars().count() as i32;
 
@@ -292,10 +417,21 @@ pub fn render_label_epl(
 
     match symbology {
         LabelSymbology::UpcE => {
-            // Description centered at x=200, y=8 (Font 4 <=26 ch, Font 3 for 27-28 ch)
-            let (desc_font, desc_char_w) = if text_len <= 26 { (4, 14) } else { (3, 12) };
-            let desc_x = (200 - (text_len * desc_char_w) / 2).max(16);
-            push_text(&mut buf, cfg, desc_x, 8, desc_font, 1, 1, &text);
+            // 5-tier adaptive description centered at x=200 within y=4..37
+            for line in &desc_layout.lines {
+                let line_len = line.text.chars().count() as i32;
+                let desc_x = (200 - (line_len * desc_layout.char_width) / 2).max(16);
+                push_text(
+                    &mut buf,
+                    cfg,
+                    desc_x,
+                    line.y,
+                    desc_layout.font,
+                    1,
+                    1,
+                    &line.text,
+                );
+            }
 
             // Hairline divider
             push_line_box(&mut buf, cfg, 16, 38, 368, 2);
@@ -314,9 +450,19 @@ pub fn render_label_epl(
             push_text(&mut buf, cfg, price_x, 44, price_font, 2, 3, &price);
         }
         LabelSymbology::Code128 => {
-            // Description left-aligned at x=16, y=8
-            let desc_font = if text_len <= 26 { 4 } else { 3 };
-            push_text(&mut buf, cfg, 16, 8, desc_font, 1, 1, &text);
+            // 5-tier adaptive description left-aligned at x=16 within y=4..37
+            for line in &desc_layout.lines {
+                push_text(
+                    &mut buf,
+                    cfg,
+                    16,
+                    line.y,
+                    desc_layout.font,
+                    1,
+                    1,
+                    &line.text,
+                );
+            }
 
             // Price left-aligned at x=16, y=36 (Font 3 2x2)
             push_text(&mut buf, cfg, 16, 36, 3, 2, 2, &price);
@@ -583,5 +729,64 @@ mod tests {
             0,
         )
         .is_err());
+    }
+
+    #[test]
+    fn adaptive_five_tier_layout_covers_up_to_80_chars_above_divider() {
+        let cfg = LabelPrinterConfig::default();
+        let cases: &[(&str, u8, usize, &[i32])] = &[
+            ("BLUSA DAMA M", 4, 1, &[8]),
+            ("PANTALON MEZCLILLA CORTE RE", 3, 1, &[10]),
+            ("PANTALON MEZCLILLA CORTE RECTO 32", 2, 1, &[12]),
+            (
+                "PANTALON MEZCLILLA CABALLERO CORTE RECTO TALLA 32 AZUL",
+                2,
+                2,
+                &[4, 21],
+            ),
+            (
+                "PANTALON MEZCLILLA CABALLERO CORTE RECTO STRETCH LAVADO OSCURO TALLA 32 ESPECIAL",
+                1,
+                2,
+                &[6, 20],
+            ),
+        ];
+
+        for &(label, expected_font, expected_lines, expected_ys) in cases {
+            let layout = compute_adaptive_desc_layout(label);
+            assert_eq!(layout.font, expected_font, "font for len={} ({label})", label.chars().count());
+            assert_eq!(layout.lines.len(), expected_lines, "lines for {label}");
+            for (line, &expected_y) in layout.lines.iter().zip(expected_ys) {
+                assert_eq!(line.y, expected_y, "y for {label}");
+                assert!(
+                    line.y + layout.char_height <= 38,
+                    "line exceeds divider y=38 for {label}"
+                );
+            }
+
+            let epl = String::from_utf8_lossy(
+                &render_label_epl(
+                    &LabelData {
+                        barcode: "01000328".into(),
+                        label_text: Some(label.into()),
+                        product_name: "Fallback".into(),
+                        size: Some("32".into()),
+                        price_cents: 45_000,
+                    },
+                    &cfg,
+                    1,
+                )
+                .unwrap(),
+            )
+            .into_owned();
+            assert!(epl.contains(&format!(",0,{expected_font},1,1,N,\"")));
+            assert!(epl.contains("$450"));
+            assert!(epl.contains("LO16,38,368,2\n"));
+        }
+
+        // >80 chars clamps cleanly to 80
+        let over_80 = "A".repeat(100);
+        assert_eq!(normalize_and_clamp_label_text(&over_80).chars().count(), 80);
+        assert_eq!(MAX_LABEL_TEXT_CHARS, 80);
     }
 }

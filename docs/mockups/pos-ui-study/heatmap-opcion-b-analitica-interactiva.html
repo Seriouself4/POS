@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HM-B · Analítica interactiva</title><link rel="stylesheet" href="heatmap.css"></head>
+<body class="b"><header><strong>POS · F4 Inventario / Ventas y reportes</strong><a href="index.html">← Comparar opciones</a></header>
+<div class="controls"><label>Resolución <select id="viewport"></select></label><label>Tamaño de texto <select id="scale"></select></label><button id="reset">Restablecer</button></div>
+<main class="shell">
+<div class="heading"><div><p class="eyebrow">HM-B · Analítica interactiva</p><h1>Ventas / Reportes</h1><p class="subtle">Por venta · Hora local · Ejemplo con datos ficticios</p></div><span class="badge">Simulación local</span></div>
+<section class="panel">
+<div class="filters">
+<label>Rol <select id="role"><option>Administrador</option><option>Cajero</option></select></label>
+<label>Tienda <select id="store"><option value="all">Todas</option><option value="Centro">Centro</option><option value="Norte">Norte</option><option value="Sur">Sur (sin ventas)</option></select></label>
+<label>Periodo <select id="period"><option value="week">Semana 07–13 dic. 2026</option><option value="monday">Lunes 07 dic. 2026</option><option value="month">Diciembre 2026</option><option value="year">Año 2026</option><option value="empty">Semana 14–20 dic. 2026</option></select></label>
+</div>
+<h2>Mapa de calor por día y hora</h2>
+<div class="metrics" id="metrics" aria-label="Métrica"></div>
+<div class="filters"><label><input id="archive" type="checkbox" checked> Incluir registros históricos con hora aproximada</label><label>Horas <select id="hours"><option value="active">Horas activas</option><option value="all">24 horas</option></select></label></div>
+<div class="workspace"><div>
+<div class="matrix-wrap" tabindex="0" aria-label="Matriz desplazable"><div id="matrix" class="matrix" role="grid" aria-label="Ventas por día y hora"></div></div>
+<div class="readout" id="readout" aria-live="polite"></div>
+<div class="legend" id="legend"></div>
+<p class="note">Los ajustes por cambio no suman al conteo de ventas, pero sí se reflejan en ingresos y prendas netas. * Hora aproximada de archivo. Zona local UTC−06:00.</p>
+<button class="missing" id="missing">Sin hora registrada (0)</button>
+<p class="note">Flechas para recorrer celdas. Intro o espacio para ver las transacciones.</p>
+</div>
+<aside class="drawer" id="drawer" aria-label="Detalle de transacciones"><div class="heading"><h3 id="detailHeading">Transacciones de la celda</h3><button id="close" type="button">Cerrar detalle</button></div><p id="detailSummary" class="summary"></p><div class="actions"><button id="detailCSV">CSV de selección</button><button id="detailCopy">Copiar resumen</button></div><div class="table-wrap" id="detailTable"></div></aside></div>
+</section>
+<section class="panel"><div class="heading"><div><h2>Por venta</h2><p id="total" class="summary"></p></div><button class="primary" id="csv">Exportar CSV</button></div><div class="table-wrap" id="saleTable"></div></section>
+</main><script src="viewport.js"></script><script src="heatmap.js"></script></body></html>

@@ -308,6 +308,100 @@ describe('CatalogView Opción A layout, description parsing provenance, and gran
     fireEvent.change(nameInput, { target: { value: 'Camisa Azul CH' } });
     expect(sizeInput.value).toBe('36');
     expect(colorInput.value).toBe('Bleach');
+    expect(screen.getByLabelText('Departamento')).toHaveDisplayValue('Por revisar · Pantalones');
+  });
+
+  it('requires a matching subcategory, resets it on department change and saves the full path', async () => {
+    const onNotify = vi.fn();
+    mockedIpc.upsertProduct.mockResolvedValueOnce({
+      ...ZERO_LEAD_PRODUCT, category: 'Dama > Cintura / Clásico',
+    });
+    const { container } = render(
+      <Grants.Provider value={ALL_GRANTS}>
+        <CatalogView storeStatus={STORE_STATUS} onNotify={onNotify} />
+      </Grants.Provider>,
+    );
+    fireEvent.change(container.querySelector('#prod-barcode')!, { target: { value: '750999' } });
+    fireEvent.change(container.querySelector('#prod-name')!, { target: { value: 'Prueba' } });
+    const department = screen.getByLabelText('Departamento');
+    const child = screen.getByLabelText('Subcategoría');
+    expect(child).toBeDisabled();
+    fireEvent.change(department, { target: { value: 'Accesorios' } });
+    expect(child).toBeDisabled();
+    fireEvent.change(department, { target: { value: 'Caballero' } });
+    fireEvent.change(child, { target: { value: 'Moda' } });
+    fireEvent.change(department, { target: { value: 'Dama' } });
+    expect(child).toHaveValue('');
+    fireEvent.submit(container.querySelector('form')!);
+    expect(onNotify).toHaveBeenCalledWith(expect.stringMatching(/subcategoría/), true);
+    expect(mockedIpc.upsertProduct).not.toHaveBeenCalled();
+    fireEvent.change(child, { target: { value: 'Cintura / Clásico' } });
+    fireEvent.submit(container.querySelector('form')!);
+    expect(mockedIpc.upsertProduct).toHaveBeenCalledWith({ input: expect.objectContaining({
+      category: 'Dama > Cintura / Clásico',
+    }) });
+    await waitFor(() => expect(container.querySelector('#prod-barcode')).toHaveValue(ZERO_LEAD_PRODUCT.barcode));
+    expect(child).toHaveValue('Cintura / Clásico');
+  });
+
+  it('keeps Talla/Color popovers closed after loading a product with Enter and renders store-stock-table with numeric headers', async () => {
+    mockedIpc.completeProducts.mockResolvedValue({
+      items: [ZERO_LEAD_PRODUCT],
+      totalMatches: 1,
+      truncated: false,
+      exactBarcodeMatch: ZERO_LEAD_PRODUCT,
+      commonPrefix: null,
+      uniqueProduct: true,
+    });
+    mockedIpc.completeCatalogField.mockImplementation(async (field) => ({
+      items: field === 'size' ? ['36', '38'] : ['Bleach', 'Negro'],
+      totalMatches: 2,
+      truncated: false,
+      commonPrefix: null,
+    }));
+    mockedIpc.listProductStoreInventories.mockResolvedValue([
+      {
+        storeId: 'suc-master',
+        storeCode: 'MATRIZ',
+        storeName: 'Matriz Centro',
+        role: 'master',
+        stockQty: 5,
+        apartadosQty: 1,
+      },
+    ]);
+
+    const { container } = render(
+      <Grants.Provider value={ALL_GRANTS}>
+        <CatalogView storeStatus={STORE_STATUS} onNotify={vi.fn()} />
+      </Grants.Provider>,
+    );
+
+    const barcodeInput = container.querySelector('#prod-barcode') as HTMLInputElement;
+    const sizeInput = container.querySelector('#prod-size') as HTMLInputElement;
+    const colorInput = container.querySelector('#prod-color') as HTMLInputElement;
+
+    fireEvent.focus(barcodeInput);
+    fireEvent.change(barcodeInput, { target: { value: '00285360' } });
+    fireEvent.keyDown(barcodeInput, { key: 'Enter' });
+
+    await waitFor(() =>
+      expect(container.querySelector('#prod-name')).toHaveValue(ZERO_LEAD_PRODUCT.name),
+    );
+    expect(sizeInput).toHaveValue('36');
+    expect(colorInput).toHaveValue('Bleach');
+    expect(sizeInput).toHaveAttribute('aria-expanded', 'false');
+    expect(colorInput).toHaveAttribute('aria-expanded', 'false');
+    expect(container.querySelector('#comp-prod-size-listbox')).toBeNull();
+    expect(container.querySelector('#comp-prod-color-listbox')).toBeNull();
+
+    const storeStockTable = await waitFor(() => {
+      const table = container.querySelector('.store-stock-table');
+      expect(table).not.toBeNull();
+      return table as HTMLTableElement;
+    });
+    const numericHeaders = storeStockTable.querySelectorAll('thead th.num');
+    expect(numericHeaders.length).toBeGreaterThanOrEqual(2);
+    expect(within(storeStockTable).getByText('Matriz Centro')).toBeInTheDocument();
   });
 
   it('enforces Part 1 grant restrictions on CatalogView', () => {
@@ -321,6 +415,7 @@ describe('CatalogView Opción A layout, description parsing provenance, and gran
       /Solo puedes cambiar precios/i,
     );
     expect(container.querySelector('#prod-category')).toBeDisabled();
+    expect(container.querySelector('#prod-subcategory')).toBeDisabled();
     expect(container.querySelector('#prod-size')).toBeDisabled();
     expect(container.querySelector('#prod-color')).toBeDisabled();
     expect(container.querySelector('#prod-cost')).toBeDisabled();
@@ -398,6 +493,7 @@ describe('Numeric rejections across CatalogView, SalesView, and SalesReportPanel
 
     const { container, onNotify } = renderSales();
     const input = container.querySelector('#sales-barcode-input') as HTMLInputElement;
+    fireEvent.focus(input);
     fireEvent.change(input, { target: { value: '00285360' } });
     fireEvent.submit(input.form!);
 
@@ -461,11 +557,11 @@ describe('Text scale reset and total-due amount class hooks', () => {
 
   it('applies .pos-total-due-amount to both TOTAL A PAGAR and modal Total a cobrar', () => {
     const cart: CartLine[] = [
-      { product: ZERO_LEAD_PRODUCT, qty: 2, unitPriceCents: 59900 },
+      { product: ZERO_LEAD_PRODUCT, qty: 2, unitPriceCents: 59900, discountCents: 0 },
     ];
     const { container } = renderSales({ cart, checkoutOpen: true });
 
-    const totalBoxAmount = container.querySelector('.sales-total-box .pos-total-due-amount');
+    const totalBoxAmount = container.querySelector('.sales-footer-total-box .pos-total-due-amount');
     expect(totalBoxAmount).not.toBeNull();
     expect(totalBoxAmount).toHaveTextContent('$1,198.00');
 

@@ -24,8 +24,9 @@ pub fn classify_fabric_color(raw_color: Option<&str>) -> FabricColorClassificati
     let contains = |choices: &[&str]| tokens.iter().any(|token| choices.contains(token));
     let has_hand_sand =
         contains(&["hs", "handsand"]) || tokens.windows(2).any(|pair| pair == ["hand", "sand"]);
-    let stretch = contains(&["str", "stretch", "strech"]);
-    let indigo = contains(&[
+    let stretch = contains(&["str", "stretch", "strech", "stetch", "strch"]);
+    let indigo = normalized.contains("sky blue") || contains(&[
+        "skyblue",
         "bleach",
         "blich",
         "blech",

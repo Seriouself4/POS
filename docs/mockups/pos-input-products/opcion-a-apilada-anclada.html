@@ -1,0 +1,3174 @@
+<!DOCTYPE html>
+<html lang="es-MX">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Opción A — Apilada + Lista Anclada | Boutique PDV Mockup</title>
+<style>
+  :root {
+    --pos-text-scale: 1;
+    --pos-total-amount-size: calc(32px * var(--pos-text-scale, 1));
+
+    --bg-app: #e7e5e4;
+    --bg-surface: #efeeec;
+    --bg-panel: #f5f5f4;
+    --bg-input: #fafaf9;
+    --bg-btn: #efeeec;
+    --bg-btn-hover: #dfdcd9;
+    --bg-row-alt: #efeeec;
+    --bg-row-selected: #dbe7fb;
+    --bg-cant: #d9f0e1;
+
+    --bg-header: #292524;
+    --bg-header-sub: #44403c;
+    --bg-header-border: #1c1917;
+    --text-on-dark: #fafaf9;
+    --text-on-dark-muted: #d6d3d1;
+
+    --text-primary: #1c1917;
+    --text-muted: #57534e;
+    --text-cant: #14532d;
+    --border: #c7c2be;
+    --border-strong: #a8a29e;
+
+    --accent-blue: #1d4ed8;
+    --accent-green: #15803d;
+    --accent-amber: #b45309;
+    --accent-red: #b91c1c;
+
+    --warn-bg: #f6ebd1;
+    --warn-border: #b45309;
+    --warn-text: #78350f;
+
+    --danger-bg: #f5dcdc;
+    --danger-border: #b91c1c;
+    --danger-text: #7f1d1d;
+
+    --success-bg: #d9f0e1;
+    --success-border: #15803d;
+    --success-text: #14532d;
+
+    --harness-bg: #18181b;
+    --harness-border: #3f3f46;
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #d6d3d1;
+    color: var(--text-primary);
+    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    font-size: 13px;
+    line-height: 1.35;
+  }
+
+  /* ---- Review Harness Bar (outside .pos-window) ---- */
+  .review-harness {
+    position: sticky;
+    top: 0;
+    z-index: 90;
+    background: var(--harness-bg);
+    color: var(--text-on-dark);
+    border-bottom: 1px solid var(--harness-border);
+    padding: 8px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  .harness-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    min-width: 0;
+  }
+
+  .harness-title {
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: #fafaf9;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .harness-tag {
+    background: var(--accent-blue);
+    color: #fafaf9;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 3px;
+  }
+
+  .harness-link {
+    color: #e7e5e4;
+    background: #27272a;
+    border: 1px solid #52525b;
+    border-radius: 3px;
+    padding: 2px 8px;
+    text-decoration: none;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .harness-link:hover {
+    background: #3f3f46;
+  }
+
+  .harness-group {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    background: #27272a;
+    border: 1px solid #3f3f46;
+    border-radius: 4px;
+    padding: 3px 6px;
+  }
+
+  .harness-group-label {
+    color: #a8a29e;
+    font-weight: 600;
+    margin-right: 2px;
+  }
+
+  .harness-select,
+  .harness-btn {
+    background: #3f3f46;
+    color: #fafaf9;
+    border: 1px solid #52525b;
+    border-radius: 3px;
+    padding: 2px 7px;
+    font-family: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .harness-btn:hover,
+  .harness-select:hover {
+    background: #52525b;
+  }
+
+  .harness-btn.active {
+    background: var(--accent-blue);
+    border-color: #60a5fa;
+    font-weight: 700;
+  }
+
+  .harness-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: #f5f5f4;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  /* ---- Simulated Viewport Frame ---- */
+  .viewport-stage {
+    padding: 12px;
+    overflow-x: auto;
+    min-height: calc(100vh - 96px);
+  }
+
+  .pos-viewport-frame {
+    margin: 0 auto;
+    width: 100%;
+    max-width: 100%;
+    background: var(--bg-app);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 4px 16px rgba(28, 25, 23, 0.22);
+    overflow: auto;
+  }
+
+  .pos-window {
+    font-size: calc(13px * var(--pos-text-scale, 1));
+    line-height: 1.35;
+    color: var(--text-primary);
+    background: var(--bg-app);
+    min-height: 620px;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---- Authentic POS Topbar ---- */
+  .pos-topbar {
+    background: var(--bg-header);
+    color: var(--text-on-dark);
+    border-bottom: 1px solid var(--bg-header-border);
+    padding: 6px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 12px;
+    min-width: 0;
+  }
+
+  .topbar-left,
+  .topbar-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    min-width: 0;
+  }
+
+  .brand-title {
+    font-weight: 800;
+    font-size: 1.15em;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+  }
+
+  .topbar-badge {
+    font-size: 0.78em;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 3px;
+    background: var(--bg-header-sub);
+    color: var(--text-on-dark);
+    border: 1px solid var(--border-strong);
+    white-space: nowrap;
+  }
+
+  .topbar-badge.master {
+    background: #14532d;
+    border-color: #15803d;
+    color: #d9f0e1;
+  }
+
+  .topbar-badge.offline {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    color: var(--warn-text);
+  }
+
+  .topbar-meta {
+    color: var(--text-on-dark-muted);
+    font-size: 0.9em;
+    white-space: nowrap;
+  }
+
+  .topbar-meta strong {
+    color: var(--text-on-dark);
+  }
+
+  .topbar-logout {
+    background: var(--bg-header-sub);
+    color: var(--text-on-dark);
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    padding: 3px 9px;
+    font-family: inherit;
+    font-size: 0.85em;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .topbar-logout:hover {
+    background: #57534e;
+  }
+
+  /* ---- Contiguous Primary Navigation ---- */
+  .pos-nav {
+    background: var(--bg-header-sub);
+    border-bottom: 2px solid var(--bg-header-border);
+    padding: 5px 10px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .nav-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .nav-btn {
+    background: var(--bg-btn);
+    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    padding: 5px 10px;
+    font-family: inherit;
+    font-size: 0.92em;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+
+  .nav-btn:hover {
+    background: var(--bg-btn-hover);
+  }
+
+  .nav-btn.active {
+    background: var(--accent-blue);
+    color: #fafaf9;
+    border-color: #1e3a8a;
+  }
+
+  .fkey {
+    font-size: 0.78em;
+    font-weight: 800;
+    padding: 0 4px;
+    border-radius: 2px;
+    background: rgba(28, 25, 23, 0.14);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .nav-btn.active .fkey {
+    background: rgba(250, 250, 249, 0.22);
+  }
+
+  .btn-cobrar-nav {
+    background: var(--accent-green);
+    color: #fafaf9;
+    border: 1px solid #14532d;
+    border-radius: 3px;
+    padding: 5px 14px;
+    font-family: inherit;
+    font-size: 0.94em;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+    margin-left: auto;
+  }
+
+  .btn-cobrar-nav:hover {
+    background: #166534;
+  }
+
+  /* ---- Main Workspace ---- */
+  .pos-main {
+    flex: 1;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .view-panel {
+    display: none;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .view-panel.active {
+    display: flex;
+  }
+
+  .surface-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 12px;
+    min-width: 0;
+  }
+
+  .card-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 8px;
+    margin-bottom: 10px;
+  }
+
+  .card-title {
+    margin: 0;
+    font-size: 1.18em;
+    font-weight: 800;
+    color: var(--text-primary);
+  }
+
+  .card-subtitle {
+    font-size: 0.86em;
+    color: var(--text-muted);
+  }
+
+  /* ---- Banners ---- */
+  .banner {
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    padding: 7px 10px;
+    font-size: 0.92em;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .banner.warn {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    color: var(--warn-text);
+  }
+
+  .banner.danger {
+    background: var(--danger-bg);
+    border-color: var(--danger-border);
+    color: var(--danger-text);
+  }
+
+  .banner.success {
+    background: var(--success-bg);
+    border-color: var(--success-border);
+    color: var(--success-text);
+  }
+
+  .banner.info {
+    background: var(--bg-row-selected);
+    border-color: var(--accent-blue);
+    color: #1e3a8a;
+  }
+
+  .hidden {
+    display: none !important;
+  }
+
+  /* ---- Option A: Single Stacked Vertical Column ---- */
+  .stacked-column {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-width: 780px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .field-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    position: relative;
+  }
+
+  .field-label-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  label.pos-label {
+    font-weight: 700;
+    font-size: 0.94em;
+    color: var(--text-primary);
+  }
+
+  .field-hint {
+    font-size: 0.8em;
+    color: var(--text-muted);
+  }
+
+  .prov-badge {
+    font-size: 0.74em;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 3px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .prov-badge.inferred {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    color: var(--warn-text);
+  }
+
+  .prov-badge.manual {
+    background: var(--bg-row-selected);
+    border-color: var(--accent-blue);
+    color: #1e3a8a;
+  }
+
+  .prov-badge.loaded {
+    background: var(--success-bg);
+    border-color: var(--success-border);
+    color: var(--success-text);
+  }
+
+  .input-combo {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .pos-input {
+    flex: 1 1 180px;
+    min-width: 0;
+    width: 100%;
+    background: var(--bg-input);
+    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    padding: 7px 9px;
+    font-family: inherit;
+    font-size: 1em;
+    line-height: 1.3;
+  }
+
+  .pos-input:focus {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: -1px;
+    border-color: var(--accent-blue);
+  }
+
+  .pos-input:disabled {
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    border-color: var(--border);
+    cursor: not-allowed;
+  }
+
+  .pos-input.invalid {
+    border-color: var(--danger-border);
+    background: var(--danger-bg);
+  }
+
+  .field-error {
+    color: var(--danger-text);
+    background: var(--danger-bg);
+    border: 1px solid var(--danger-border);
+    border-radius: 3px;
+    padding: 3px 7px;
+    font-size: 0.84em;
+    font-weight: 600;
+  }
+
+  .field-note {
+    color: var(--warn-text);
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    border-radius: 3px;
+    padding: 3px 7px;
+    font-size: 0.83em;
+  }
+
+  .checkbox-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 2px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .checkbox-row input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent-blue);
+  }
+
+  /* ---- Buttons ---- */
+  .pos-btn {
+    background: var(--bg-btn);
+    color: var(--text-primary);
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    padding: 6px 12px;
+    font-family: inherit;
+    font-size: 0.92em;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .pos-btn:hover:not(:disabled) {
+    background: var(--bg-btn-hover);
+  }
+
+  .pos-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .pos-btn.primary {
+    background: var(--accent-blue);
+    color: #fafaf9;
+    border-color: #1e3a8a;
+  }
+
+  .pos-btn.primary:hover:not(:disabled) {
+    background: #1e40af;
+  }
+
+  .pos-btn.success {
+    background: var(--accent-green);
+    color: #fafaf9;
+    border-color: #14532d;
+  }
+
+  .pos-btn.success:hover:not(:disabled) {
+    background: #166534;
+  }
+
+  .pos-btn.danger {
+    background: var(--danger-bg);
+    color: var(--danger-text);
+    border-color: var(--danger-border);
+  }
+
+  .action-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+  }
+
+  /* ---- Option A: Anchored Popover Completion ---- */
+  .completion-anchor {
+    position: relative;
+    min-width: 0;
+  }
+
+  .completion-popover {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    z-index: 30;
+    margin-top: 2px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    box-shadow: 0 6px 16px rgba(28, 25, 23, 0.22);
+    max-height: 290px;
+    overflow-y: auto;
+  }
+
+  .completion-head {
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border);
+    padding: 4px 8px;
+    font-size: 0.8em;
+    color: var(--text-muted);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .completion-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+
+  .completion-item {
+    padding: 6px 9px;
+    border-bottom: 1px solid var(--bg-app);
+    cursor: pointer;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 4px 10px;
+    font-size: 0.92em;
+  }
+
+  .completion-item:last-child {
+    border-bottom: none;
+  }
+
+  .completion-item:hover {
+    background: var(--bg-surface);
+  }
+
+  .completion-item.highlighted {
+    background: var(--bg-row-selected);
+    outline: 1px solid var(--accent-blue);
+    outline-offset: -1px;
+  }
+
+  .completion-main {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .completion-meta {
+    font-size: 0.83em;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .completion-empty {
+    padding: 8px 10px;
+    font-size: 0.86em;
+    color: var(--text-muted);
+  }
+
+  /* ---- Thermal Label Preview ---- */
+  .label-block {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .label-preview-box {
+    background: var(--bg-surface);
+    border: 1px dashed var(--border-strong);
+    border-radius: 4px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+    overflow-x: auto;
+  }
+
+  .label-svg-wrap {
+    border: 1px solid var(--border-strong);
+    background: var(--bg-input);
+    padding: 2px;
+    max-width: 100%;
+  }
+
+  .label-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 10px;
+  }
+
+  .label-controls .field-row {
+    flex: 1 1 200px;
+  }
+
+  .label-controls .copies-wrap {
+    flex: 0 1 130px;
+  }
+
+  .printer-status {
+    font-size: 0.84em;
+    color: var(--text-muted);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 4px 8px;
+  }
+
+  /* ---- Tables ---- */
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    background: var(--bg-input);
+  }
+
+  table.pos-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.92em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  table.pos-table th {
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    text-align: left;
+    font-weight: 700;
+    padding: 7px 9px;
+    border-bottom: 1px solid var(--border-strong);
+    white-space: nowrap;
+  }
+
+  table.pos-table td {
+    padding: 7px 9px;
+    border-bottom: 1px solid var(--bg-app);
+    vertical-align: middle;
+  }
+
+  table.pos-table tbody tr:nth-child(even) {
+    background: var(--bg-row-alt);
+  }
+
+  table.pos-table tbody tr.selected {
+    background: var(--bg-row-selected);
+  }
+
+  table.pos-table td.num,
+  table.pos-table th.num {
+    text-align: right;
+  }
+
+  .qty-pill {
+    display: inline-block;
+    min-width: 28px;
+    text-align: center;
+    padding: 2px 7px;
+    border-radius: 3px;
+    background: var(--bg-cant);
+    color: var(--text-cant);
+    font-weight: 700;
+    border: 1px solid var(--success-border);
+  }
+
+  .delta-cell {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .delta-input {
+    width: 78px;
+    padding: 4px 6px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    font-family: inherit;
+    font-size: 0.92em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---- Venta (Full Width, No Side Catalog) ---- */
+  .sales-entry-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .sales-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 4px;
+  }
+
+  .sales-actions-left,
+  .sales-actions-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .sales-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+    justify-content: space-between;
+    gap: 10px;
+    border-top: 2px solid var(--border-strong);
+    padding-top: 10px;
+  }
+
+  .sales-total-box {
+    background: var(--bg-surface);
+    border: 2px solid var(--border-strong);
+    border-radius: 4px;
+    padding: 8px 16px;
+    min-width: 240px;
+    flex: 0 1 auto;
+    margin-left: auto;
+    text-align: right;
+  }
+
+  .sales-total-label {
+    font-size: 0.82em;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+
+  .pos-total-due-amount {
+    font-size: var(--pos-total-amount-size);
+    font-weight: 800;
+    line-height: 1.15;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary);
+  }
+
+  /* ---- Modal ---- */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    background: rgba(28, 25, 23, 0.56);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 14px;
+  }
+
+  .modal-dialog {
+    width: 100%;
+    max-width: 520px;
+    background: var(--bg-panel);
+    border: 2px solid var(--bg-header);
+    border-radius: 5px;
+    box-shadow: 0 10px 30px rgba(28, 25, 23, 0.35);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    font-size: calc(13px * var(--pos-text-scale, 1));
+  }
+
+  .modal-header {
+    background: var(--bg-header);
+    color: var(--text-on-dark);
+    padding: 9px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .modal-header h3 {
+    margin: 0;
+    font-size: 1.08em;
+  }
+
+  .modal-body {
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-height: 75vh;
+    overflow-y: auto;
+  }
+
+  .modal-total-panel {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 4px;
+    padding: 8px 12px;
+    text-align: right;
+  }
+
+  .modal-footer {
+    background: var(--bg-surface);
+    border-top: 1px solid var(--border);
+    padding: 8px 12px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .diag-readout {
+    font-size: 0.78em;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .status-toast {
+    font-size: 0.88em;
+    color: var(--text-primary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    padding: 6px 10px;
+  }
+
+  .char-counter {
+    font-size: 0.78em;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+</style>
+</head>
+<body>
+
+<!-- ==================== REVIEW HARNESS BAR ==================== -->
+<header class="review-harness" aria-label="Barra de revisión de prototipo">
+  <div class="harness-row">
+    <span class="harness-title">
+      <span class="harness-tag">Opción A</span>
+      Apilada + Lista Anclada
+    </span>
+    <a class="harness-link" href="./index.html">Índice</a>
+    <a class="harness-link" href="./opcion-b-secciones-en-linea.html">Ver Opción B</a>
+
+    <div class="harness-group">
+      <span class="harness-group-label">Viewport:</span>
+      <select id="harness-viewport" class="harness-select" aria-label="Tamaño de pantalla simulado">
+        <option value="auto">Auto (fluido)</option>
+        <option value="1920x1080">1920×1080</option>
+        <option value="1366x768">1366×768</option>
+        <option value="1280x800">1280×800</option>
+        <option value="1280x720">1280×720</option>
+        <option value="1024x768">1024×768</option>
+      </select>
+    </div>
+
+    <div class="harness-group">
+      <span class="harness-group-label">Escala texto:</span>
+      <select id="harness-scale" class="harness-select" aria-label="Escala de texto">
+        <option value="1">100%</option>
+        <option value="1.1">110%</option>
+        <option value="1.2">120%</option>
+        <option value="1.3">130%</option>
+        <option value="1.4">140%</option>
+        <option value="1.5">150%</option>
+      </select>
+      <button type="button" id="harness-scale-reset" class="harness-btn">Restablecer (100%)</button>
+    </div>
+
+    <div class="harness-group">
+      <span class="harness-group-label">Estado / Rol:</span>
+      <select id="harness-state" class="harness-select" aria-label="Estado o rol de prueba">
+        <option value="create">Nueva Prenda / Modificar producto</option>
+        <option value="edit">Actualizar Prenda / Modificar producto</option>
+        <option value="prices">Actualizar Precio / Modificar producto</option>
+        <option value="readonly">Solo lectura (Cajero)</option>
+        <option value="validation_error">Error de validación</option>
+      </select>
+    </div>
+
+    <label class="harness-check">
+      <input type="checkbox" id="harness-offline">
+      Simular sin conexión
+    </label>
+  </div>
+
+  <div class="harness-row">
+    <span class="harness-group-label">Escenarios rápidos:</span>
+    <button type="button" class="harness-btn" data-scenario="bl_tab">Bl + Tab (9+ prendas)</button>
+    <button type="button" class="harness-btn" data-scenario="bleach_tab">Bleach + Tab</button>
+    <button type="button" class="harness-btn" data-scenario="levis">Levis 501 Azul 36</button>
+    <button type="button" class="harness-btn" data-scenario="bleach_vaquero">Bleach Vaquero 36</button>
+    <button type="button" class="harness-btn" data-scenario="collision">Colisión "Pantalón 32"</button>
+    <button type="button" class="harness-btn" data-scenario="scan_exact">Escaneo 0007501001234</button>
+    <button type="button" class="harness-btn" data-scenario="dup_name">Nombre duplicado</button>
+  </div>
+</header>
+
+<!-- ==================== SIMULATED POS VIEWPORT ==================== -->
+<div class="viewport-stage">
+  <div id="pos-viewport-frame" class="pos-viewport-frame">
+    <div id="pos-window" class="pos-window">
+
+      <!-- Authentic POS Topbar -->
+      <div class="pos-topbar">
+        <div class="topbar-left">
+          <span class="brand-title">Boutique PDV</span>
+          <span id="topbar-master-badge" class="topbar-badge master">Master</span>
+          <span class="topbar-meta">Sucursal Centro</span>
+          <span class="topbar-meta">Cajero: <strong id="topbar-cashier">Admin Tienda</strong></span>
+        </div>
+        <div class="topbar-right">
+          <span class="topbar-meta">Por enviar: <strong class="tabular">0</strong></span>
+          <span id="topbar-offline-note" class="topbar-badge offline hidden">Sin conexión (solo consulta y venta local)</span>
+          <button type="button" class="topbar-logout" id="btn-logout-demo">Salir / cambiar</button>
+        </div>
+      </div>
+
+      <!-- Strictly Contiguous Navigation -->
+      <nav class="pos-nav" aria-label="Navegación principal">
+        <div class="nav-tabs">
+          <button type="button" class="nav-btn" data-nav="venta" id="nav-venta"><span class="fkey">F1</span> Venta</button>
+          <button type="button" class="nav-btn" data-nav="clientes" title="Módulo fuera del alcance de este mockup"><span class="fkey">F2</span> Clientes</button>
+          <button type="button" class="nav-btn active" data-nav="productos" id="nav-productos"><span class="fkey">F3</span> Productos</button>
+          <button type="button" class="nav-btn" data-nav="inventario" title="Módulo fuera del alcance de este mockup"><span class="fkey">F4</span> Inventario</button>
+          <button type="button" class="nav-btn" data-nav="corte" title="Módulo fuera del alcance de este mockup"><span class="fkey">F5</span> Corte</button>
+          <button type="button" class="nav-btn" data-nav="config" title="Módulo fuera del alcance de este mockup"><span class="fkey">F6</span> Configuración</button>
+          <button type="button" class="nav-btn" data-nav="historial" id="nav-historial"><span class="fkey">F7</span> Historial</button>
+        </div>
+        <button type="button" class="btn-cobrar-nav" id="btn-nav-cobrar">Cobrar</button>
+      </nav>
+
+      <!-- Main Area -->
+      <main class="pos-main">
+        <div id="global-toast" class="status-toast hidden" role="status" aria-live="polite"></div>
+
+        <!-- ==================== F3 PRODUCTOS (OPCIÓN A) ==================== -->
+        <section id="view-productos" class="view-panel active" aria-label="Gestión de productos">
+          <div class="surface-card">
+            <div class="card-header">
+              <div>
+                <h1 id="prod-heading" class="card-title">Nueva Prenda / Modificar producto</h1>
+                <div class="card-subtitle">Opción A: columna vertical única con lista de coincidencias anclada bajo el campo activo.</div>
+              </div>
+              <span id="prod-role-pill" class="prov-badge loaded">Permisos completos</span>
+            </div>
+
+            <div id="prod-role-banner" class="banner info hidden"></div>
+            <div id="prod-offline-banner" class="banner warn hidden">
+              Sin conexión con Master: guardar cambios y ajustes quedan restringidos. La búsqueda, lectura y venta siguen disponibles.
+            </div>
+            <div id="prod-validation-summary" class="banner danger hidden"></div>
+
+            <!-- Single Stacked Vertical Column (Exact order 1..11) -->
+            <div class="stacked-column">
+
+              <!-- 1. Código o nombre de producto -->
+              <div class="field-row">
+                <div class="field-label-line">
+                  <label class="pos-label" for="prod-barcode">Código o nombre de producto</label>
+                  <span class="field-hint">Enter busca/carga · Tab completa prefijo · Esc cierra lista</span>
+                </div>
+                <div class="completion-anchor">
+                  <input id="prod-barcode" class="pos-input tabular" type="text" autocomplete="off"
+                    placeholder="Escanea código o escribe nombre de prenda (ej. Bl, Bleach, 0007501001234)">
+                  <div id="comp-prod-barcode" class="completion-popover hidden" role="listbox" aria-label="Sugerencias de código o producto"></div>
+                </div>
+                <div id="err-prod-barcode" class="field-error hidden"></div>
+                <div id="note-prod-barcode" class="field-note hidden"></div>
+              </div>
+
+              <!-- 2. Descripción de la prenda -->
+              <div class="field-row">
+                <div class="field-label-line">
+                  <label class="pos-label" for="prod-name">Descripción de la prenda</label>
+                  <span class="field-hint">Infiere talla/color automáticamente solo si no están editados ni cargados</span>
+                </div>
+                <div class="completion-anchor">
+                  <input id="prod-name" class="pos-input" type="text" autocomplete="off"
+                    placeholder="Ej. Pantalón Levis 501 Azul 36">
+                  <div id="comp-prod-name" class="completion-popover hidden" role="listbox" aria-label="Sugerencias de descripción"></div>
+                </div>
+                <div id="err-prod-name" class="field-error hidden"></div>
+                <div id="note-prod-parser" class="field-note hidden"></div>
+              </div>
+
+              <!-- 3. Categoría -->
+              <div class="field-row">
+                <div class="field-label-line">
+                  <label class="pos-label" for="prod-category">Categoría</label>
+                </div>
+                <div class="completion-anchor">
+                  <input id="prod-category" class="pos-input" type="text" autocomplete="off"
+                    placeholder="Ej. Pantalones, Camisas, Playeras">
+                  <div id="comp-prod-category" class="completion-popover hidden" role="listbox" aria-label="Sugerencias de categoría"></div>
+                </div>
+              </div>
+
+              <!-- 4. Talla (blank default) -->
+              <div class="field-row">
+                <div class="field-label-line">
+                  <label class="pos-label" for="prod-size">Talla</label>
+                  <span id="prov-size" class="prov-badge">Sin dato</span>
+                </div>
+                <div class="completion-anchor">
+                  <input id="prod-size" class="pos-input" type="text" autocomplete="off" value=""
+                    placeholder="Sin definir — ej. CH, M, G, 32, 36">
+                  <div id="comp-prod-size" class="completion-popover hidden" role="listbox" aria-label="Sugerencias de talla"></div>
+                </div>
+              </div>
+
+              <!-- 5. Color (blank default) -->
+              <div class="field-row">
+                <div class="field-label-line">
+                  <label class="pos-label" for="prod-color">Color</label>
+                  <span id="prov-color" class="prov-badge">Sin dato</span>
+                </div>
+                <div class="completion-anchor">
+                  <input id="prod-color" class="pos-input" type="text" autocomplete="off" value=""
+                    placeholder="Sin definir — ej. Azul, Negro, Bleach azul">
+                  <div id="comp-prod-color" class="completion-popover hidden" role="listbox" aria-label="Sugerencias de color"></div>
+                </div>
+              </div>
+
+              <!-- 6. Precio -->
+              <div class="field-row">
+                <div class="field-label-line">
+                  <label class="pos-label" for="prod-price">Precio</label>
+                  <span class="field-hint">MXN (hasta 2 decimales, máx. 9,999,999.99)</span>
+                </div>
+                <input id="prod-price" class="pos-input tabular" type="text" inputmode="decimal"
+                  placeholder="Ej. 899.00">
+                <div id="err-prod-price" class="field-error hidden"></div>
+              </div>
+
+              <!-- 7. Costo -->
+              <div class="field-row">
+                <div class="field-label-line">
+                  <label class="pos-label" for="prod-cost">Costo</label>
+                  <span class="field-hint">MXN opcional (si se captura, máx. 2 decimales)</span>
+                </div>
+                <input id="prod-cost" class="pos-input tabular" type="text" inputmode="decimal"
+                  placeholder="Ej. 510.00">
+                <div id="err-prod-cost" class="field-error hidden"></div>
+              </div>
+
+              <!-- 8. Activo -->
+              <div class="field-row">
+                <label class="checkbox-row" for="prod-active">
+                  <input id="prod-active" type="checkbox" checked>
+                  Activo (disponible para venta y búsqueda)
+                </label>
+              </div>
+
+              <!-- 9. Action Bar -->
+              <div class="action-bar">
+                <button type="button" id="btn-prod-save" class="pos-btn primary">Guardar Prenda</button>
+                <button type="button" id="btn-prod-gen-barcode" class="pos-btn">Generar código</button>
+                <button type="button" id="btn-prod-clear" class="pos-btn">Limpiar / Nueva Prenda</button>
+              </div>
+
+              <!-- 10. Etiqueta térmica (50×25 mm) -->
+              <div class="surface-card" style="background: var(--bg-surface);">
+                <div class="card-header">
+                  <h2 class="card-title" style="font-size: 1.05em;">Etiqueta térmica (50×25 mm)</h2>
+                  <span class="field-hint">Vista previa inline SVG</span>
+                </div>
+                <div class="label-block">
+                  <div class="label-preview-box">
+                    <div class="label-svg-wrap" id="label-svg-container" aria-label="Vista previa de etiqueta térmica"></div>
+                    <div class="field-hint">Escala 50×25 mm · Código de barras generado localmente sin recursos externos</div>
+                  </div>
+                  <div class="label-controls">
+                    <div class="field-row">
+                      <div class="field-label-line">
+                        <label class="pos-label" for="prod-label-text">Texto de etiqueta</label>
+                        <span id="prod-label-counter" class="char-counter">0 / 32</span>
+                      </div>
+                      <input id="prod-label-text" class="pos-input" type="text" maxlength="32"
+                        placeholder="Texto corto para impresión térmica">
+                    </div>
+                    <div class="field-row copies-wrap">
+                      <label class="pos-label" for="prod-label-copies">Copias (1–100)</label>
+                      <input id="prod-label-copies" class="pos-input tabular" type="text" value="1">
+                    </div>
+                    <button type="button" id="btn-print-label" class="pos-btn">Imprimir etiqueta</button>
+                  </div>
+                  <div id="err-prod-copies" class="field-error hidden"></div>
+                  <div id="printer-status" class="printer-status">Impresora térmica: Lista (Zebra ZD220 simulada · 50×25 mm)</div>
+                </div>
+              </div>
+
+              <!-- 11. Existencias por Sucursal -->
+              <div class="surface-card" style="background: var(--bg-surface);">
+                <div class="card-header">
+                  <h2 class="card-title" style="font-size: 1.05em;">Existencias por Sucursal</h2>
+                  <span id="stock-scope-note" class="field-hint">Sucursal Centro y Norte</span>
+                </div>
+                <div class="table-wrap">
+                  <table class="pos-table" id="stock-table">
+                    <thead>
+                      <tr>
+                        <th>Sucursal</th>
+                        <th class="num">Existencia</th>
+                        <th id="stock-adjust-col-head">Ajuste (+/-)</th>
+                      </tr>
+                    </thead>
+                    <tbody id="stock-tbody"></tbody>
+                  </table>
+                </div>
+                <div id="err-stock-delta" class="field-error hidden" style="margin-top: 6px;"></div>
+              </div>
+
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== F1 VENTA (FULL WIDTH) ==================== -->
+        <section id="view-venta" class="view-panel" aria-label="Punto de venta">
+          <div class="surface-card">
+            <div class="card-header">
+              <div>
+                <h1 class="card-title">Ticket de Venta Actual</h1>
+                <div class="card-subtitle">Ancho completo sin el panel lateral de catálogo; búsqueda bajo demanda con Enter o Tab.</div>
+              </div>
+              <span class="prov-badge loaded tabular" id="sales-lines-badge">2 líneas</span>
+            </div>
+
+            <div class="sales-entry-bar">
+              <div class="field-row">
+                <div class="field-label-line">
+                  <label class="pos-label" for="sales-barcode-input">Escanear código o buscar prenda</label>
+                  <span class="field-hint">No agrega una fila arbitraria al presionar Enter sin coincidencia exacta</span>
+                </div>
+                <div class="input-combo">
+                  <div class="completion-anchor" style="flex: 1 1 280px;">
+                    <input id="sales-barcode-input" class="pos-input tabular" type="text" autocomplete="off"
+                      placeholder="Escanea código o escribe nombre (ej. Bl, Bleach, 0007501001234)">
+                    <div id="comp-sales-barcode" class="completion-popover hidden" role="listbox" aria-label="Sugerencias para ticket"></div>
+                  </div>
+                  <button type="button" id="btn-sales-search" class="pos-btn">Buscar / Agregar</button>
+                  <button type="button" id="btn-sales-add-explicit" class="pos-btn primary" disabled>Agregar prenda</button>
+                </div>
+                <div id="sales-search-msg" class="field-note hidden"></div>
+              </div>
+
+              <div class="sales-toolbar">
+                <div class="sales-actions-left">
+                  <button type="button" id="btn-sales-plus-one" class="pos-btn">+1 prenda seleccionada</button>
+                  <button type="button" id="btn-sales-remove" class="pos-btn danger">DEL Quitar</button>
+                </div>
+                <div class="sales-actions-right">
+                  <button type="button" class="pos-btn" data-quick-action="F9 Cambio"><span class="fkey">F9</span> Cambio</button>
+                  <button type="button" class="pos-btn" data-quick-action="F10 Reimprimir"><span class="fkey">F10</span> Reimprimir</button>
+                  <button type="button" class="pos-btn" id="btn-sales-history"><span class="fkey">F7</span> Historial</button>
+                  <button type="button" class="pos-btn success" id="btn-sales-cobrar"><span class="fkey">F12</span> Cobrar</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="table-wrap" style="margin-top: 8px;">
+              <table class="pos-table">
+                <thead>
+                  <tr>
+                    <th>Código</th>
+                    <th>Descripción</th>
+                    <th>Talla</th>
+                    <th>Color</th>
+                    <th class="num">Cant.</th>
+                    <th class="num">Precio</th>
+                    <th class="num">Importe</th>
+                  </tr>
+                </thead>
+                <tbody id="sales-tbody"></tbody>
+              </table>
+            </div>
+
+            <div class="sales-footer">
+              <div class="field-hint">
+                Selecciona una línea para usar <strong>+1 prenda seleccionada</strong> o <strong>DEL Quitar</strong>.<br>
+                Tamaño calculado de total en Venta: <span id="diag-sales-total-px" class="tabular">—</span>
+              </div>
+              <div class="sales-total-box">
+                <div class="sales-total-label">TOTAL A PAGAR</div>
+                <div id="sales-total-amount" class="pos-total-due-amount">$0.00</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+      </main>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== MODAL: COBRAR VENTA (F12) ==================== -->
+<div id="modal-cobrar" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-cobrar-title">
+  <div class="modal-dialog">
+    <div class="modal-header">
+      <h3 id="modal-cobrar-title">Cobrar Venta (F12 Cobrar)</h3>
+      <button type="button" class="pos-btn" id="btn-cobrar-close-x">Cerrar (Esc)</button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-total-panel">
+        <div class="sales-total-label">Total a cobrar</div>
+        <div id="modal-total-amount" class="pos-total-due-amount">$0.00</div>
+        <div class="diag-readout">
+          Diagnóstico tipografía: modal <span id="diag-modal-px">—</span> · Venta <span id="diag-venta-px-ref">—</span>
+        </div>
+      </div>
+
+      <div class="field-row">
+        <label class="pos-label" for="pay-received">Efectivo recibido (MXN)</label>
+        <input id="pay-received" class="pos-input tabular" type="text" inputmode="decimal" placeholder="Ej. 1500.00">
+        <div id="err-pay-received" class="field-error hidden"></div>
+      </div>
+
+      <div class="banner success" id="pay-change-box">
+        <span>Cambio estimado:</span>
+        <strong id="pay-change-amount" class="tabular">$0.00</strong>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="pos-btn" id="btn-cobrar-cancel">Cancelar</button>
+      <button type="button" class="pos-btn success" id="btn-cobrar-confirm">Confirmar cobro (Demo)</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== MODAL: HISTORIAL (F7) ==================== -->
+<div id="modal-historial" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-hist-title">
+  <div class="modal-dialog">
+    <div class="modal-header">
+      <h3 id="modal-hist-title">F7 Historial reciente (Demo)</h3>
+      <button type="button" class="pos-btn" id="btn-hist-close">Cerrar (Esc)</button>
+    </div>
+    <div class="modal-body">
+      <div class="table-wrap">
+        <table class="pos-table">
+          <thead>
+            <tr>
+              <th>Folio</th>
+              <th>Hora</th>
+              <th>Cajero</th>
+              <th class="num">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td class="tabular">T-00412</td><td class="tabular">10:18</td><td>Admin Tienda</td><td class="num">$899.00</td></tr>
+            <tr><td class="tabular">T-00411</td><td class="tabular">09:54</td><td>Cajero Turno</td><td class="num">$649.00</td></tr>
+            <tr><td class="tabular">T-00410</td><td class="tabular">09:22</td><td>Cajero Turno</td><td class="num">$199.00</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="pos-btn" id="btn-hist-ok">Aceptar</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ==================== SHARED PURE JS CORE (BEGIN) ==================== */
+(function (global) {
+  'use strict';
+
+  var PRODUCTS = [
+    { barcode: '0007501001234', name: 'Pantalón Levis 501 Azul 36', category: 'Pantalones', size: '36', color: 'Azul', priceCents: 89900, costCents: 51000, active: true, stock: { centro: 5, norte: 3 } },
+    { barcode: '0007501001235', name: 'Pantalón Levis 501 Negro 32', category: 'Pantalones', size: '32', color: 'Negro', priceCents: 89900, costCents: 51000, active: true, stock: { centro: 4, norte: 2 } },
+    { barcode: '7501002003001', name: 'Pantalón Mezclilla Stretch Bleach Vaquero 36', category: 'Pantalones', size: '36', color: 'Bleach', priceCents: 64900, costCents: 34000, active: true, stock: { centro: 7, norte: 1 } },
+    { barcode: '7501002003002', name: 'Camisa Manga Larga Bleach Azul', category: 'Camisas', size: 'M', color: 'Bleach azul', priceCents: 42000, costCents: 21000, active: true, stock: { centro: 3, norte: 5 } },
+    { barcode: '7501002003003', name: 'Camisa Manga Larga Bleach Negro', category: 'Camisas', size: 'G', color: 'Negro', priceCents: 42000, costCents: 21000, active: true, stock: { centro: 6, norte: 2 } },
+    { barcode: '7501003004010', name: 'Playera Básica Algodón', category: 'Playeras', size: 'CH', color: 'Blanco', priceCents: 19900, costCents: 9000, active: true, stock: { centro: 12, norte: 8 } },
+    { barcode: '7501003004011', name: 'Playera Básica Algodón', category: 'Playeras', size: 'M', color: 'Azul marino', priceCents: 19900, costCents: 9000, active: true, stock: { centro: 9, norte: 6 } },
+    { barcode: '7501004005001', name: 'Bleach Chamarra Mezclilla 34', category: 'Chamarras', size: '34', color: 'Bleach', priceCents: 78000, costCents: 41000, active: true, stock: { centro: 2, norte: 4 } },
+    { barcode: '7501004005002', name: 'Bleach Chaleco Urbano M', category: 'Chalecos', size: 'M', color: 'Bleach', priceCents: 54000, costCents: 28000, active: true, stock: { centro: 4, norte: 1 } },
+    { barcode: '7501004005003', name: 'Bleach Falda Corta 28', category: 'Faldas', size: '28', color: 'Bleach', priceCents: 46000, costCents: 22000, active: true, stock: { centro: 3, norte: 3 } },
+    { barcode: '7501004005004', name: 'Bleach Overol Clásico 30', category: 'Overoles', size: '30', color: 'Bleach', priceCents: 82000, costCents: 43000, active: true, stock: { centro: 2, norte: 2 } },
+    { barcode: '7501004005005', name: 'Bleach Pantalón Recto 32', category: 'Pantalones', size: '32', color: 'Bleach', priceCents: 63000, costCents: 33000, active: true, stock: { centro: 5, norte: 4 } },
+    { barcode: '7501004005006', name: 'Bleach Short Verano 30', category: 'Shorts', size: '30', color: 'Bleach', priceCents: 39000, costCents: 19000, active: true, stock: { centro: 8, norte: 3 } },
+    { barcode: '7501004005007', name: 'Bleach Camisa Casual G', category: 'Camisas', size: 'G', color: 'Bleach', priceCents: 44000, costCents: 21500, active: true, stock: { centro: 4, norte: 5 } },
+    { barcode: '7501004005008', name: 'Bleach Pantalón Slim 34', category: 'Pantalones', size: '34', color: 'Bleach', priceCents: 65000, costCents: 34500, active: true, stock: { centro: 6, norte: 2 } },
+    { barcode: '7501004005009', name: 'Blusa Satinada Roja', category: 'Blusas', size: 'CH', color: 'Roja', priceCents: 38000, costCents: 18000, active: true, stock: { centro: 5, norte: 4 } },
+    { barcode: '7501005006001', name: 'Pantalón Modelo 32 Negro 34', category: 'Pantalones', size: '34', color: 'Negro', priceCents: 72000, costCents: 37000, active: true, stock: { centro: 3, norte: 1 } }
+  ];
+
+  var MARKER_WORDS = {
+    modelo: true,
+    mod: true,
+    model: true,
+    no: true,
+    ref: true,
+    codigo: true,
+    largo: true,
+    l: true
+  };
+
+  function normalizeText(s) {
+    return String(s == null ? '' : s)
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function formatMoney(cents) {
+    var safe = Number(cents || 0);
+    var neg = safe < 0;
+    var abs = Math.abs(Math.round(safe));
+    var whole = Math.floor(abs / 100);
+    var frac = String(abs % 100).padStart(2, '0');
+    var wholeStr = String(whole).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return (neg ? '-' : '') + '$' + wholeStr + '.' + frac;
+  }
+
+  function centsToPlain(cents) {
+    if (cents == null) return '';
+    var abs = Math.round(Number(cents));
+    var whole = Math.floor(abs / 100);
+    var frac = String(abs % 100).padStart(2, '0');
+    return whole + '.' + frac;
+  }
+
+  function getExactBarcodeMatch(query, catalog) {
+    var list = catalog || PRODUCTS;
+    var q = String(query == null ? '' : query).trim();
+    if (!q) return null;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].barcode === q) return list[i];
+    }
+    if (/^\d+$/.test(q)) {
+      var stripped = q.replace(/^0+/, '') || '0';
+      var matches = [];
+      for (var j = 0; j < list.length; j++) {
+        if (/^\d+$/.test(list[j].barcode)) {
+          var bStrip = list[j].barcode.replace(/^0+/, '') || '0';
+          if (bStrip === stripped) matches.push(list[j]);
+        }
+      }
+      if (matches.length === 1) return matches[0];
+    }
+    return null;
+  }
+
+  function computeLcp(strings) {
+    if (!strings || strings.length === 0) return '';
+    var first = strings[0];
+    var len = first.length;
+    for (var i = 1; i < strings.length; i++) {
+      var s = strings[i];
+      if (s.length < len) len = s.length;
+      for (var j = 0; j < len; j++) {
+        if (s.charAt(j) !== first.charAt(j)) {
+          len = j;
+          break;
+        }
+      }
+      if (len === 0) return '';
+    }
+    return first.slice(0, len);
+  }
+
+  function canonicalPrefixFromNormalized(original, normLen) {
+    var cleaned = String(original || '').replace(/\s+/g, ' ').trim();
+    var out = '';
+    var normCount = 0;
+    for (var i = 0; i < cleaned.length && normCount < normLen; i++) {
+      var ch = cleaned.charAt(i);
+      out += ch;
+      var nch = ch.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+      normCount += nch.length;
+    }
+    return out;
+  }
+
+  function completeProducts(query, limit, catalog) {
+    var maxItems = (typeof limit === 'number' && limit > 0) ? limit : 8;
+    var list = catalog || PRODUCTS;
+    var raw = String(query == null ? '' : query).trim();
+    var normQ = normalizeText(raw);
+    if (!normQ) {
+      return {
+        query: raw,
+        normQuery: '',
+        mode: 'empty',
+        matches: [],
+        visible: [],
+        totalMatches: 0,
+        uniqueProduct: false,
+        commonPrefix: '',
+        exactBarcodeMatch: null
+      };
+    }
+
+    var exact = getExactBarcodeMatch(raw, list);
+    var isDigits = /^\d+$/.test(raw);
+    var matched = [];
+
+    if (isDigits) {
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].barcode.indexOf(raw) === 0) {
+          matched.push({ item: list[i], rank: list[i].barcode === raw ? 0 : 1 });
+        }
+      }
+      if (matched.length === 0 && exact) {
+        matched.push({ item: exact, rank: 0 });
+      }
+    } else {
+      for (var k = 0; k < list.length; k++) {
+        var p = list[k];
+        var nName = normalizeText(p.name);
+        if (nName.indexOf(normQ) === 0) {
+          matched.push({ item: p, rank: nName === normQ ? 0 : 1 });
+        } else if (p.barcode.indexOf(raw) === 0) {
+          matched.push({ item: p, rank: 2 });
+        }
+      }
+      if (matched.length === 0) {
+        for (var m = 0; m < list.length; m++) {
+          var p2 = list[m];
+          if (normalizeText(p2.name).indexOf(normQ) !== -1) {
+            matched.push({ item: p2, rank: 3 });
+          }
+        }
+      }
+    }
+
+    matched.sort(function (a, b) {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      var cName = normalizeText(a.item.name).localeCompare(normalizeText(b.item.name));
+      if (cName !== 0) return cName;
+      return a.item.barcode.localeCompare(b.item.barcode);
+    });
+
+    var fullItems = matched.map(function (entry) { return entry.item; });
+    var totalMatches = fullItems.length;
+    var commonPrefix = '';
+
+    if (totalMatches > 0) {
+      if (isDigits) {
+        commonPrefix = computeLcp(fullItems.map(function (it) { return it.barcode; }));
+      } else {
+        var allNamePrefix = fullItems.every(function (it) {
+          return normalizeText(it.name).indexOf(normQ) === 0;
+        });
+        if (allNamePrefix) {
+          var normNames = fullItems.map(function (it) { return normalizeText(it.name); });
+          var lcpNorm = computeLcp(normNames);
+          commonPrefix = canonicalPrefixFromNormalized(fullItems[0].name, lcpNorm.length);
+        }
+      }
+    }
+
+    return {
+      query: raw,
+      normQuery: normQ,
+      mode: isDigits ? 'barcode' : 'name',
+      matches: fullItems,
+      visible: fullItems.slice(0, maxItems),
+      totalMatches: totalMatches,
+      uniqueProduct: totalMatches === 1,
+      commonPrefix: commonPrefix,
+      exactBarcodeMatch: exact
+    };
+  }
+
+  function completeCatalogField(field, query, limit, catalog) {
+    var maxItems = (typeof limit === 'number' && limit > 0) ? limit : 8;
+    var list = catalog || PRODUCTS;
+    var raw = String(query == null ? '' : query).trim();
+    var normQ = normalizeText(raw);
+
+    var seen = Object.create(null);
+    var values = [];
+    for (var i = 0; i < list.length; i++) {
+      var val = String(list[i][field] || '').trim();
+      if (!val) continue;
+      var nVal = normalizeText(val);
+      if (!seen[nVal]) {
+        seen[nVal] = val;
+        values.push(val);
+      }
+    }
+
+    var matched = values.filter(function (v) {
+      if (!normQ) return true;
+      return normalizeText(v).indexOf(normQ) === 0;
+    });
+
+    matched.sort(function (a, b) {
+      return normalizeText(a).localeCompare(normalizeText(b));
+    });
+
+    var commonPrefix = '';
+    if (matched.length > 0) {
+      var lcpNorm = computeLcp(matched.map(normalizeText));
+      commonPrefix = canonicalPrefixFromNormalized(matched[0], lcpNorm.length);
+    }
+
+    return {
+      field: field,
+      query: raw,
+      normQuery: normQ,
+      matches: matched,
+      visible: matched.slice(0, maxItems),
+      totalMatches: matched.length,
+      uniqueMatch: matched.length === 1,
+      commonPrefix: commonPrefix
+    };
+  }
+
+  function tokenizeRaw(text) {
+    var tokens = [];
+    var re = /\S+/g;
+    var m;
+    while ((m = re.exec(String(text || ''))) !== null) {
+      var cleaned = m[0].replace(/^[,.;:()\[\]"]+/, '').replace(/[,.;:()\[\]"]+$/, '');
+      if (!cleaned) continue;
+      tokens.push({
+        raw: cleaned,
+        norm: normalizeText(cleaned),
+        start: m.index,
+        end: m.index + m[0].length
+      });
+    }
+    return tokens;
+  }
+
+  function buildVocab(products) {
+    var list = products || PRODUCTS;
+    var colorMap = Object.create(null);
+    var sizeMap = Object.create(null);
+    var modelSet = Object.create(null);
+
+    for (var i = 0; i < list.length; i++) {
+      var p = list[i];
+      var col = String(p.color || '').trim();
+      if (col) {
+        var nCol = normalizeText(col);
+        if (!colorMap[nCol]) colorMap[nCol] = col;
+      }
+      var sz = String(p.size || '').trim();
+      if (sz) {
+        var nSz = normalizeText(sz);
+        if (!sizeMap[nSz]) sizeMap[nSz] = sz;
+      }
+    }
+
+    for (var j = 0; j < list.length; j++) {
+      var prod = list[j];
+      var pSizeNorm = normalizeText(prod.size || '');
+      var toks = tokenizeRaw(prod.name || '');
+      for (var t = 0; t < toks.length; t++) {
+        var tok = toks[t];
+        var prev = t > 0 ? toks[t - 1].norm : '';
+        if (MARKER_WORDS[prev] && tok.norm) {
+          modelSet[tok.norm] = true;
+        }
+        if (/^\d{1,5}$/.test(tok.norm) && pSizeNorm && tok.norm !== pSizeNorm) {
+          modelSet[tok.norm] = true;
+        }
+      }
+    }
+
+    var colors = Object.keys(colorMap).map(function (nCol) {
+      return {
+        norm: nCol,
+        canonical: colorMap[nCol],
+        tokens: nCol.split(' ')
+      };
+    });
+    colors.sort(function (a, b) {
+      if (b.tokens.length !== a.tokens.length) return b.tokens.length - a.tokens.length;
+      return b.norm.length - a.norm.length;
+    });
+
+    var collidingSizeModels = Object.create(null);
+    Object.keys(modelSet).forEach(function (mTok) {
+      if (sizeMap[mTok]) collidingSizeModels[mTok] = true;
+    });
+
+    return {
+      colors: colors,
+      colorMap: colorMap,
+      sizes: sizeMap,
+      models: modelSet,
+      collidingSizeModels: collidingSizeModels
+    };
+  }
+
+  function parseDescription(description, vocab) {
+    var v = vocab || buildVocab(PRODUCTS);
+    var tokens = tokenizeRaw(description);
+    if (tokens.length === 0) {
+      return { color: null, size: null, collision: false, colorAmbiguous: false, protectedTokens: [] };
+    }
+
+    var protectedIdx = Object.create(null);
+    var consumedIdx = Object.create(null);
+    var protectedList = [];
+
+    for (var i = 0; i < tokens.length; i++) {
+      var tok = tokens[i];
+      var prev = i > 0 ? tokens[i - 1].norm : '';
+      if (MARKER_WORDS[prev] || /^l\d{1,2}$/.test(tok.norm)) {
+        protectedIdx[i] = true;
+        protectedList.push(tok.raw);
+      }
+    }
+
+    var matchedColors = [];
+    var seenColors = Object.create(null);
+    for (var pos = 0; pos < tokens.length; ) {
+      if (consumedIdx[pos] || protectedIdx[pos]) {
+        pos++;
+        continue;
+      }
+      var best = null;
+      for (var c = 0; c < v.colors.length; c++) {
+        var entry = v.colors[c];
+        var len = entry.tokens.length;
+        if (pos + len > tokens.length) continue;
+        var ok = true;
+        for (var k = 0; k < len; k++) {
+          if (consumedIdx[pos + k] || protectedIdx[pos + k] || tokens[pos + k].norm !== entry.tokens[k]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          best = entry;
+          break;
+        }
+      }
+      if (best) {
+        for (var m = 0; m < best.tokens.length; m++) {
+          consumedIdx[pos + m] = true;
+        }
+        if (!seenColors[best.norm]) {
+          seenColors[best.norm] = true;
+          matchedColors.push(best.canonical);
+        }
+        pos += best.tokens.length;
+      } else {
+        pos++;
+      }
+    }
+
+    var colorAmbiguous = matchedColors.length > 1;
+    var color = matchedColors.length === 1 ? matchedColors[0] : null;
+
+    var unambiguousSizes = [];
+    var collidingHits = [];
+
+    for (var s = 0; s < tokens.length; s++) {
+      if (consumedIdx[s] || protectedIdx[s]) continue;
+      var sNorm = tokens[s].norm;
+      if (!v.sizes[sNorm]) continue;
+      if (v.models[sNorm] && !v.collidingSizeModels[sNorm]) continue;
+      if (v.collidingSizeModels[sNorm]) {
+        collidingHits.push(v.sizes[sNorm]);
+      } else {
+        unambiguousSizes.push(v.sizes[sNorm]);
+      }
+    }
+
+    var size = null;
+    var collision = false;
+    if (unambiguousSizes.length > 0) {
+      size = unambiguousSizes[unambiguousSizes.length - 1];
+    } else if (collidingHits.length > 0) {
+      size = null;
+      collision = true;
+    }
+
+    return {
+      color: color,
+      size: size,
+      collision: collision,
+      colorAmbiguous: colorAmbiguous,
+      protectedTokens: protectedList
+    };
+  }
+
+  function validateMoney(raw, opts) {
+    var options = opts || {};
+    var required = options.required !== false;
+    var label = options.label || 'Monto';
+    var s = String(raw == null ? '' : raw).trim();
+    if (!s) {
+      if (required) return { ok: false, cents: null, error: label + ': campo obligatorio.' };
+      return { ok: true, cents: null, error: null };
+    }
+    if (/[eE]/.test(s)) {
+      return { ok: false, cents: null, error: label + ': no se permite notación científica.' };
+    }
+    if (/^[+-]/.test(s)) {
+      return { ok: false, cents: null, error: label + ': no se permiten números negativos ni signo.' };
+    }
+    if (!/^\d+(?:[.,]\d{1,2})?$/.test(s)) {
+      return { ok: false, cents: null, error: label + ': formato numérico inválido (usa dígitos y hasta 2 decimales).' };
+    }
+    var parts = s.replace(',', '.').split('.');
+    var wholeStr = parts[0].replace(/^0+/, '') || '0';
+    if (wholeStr.length > 7) {
+      return { ok: false, cents: null, error: label + ': excede el máximo permitido (9,999,999.99).' };
+    }
+    var whole = parseInt(wholeStr, 10);
+    var frac = parseInt((parts[1] || '').padEnd(2, '0'), 10);
+    var cents = whole * 100 + frac;
+    if (cents > 999999999) {
+      return { ok: false, cents: null, error: label + ': excede el máximo permitido (9,999,999.99).' };
+    }
+    return { ok: true, cents: cents, error: null };
+  }
+
+  function validateCopies(raw) {
+    var s = String(raw == null ? '' : raw).trim();
+    if (!/^\d+$/.test(s)) {
+      return { ok: false, value: null, error: 'Copias: ingresa un número entero entre 1 y 100.' };
+    }
+    var n = parseInt(s, 10);
+    if (n < 1 || n > 100) {
+      return { ok: false, value: null, error: 'Copias: el valor debe estar entre 1 y 100.' };
+    }
+    return { ok: true, value: n, error: null };
+  }
+
+  function validateStockDelta(raw) {
+    var s = String(raw == null ? '' : raw).trim();
+    if (!/^[+-]?\d+$/.test(s)) {
+      return { ok: false, value: null, error: 'Ajuste de existencia: ingresa un entero distinto de 0.' };
+    }
+    var n = parseInt(s, 10);
+    if (!isFinite(n) || n === 0) {
+      return { ok: false, value: null, error: 'Ajuste de existencia: no puede ser 0.' };
+    }
+    if (Math.abs(n) > 999999) {
+      return { ok: false, value: null, error: 'Ajuste de existencia: fuera de rango.' };
+    }
+    return { ok: true, value: n, error: null };
+  }
+
+  function nextBarcode(catalog) {
+    var list = catalog || PRODUCTS;
+    var max = 7501009000000;
+    for (var i = 0; i < list.length; i++) {
+      var b = list[i].barcode;
+      if (/^\d+$/.test(b)) {
+        var n = parseInt(b, 10);
+        if (n > max) max = n;
+      }
+    }
+    return String(max + 1);
+  }
+
+  var core = {
+    PRODUCTS: PRODUCTS,
+    VOCAB: buildVocab(PRODUCTS),
+    normalizeText: normalizeText,
+    formatMoney: formatMoney,
+    centsToPlain: centsToPlain,
+    getExactBarcodeMatch: getExactBarcodeMatch,
+    computeLcp: computeLcp,
+    completeProducts: completeProducts,
+    completeCatalogField: completeCatalogField,
+    buildVocab: buildVocab,
+    parseDescription: parseDescription,
+    validateMoney: validateMoney,
+    validateCopies: validateCopies,
+    validateStockDelta: validateStockDelta,
+    nextBarcode: nextBarcode
+  };
+
+  global.__POS_MOCKUP_CORE__ = core;
+})(typeof window !== 'undefined' ? window : globalThis);
+/* ==================== SHARED PURE JS CORE (END) ==================== */
+
+(function () {
+  'use strict';
+
+  var CORE = window.__POS_MOCKUP_CORE__;
+  var ROLE_CONFIG = {
+    create: {
+      label: 'Permisos completos',
+      cashier: 'Admin Tienda',
+      grants: { catalog: true, prices: true, products_read: true, stock_local: true, stock_other: true, adjustments: true },
+      banner: ''
+    },
+    edit: {
+      label: 'Permisos completos',
+      cashier: 'Admin Tienda',
+      grants: { catalog: true, prices: true, products_read: true, stock_local: true, stock_other: true, adjustments: true },
+      banner: ''
+    },
+    prices: {
+      label: 'Solo precios',
+      cashier: 'Encargado Precios',
+      grants: { catalog: false, prices: true, products_read: true, stock_local: true, stock_other: false, adjustments: false },
+      banner: 'Modo Actualizar Precio: busca y carga una prenda para editar únicamente el Precio. Los metadatos están protegidos y no se ven otras sucursales ni ajustes.'
+    },
+    readonly: {
+      label: 'Solo lectura (Cajero)',
+      cashier: 'Cajero Turno',
+      grants: { catalog: false, prices: false, products_read: true, stock_local: true, stock_other: false, adjustments: false },
+      banner: 'Modo Solo lectura (Cajero): puedes consultar prendas, imprimir etiquetas y revisar existencias de Sucursal Centro. Edición y generación de código deshabilitadas.'
+    },
+    validation_error: {
+      label: 'Permisos completos (Demo validación)',
+      cashier: 'Admin Tienda',
+      grants: { catalog: true, prices: true, products_read: true, stock_local: true, stock_other: true, adjustments: true },
+      banner: 'Demo de validación estricta: se muestran errores en código duplicado, precio inválido, copias fuera de 1–100 y ajuste 0. No se guarda ni convierte en 0.'
+    }
+  };
+
+  var state = {
+    mode: 'create',
+    offline: false,
+    loadedProduct: null,
+    activeView: 'productos',
+    provenance: { size: 'default', color: 'default' },
+    lastScan: { value: '', ts: 0 },
+    ticket: [
+      { barcode: '0007501001234', name: 'Pantalón Levis 501 Azul 36', size: '36', color: 'Azul', qty: 1, priceCents: 89900 },
+      { barcode: '7501003004010', name: 'Playera Básica Algodón', size: 'CH', color: 'Blanco', qty: 1, priceCents: 19900 }
+    ],
+    selectedTicketIdx: 0,
+    pendingSalesProduct: null,
+    labelTouched: false,
+    stockDeltaError: '',
+    completion: {
+      activeKey: null,
+      result: null,
+      highlightedIdx: -1,
+      lastTabNoExtend: false
+    }
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  var els = {
+    frame: $('pos-viewport-frame'),
+    viewportSel: $('harness-viewport'),
+    scaleSel: $('harness-scale'),
+    scaleReset: $('harness-scale-reset'),
+    stateSel: $('harness-state'),
+    offlineChk: $('harness-offline'),
+    topbarCashier: $('topbar-cashier'),
+    topbarOffline: $('topbar-offline-note'),
+    topbarMaster: $('topbar-master-badge'),
+    toast: $('global-toast'),
+    viewProductos: $('view-productos'),
+    viewVenta: $('view-venta'),
+    navProductos: $('nav-productos'),
+    navVenta: $('nav-venta'),
+    navCobrar: $('btn-nav-cobrar'),
+    navHistorial: $('nav-historial'),
+    prodHeading: $('prod-heading'),
+    prodRolePill: $('prod-role-pill'),
+    prodRoleBanner: $('prod-role-banner'),
+    prodOfflineBanner: $('prod-offline-banner'),
+    prodValSummary: $('prod-validation-summary'),
+    prodBarcode: $('prod-barcode'),
+    prodName: $('prod-name'),
+    prodCategory: $('prod-category'),
+    prodSize: $('prod-size'),
+    prodColor: $('prod-color'),
+    prodPrice: $('prod-price'),
+    prodCost: $('prod-cost'),
+    prodActive: $('prod-active'),
+    btnSave: $('btn-prod-save'),
+    btnGenBarcode: $('btn-prod-gen-barcode'),
+    btnClear: $('btn-prod-clear'),
+    provSize: $('prov-size'),
+    provColor: $('prov-color'),
+    errBarcode: $('err-prod-barcode'),
+    noteBarcode: $('note-prod-barcode'),
+    errName: $('err-prod-name'),
+    noteParser: $('note-prod-parser'),
+    errPrice: $('err-prod-price'),
+    errCost: $('err-prod-cost'),
+    labelSvg: $('label-svg-container'),
+    labelText: $('prod-label-text'),
+    labelCounter: $('prod-label-counter'),
+    labelCopies: $('prod-label-copies'),
+    btnPrintLabel: $('btn-print-label'),
+    errCopies: $('err-prod-copies'),
+    printerStatus: $('printer-status'),
+    stockScopeNote: $('stock-scope-note'),
+    stockAdjustHead: $('stock-adjust-col-head'),
+    stockTbody: $('stock-tbody'),
+    errStockDelta: $('err-stock-delta'),
+    salesInput: $('sales-barcode-input'),
+    btnSalesSearch: $('btn-sales-search'),
+    btnSalesAddExplicit: $('btn-sales-add-explicit'),
+    salesSearchMsg: $('sales-search-msg'),
+    btnSalesPlusOne: $('btn-sales-plus-one'),
+    btnSalesRemove: $('btn-sales-remove'),
+    btnSalesCobrar: $('btn-sales-cobrar'),
+    btnSalesHistory: $('btn-sales-history'),
+    salesTbody: $('sales-tbody'),
+    salesLinesBadge: $('sales-lines-badge'),
+    salesTotalAmount: $('sales-total-amount'),
+    diagSalesPx: $('diag-sales-total-px'),
+    modalCobrar: $('modal-cobrar'),
+    modalTotalAmount: $('modal-total-amount'),
+    diagModalPx: $('diag-modal-px'),
+    diagVentaPxRef: $('diag-venta-px-ref'),
+    payReceived: $('pay-received'),
+    errPayReceived: $('err-pay-received'),
+    payChangeAmount: $('pay-change-amount'),
+    btnCobrarCloseX: $('btn-cobrar-close-x'),
+    btnCobrarCancel: $('btn-cobrar-cancel'),
+    btnCobrarConfirm: $('btn-cobrar-confirm'),
+    modalHist: $('modal-historial'),
+    btnHistClose: $('btn-hist-close'),
+    btnHistOk: $('btn-hist-ok')
+  };
+
+  var COMP_CONTAINERS = {
+    'prod-barcode': $('comp-prod-barcode'),
+    'prod-name': $('comp-prod-name'),
+    'prod-category': $('comp-prod-category'),
+    'prod-size': $('comp-prod-size'),
+    'prod-color': $('comp-prod-color'),
+    'sales-barcode-input': $('comp-sales-barcode')
+  };
+
+  function getRole() { return ROLE_CONFIG[state.mode]; }
+
+  function showToast(msg) {
+    els.toast.textContent = msg;
+    els.toast.classList.remove('hidden');
+  }
+
+  function hideEl(el) { el.classList.add('hidden'); }
+  function showMsg(el, text) {
+    el.textContent = text;
+    el.classList.remove('hidden');
+  }
+
+  function clearFieldErrors() {
+    [els.errBarcode, els.noteBarcode, els.errName, els.errPrice, els.errCost, els.errCopies, els.errStockDelta, els.prodValSummary].forEach(hideEl);
+    [els.prodBarcode, els.prodName, els.prodPrice, els.prodCost, els.labelCopies].forEach(function (inp) {
+      inp.classList.remove('invalid');
+    });
+    state.stockDeltaError = '';
+  }
+
+  function updateProvenanceBadges() {
+    var labels = {
+      'default': { text: 'Sin dato', cls: 'prov-badge' },
+      'inferred': { text: 'Inferido', cls: 'prov-badge inferred' },
+      'manual': { text: 'Manual', cls: 'prov-badge manual' },
+      'loaded': { text: 'Cargado', cls: 'prov-badge loaded' }
+    };
+    var pS = labels[state.provenance.size] || labels['default'];
+    var pC = labels[state.provenance.color] || labels['default'];
+    els.provSize.textContent = pS.text;
+    els.provSize.className = pS.cls;
+    els.provColor.textContent = pC.text;
+    els.provColor.className = pC.cls;
+  }
+
+  function updateLabelPreview() {
+    var defaultName = els.prodName.value.trim() || 'Prenda de muestra';
+    if (!state.labelTouched) {
+      els.labelText.value = defaultName.slice(0, 32);
+    }
+    var txt = els.labelText.value.slice(0, 32);
+    els.labelCounter.textContent = txt.length + ' / 32';
+
+    var barcode = els.prodBarcode.value.trim() || '0000000000000';
+    var priceCheck = CORE.validateMoney(els.prodPrice.value, { required: false });
+    var priceText = (priceCheck.ok && priceCheck.cents != null) ? CORE.formatMoney(priceCheck.cents) : '$0.00';
+    var metaLine = [els.prodSize.value.trim() ? ('T:' + els.prodSize.value.trim()) : '', els.prodColor.value.trim()].filter(Boolean).join(' · ');
+
+    var bars = '';
+    var x = 18;
+    var seedStr = barcode + 'POS';
+    for (var i = 0; i < 42; i++) {
+      var code = seedStr.charCodeAt(i % seedStr.length);
+      var w = ((code + i) % 3) + 1;
+      var gap = ((code * 3 + i) % 2) + 1.5;
+      bars += '<rect x="' + x.toFixed(1) + '" y="46" width="' + w + '" height="48" fill="#1c1917"/>';
+      x += w + gap;
+      if (x > 240) break;
+    }
+
+    var safeTxt = txt.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    var safeMeta = metaLine.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    var safeCode = barcode.slice(0, 20).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+    els.labelSvg.innerHTML =
+      '<svg width="260" height="130" viewBox="0 0 260 130" role="img" aria-label="Etiqueta térmica 50 por 25 milímetros">' +
+      '<rect x="0" y="0" width="260" height="130" fill="#fafaf9"/>' +
+      '<text x="12" y="20" font-family="Segoe UI, Tahoma, sans-serif" font-size="11" font-weight="700" fill="#1c1917">' + safeTxt + '</text>' +
+      '<text x="12" y="36" font-family="Segoe UI, Tahoma, sans-serif" font-size="10" fill="#57534e">' + safeMeta + '</text>' +
+      '<text x="248" y="36" text-anchor="end" font-family="Segoe UI, Tahoma, sans-serif" font-size="12" font-weight="800" fill="#1c1917">' + priceText + '</text>' +
+      bars +
+      '<text x="130" y="114" text-anchor="middle" font-family="Consolas, monospace" font-size="11" font-weight="700" fill="#1c1917">' + safeCode + '</text>' +
+      '<text x="248" y="124" text-anchor="end" font-family="Segoe UI, Tahoma, sans-serif" font-size="8" fill="#57534e">50×25 mm</text>' +
+      '</svg>';
+  }
+
+  function renderStockTable() {
+    var role = getRole();
+    var prod = state.loadedProduct;
+    var rows = [];
+    rows.push({ id: 'centro', name: 'Sucursal Centro (local)', qty: prod ? prod.stock.centro : 0 });
+    if (role.grants.stock_other) {
+      rows.push({ id: 'norte', name: 'Sucursal Norte', qty: prod ? prod.stock.norte : 0 });
+    }
+
+    var canAdjust = role.grants.adjustments && !state.offline;
+    els.stockScopeNote.textContent = role.grants.stock_other ? 'Sucursal Centro y Norte' : 'Solo Sucursal Centro (alcance local)';
+    els.stockAdjustHead.classList.toggle('hidden', !role.grants.adjustments);
+
+    els.stockTbody.innerHTML = '';
+    rows.forEach(function (r) {
+      var tr = document.createElement('tr');
+      var tdName = document.createElement('td');
+      tdName.textContent = r.name;
+      var tdQty = document.createElement('td');
+      tdQty.className = 'num';
+      tdQty.textContent = prod ? String(r.qty) : '—';
+      tr.appendChild(tdName);
+      tr.appendChild(tdQty);
+
+      if (role.grants.adjustments) {
+        var tdAdj = document.createElement('td');
+        var wrap = document.createElement('div');
+        wrap.className = 'delta-cell';
+        var inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'delta-input';
+        inp.placeholder = '+1 / -1';
+        inp.setAttribute('data-store', r.id);
+        inp.disabled = !canAdjust;
+        if (state.mode === 'validation_error' && r.id === 'centro') {
+          inp.value = '0';
+          inp.classList.add('invalid');
+        }
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'pos-btn';
+        btn.textContent = 'Aplicar';
+        btn.disabled = !canAdjust || !prod;
+        btn.addEventListener('click', function () {
+          var check = CORE.validateStockDelta(inp.value);
+          if (!check.ok) {
+            inp.classList.add('invalid');
+            showMsg(els.errStockDelta, check.error);
+            return;
+          }
+          inp.classList.remove('invalid');
+          hideEl(els.errStockDelta);
+          if (state.loadedProduct) {
+            state.loadedProduct.stock[r.id] = Math.max(0, state.loadedProduct.stock[r.id] + check.value);
+            inp.value = '';
+            renderStockTable();
+            showToast('Ajuste aplicado en ' + r.name + ' (' + (check.value > 0 ? '+' : '') + check.value + ').');
+          }
+        });
+        wrap.appendChild(inp);
+        wrap.appendChild(btn);
+        tdAdj.appendChild(wrap);
+        tr.appendChild(tdAdj);
+      }
+
+      els.stockTbody.appendChild(tr);
+    });
+  }
+
+  function applyRoleAndHeading() {
+    var role = getRole();
+    els.topbarCashier.textContent = role.cashier;
+    els.prodRolePill.textContent = role.label;
+
+    els.topbarOffline.classList.toggle('hidden', !state.offline);
+    els.topbarMaster.textContent = state.offline ? 'Sin conexión' : 'Master';
+    els.topbarMaster.classList.toggle('offline', state.offline);
+    els.topbarMaster.classList.toggle('master', !state.offline);
+    els.prodOfflineBanner.classList.toggle('hidden', !state.offline);
+
+    if (role.banner) {
+      els.prodRoleBanner.textContent = role.banner;
+      els.prodRoleBanner.className = 'banner ' + (state.mode === 'validation_error' ? 'danger' : 'info');
+      els.prodRoleBanner.classList.remove('hidden');
+    } else {
+      hideEl(els.prodRoleBanner);
+    }
+
+    if (state.mode === 'prices') {
+      els.prodHeading.textContent = state.loadedProduct
+        ? 'Actualizar Precio / Modificar producto'
+        : 'Buscar Prenda / Modificar producto';
+      els.btnSave.textContent = 'Actualizar Precio';
+    } else if (state.mode === 'readonly') {
+      els.prodHeading.textContent = 'Consultar Prenda / Solo lectura';
+      els.btnSave.textContent = 'Guardar Prenda';
+    } else if (state.loadedProduct) {
+      els.prodHeading.textContent = 'Actualizar Prenda / Modificar producto';
+      els.btnSave.textContent = 'Actualizar Prenda';
+    } else {
+      els.prodHeading.textContent = 'Nueva Prenda / Modificar producto';
+      els.btnSave.textContent = 'Guardar Prenda';
+    }
+
+    var isReadonly = state.mode === 'readonly';
+    var isPrices = state.mode === 'prices';
+    var canCatalog = role.grants.catalog;
+
+    // Lookup field: enabled in prices mode ONLY until loaded, then locked until reset
+    els.prodBarcode.disabled = isPrices && Boolean(state.loadedProduct);
+    els.prodName.disabled = !canCatalog;
+    els.prodCategory.disabled = !canCatalog;
+    els.prodSize.disabled = !canCatalog;
+    els.prodColor.disabled = !canCatalog;
+    els.prodCost.disabled = !canCatalog;
+    els.prodActive.disabled = !canCatalog;
+    els.prodPrice.disabled = isReadonly || (isPrices && !state.loadedProduct);
+
+    els.btnGenBarcode.classList.toggle('hidden', !canCatalog);
+    els.btnGenBarcode.disabled = state.offline;
+
+    els.btnSave.classList.toggle('hidden', isReadonly);
+    els.btnSave.disabled = state.offline || (isPrices && !state.loadedProduct);
+
+    els.btnPrintLabel.disabled = isReadonly ? !state.loadedProduct : false;
+    els.labelCopies.disabled = false;
+    els.labelText.disabled = isReadonly && !state.loadedProduct;
+
+    updateProvenanceBadges();
+    renderStockTable();
+    updateLabelPreview();
+  }
+
+  function loadProductIntoForm(prod) {
+    state.loadedProduct = prod;
+    state.labelTouched = false;
+    hideEl(els.noteParser);
+    clearFieldErrors();
+    els.prodBarcode.value = prod.barcode;
+    els.prodName.value = prod.name;
+    els.prodCategory.value = prod.category;
+    els.prodSize.value = prod.size || '';
+    els.prodColor.value = prod.color || '';
+    els.prodPrice.value = CORE.centsToPlain(prod.priceCents);
+    els.prodCost.value = CORE.centsToPlain(prod.costCents);
+    els.prodActive.checked = Boolean(prod.active);
+    state.provenance = { size: 'loaded', color: 'loaded' };
+    applyRoleAndHeading();
+    showToast('Prenda cargada: ' + prod.barcode + ' — ' + prod.name);
+  }
+
+  function clearProductForm() {
+    state.loadedProduct = null;
+    state.labelTouched = false;
+    clearFieldErrors();
+    hideEl(els.noteParser);
+    els.prodBarcode.value = '';
+    els.prodName.value = '';
+    els.prodCategory.value = '';
+    els.prodSize.value = '';
+    els.prodColor.value = '';
+    els.prodPrice.value = '';
+    els.prodCost.value = '';
+    els.prodActive.checked = true;
+    els.labelCopies.value = '1';
+    state.provenance = { size: 'default', color: 'default' };
+    closeCompletion();
+    applyRoleAndHeading();
+  }
+
+  function runDescriptionParser() {
+    if (els.prodName.disabled || els.prodSize.disabled || els.prodColor.disabled) {
+      return;
+    }
+    var desc = els.prodName.value;
+    var parsed = CORE.parseDescription(desc, CORE.VOCAB);
+    var notes = [];
+
+    if (state.provenance.color === 'default' || state.provenance.color === 'inferred') {
+      if (parsed.color) {
+        els.prodColor.value = parsed.color;
+        state.provenance.color = 'inferred';
+      } else {
+        els.prodColor.value = '';
+        state.provenance.color = 'default';
+      }
+    }
+
+    if (state.provenance.size === 'default' || state.provenance.size === 'inferred') {
+      if (parsed.size) {
+        els.prodSize.value = parsed.size;
+        state.provenance.size = 'inferred';
+      } else {
+        els.prodSize.value = '';
+        state.provenance.size = 'default';
+      }
+    }
+
+    if (parsed.collision) {
+      notes.push('Colisión detectada: el número coincide con un modelo y una talla conocidos. Selecciona o escribe la talla manualmente.');
+    }
+    if (parsed.colorAmbiguous) {
+      notes.push('Se detectaron múltiples colores distintos en la descripción; color sin asignar.');
+    }
+    if (notes.length > 0) {
+      showMsg(els.noteParser, notes.join(' '));
+    } else {
+      hideEl(els.noteParser);
+    }
+
+    updateProvenanceBadges();
+    updateLabelPreview();
+  }
+
+  function setMode(mode) {
+    state.mode = mode;
+    els.stateSel.value = mode;
+    closeCompletion();
+
+    if (mode === 'create') {
+      clearProductForm();
+    } else if (mode === 'edit') {
+      var pEdit = CORE.getExactBarcodeMatch('0007501001234');
+      if (pEdit) loadProductIntoForm(pEdit);
+    } else if (mode === 'prices') {
+      clearProductForm();
+      applyRoleAndHeading();
+      showToast('Modo Actualizar Precio activo. Busca una prenda por código o nombre.');
+    } else if (mode === 'readonly') {
+      var pRo = CORE.getExactBarcodeMatch('0007501001234');
+      if (pRo) loadProductIntoForm(pRo);
+    } else if (mode === 'validation_error') {
+      state.loadedProduct = null;
+      state.labelTouched = false;
+      els.prodBarcode.value = '0007501001234';
+      els.prodName.value = 'Pantalón Prueba Validación';
+      els.prodCategory.value = 'Pantalones';
+      els.prodSize.value = '34';
+      els.prodColor.value = 'Azul';
+      els.prodPrice.value = '12.345';
+      els.prodCost.value = '-5';
+      els.labelCopies.value = '101';
+      state.provenance = { size: 'manual', color: 'manual' };
+      applyRoleAndHeading();
+      showValidationErrorsDemo();
+    }
+  }
+
+  function showValidationErrorsDemo() {
+    clearFieldErrors();
+    els.prodBarcode.classList.add('invalid');
+    showMsg(els.errBarcode, 'Código duplicado: 0007501001234 ya pertenece a "Pantalón Levis 501 Azul 36".');
+
+    els.prodPrice.classList.add('invalid');
+    showMsg(els.errPrice, 'Precio: formato numérico inválido (12.345 tiene más de 2 decimales; también se rechazan abc, 1e3, -5 y > 9,999,999.99).');
+
+    els.prodCost.classList.add('invalid');
+    showMsg(els.errCost, 'Costo: no se permiten números negativos ni signo.');
+
+    els.labelCopies.classList.add('invalid');
+    showMsg(els.errCopies, 'Copias: el valor debe estar entre 1 y 100 (101 inválido).');
+
+    showMsg(els.errStockDelta, 'Ajuste de existencia: no puede ser 0.');
+    showMsg(els.prodValSummary, 'Se bloquearon el guardado y la impresión por 5 errores de validación. Ningún valor se convirtió en 0.');
+  }
+
+  function validateFormForSave() {
+    clearFieldErrors();
+    var role = getRole();
+    var errors = [];
+    if (state.offline) {
+      showMsg(els.prodValSummary, 'Sin conexión: no es posible guardar cambios.');
+      return false;
+    }
+
+    var priceCheck = CORE.validateMoney(els.prodPrice.value, { required: true, label: 'Precio' });
+    if (!priceCheck.ok) {
+      els.prodPrice.classList.add('invalid');
+      showMsg(els.errPrice, priceCheck.error);
+      errors.push(priceCheck.error);
+    }
+
+    if (role.grants.catalog) {
+      var code = els.prodBarcode.value.trim();
+      var name = els.prodName.value.trim();
+      if (!code) {
+        els.prodBarcode.classList.add('invalid');
+        showMsg(els.errBarcode, 'Código obligatorio.');
+        errors.push('Código obligatorio.');
+      } else if (!state.loadedProduct && CORE.getExactBarcodeMatch(code)) {
+        els.prodBarcode.classList.add('invalid');
+        showMsg(els.errBarcode, 'Código duplicado: ' + code + ' ya existe en el catálogo.');
+        errors.push('Código duplicado.');
+      }
+      if (!name) {
+        els.prodName.classList.add('invalid');
+        showMsg(els.errName, 'Descripción obligatoria.');
+        errors.push('Descripción obligatoria.');
+      }
+      var costCheck = CORE.validateMoney(els.prodCost.value, { required: false, label: 'Costo' });
+      if (!costCheck.ok) {
+        els.prodCost.classList.add('invalid');
+        showMsg(els.errCost, costCheck.error);
+        errors.push(costCheck.error);
+      }
+    }
+
+    if (errors.length > 0) {
+      showMsg(els.prodValSummary, 'Corrige ' + errors.length + ' error(es) antes de guardar.');
+      return false;
+    }
+    return true;
+  }
+
+  /* ---- Completion Engine (Option A: Anchored Popover) ---- */
+  function closeCompletion() {
+    Object.keys(COMP_CONTAINERS).forEach(function (k) {
+      COMP_CONTAINERS[k].innerHTML = '';
+      COMP_CONTAINERS[k].classList.add('hidden');
+    });
+    state.completion.activeKey = null;
+    state.completion.result = null;
+    state.completion.highlightedIdx = -1;
+    state.completion.lastTabNoExtend = false;
+  }
+
+  function queryForField(key, value) {
+    if (key === 'prod-barcode' || key === 'prod-name' || key === 'sales-barcode-input') {
+      return { kind: 'product', data: CORE.completeProducts(value, 8) };
+    }
+    var map = { 'prod-category': 'category', 'prod-size': 'size', 'prod-color': 'color' };
+    return { kind: 'catalog', data: CORE.completeCatalogField(map[key], value, 8) };
+  }
+
+  function commitCompletionItem(key, item, kind) {
+    closeCompletion();
+    if (key === 'prod-barcode') {
+      if (kind === 'product') loadProductIntoForm(item);
+      return;
+    }
+    if (key === 'prod-name') {
+      els.prodName.value = item.name;
+      runDescriptionParser();
+      updateLabelPreview();
+      return;
+    }
+    if (key === 'prod-category') {
+      els.prodCategory.value = item;
+      return;
+    }
+    if (key === 'prod-size') {
+      els.prodSize.value = item;
+      state.provenance.size = 'manual';
+      updateProvenanceBadges();
+      updateLabelPreview();
+      return;
+    }
+    if (key === 'prod-color') {
+      els.prodColor.value = item;
+      state.provenance.color = 'manual';
+      updateProvenanceBadges();
+      updateLabelPreview();
+      return;
+    }
+    if (key === 'sales-barcode-input') {
+      els.salesInput.value = item.barcode;
+      state.pendingSalesProduct = item;
+      els.btnSalesAddExplicit.disabled = false;
+      showMsg(els.salesSearchMsg, 'Seleccionado: ' + item.name + ' (' + item.size + ' · ' + item.color + '). Pulsa "Agregar prenda" para añadir al ticket.');
+    }
+  }
+
+  function renderCompletion(key, resultBundle) {
+    Object.keys(COMP_CONTAINERS).forEach(function (k) {
+      if (k !== key) {
+        COMP_CONTAINERS[k].innerHTML = '';
+        COMP_CONTAINERS[k].classList.add('hidden');
+      }
+    });
+
+    var box = COMP_CONTAINERS[key];
+    var data = resultBundle.data;
+    state.completion.activeKey = key;
+    state.completion.result = resultBundle;
+
+    if (data.totalMatches === 0) {
+      box.innerHTML = '<div class="completion-empty">Sin coincidencias para "' + escapeHtml(data.query) + '".</div>';
+      box.classList.remove('hidden');
+      return;
+    }
+
+    var dupNote = (resultBundle.kind === 'product' && !data.uniqueProduct && data.totalMatches > 1)
+      ? ' · Múltiples coincidencias (elige una)'
+      : '';
+    var headerText = (data.totalMatches > data.visible.length)
+      ? 'Mostrando ' + data.visible.length + ' de ' + data.totalMatches + dupNote
+      : 'Mostrando ' + data.visible.length + ' de ' + data.totalMatches + dupNote;
+
+    var html = '<div class="completion-head"><span>' + escapeHtml(headerText) + '</span><span>Tab: prefijo · Enter: elegir · Esc: cerrar</span></div>';
+    html += '<ul class="completion-list">';
+    data.visible.forEach(function (item, idx) {
+      var hl = idx === state.completion.highlightedIdx ? ' highlighted' : '';
+      if (resultBundle.kind === 'product') {
+        html += '<li class="completion-item' + hl + '" data-idx="' + idx + '" role="option">' +
+          '<span class="completion-main">' + escapeHtml(item.name) + '</span>' +
+          '<span class="completion-meta">' + escapeHtml(item.barcode) + ' · ' + escapeHtml(item.size) + ' · ' + escapeHtml(item.color) + ' · ' + CORE.formatMoney(item.priceCents) + '</span>' +
+          '</li>';
+      } else {
+        html += '<li class="completion-item' + hl + '" data-idx="' + idx + '" role="option">' +
+          '<span class="completion-main">' + escapeHtml(item) + '</span>' +
+          '</li>';
+      }
+    });
+    html += '</ul>';
+    box.innerHTML = html;
+    box.classList.remove('hidden');
+
+    var rows = box.querySelectorAll('.completion-item');
+    rows.forEach(function (li) {
+      li.addEventListener('mousedown', function (ev) {
+        ev.preventDefault();
+        var idx = parseInt(li.getAttribute('data-idx'), 10);
+        commitCompletionItem(key, data.visible[idx], resultBundle.kind);
+      });
+    });
+  }
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function bindCompletionField(input, key) {
+    input.addEventListener('input', function () {
+      state.completion.lastTabNoExtend = false;
+      state.completion.highlightedIdx = -1;
+      if (key === 'sales-barcode-input') {
+        state.pendingSalesProduct = null;
+        els.btnSalesAddExplicit.disabled = true;
+        hideEl(els.salesSearchMsg);
+      }
+      if (key === 'prod-name') {
+        runDescriptionParser();
+      }
+      if (key === 'prod-size') {
+        state.provenance.size = input.value.trim() ? 'manual' : 'default';
+        updateProvenanceBadges();
+        updateLabelPreview();
+      }
+      if (key === 'prod-color') {
+        state.provenance.color = input.value.trim() ? 'manual' : 'default';
+        updateProvenanceBadges();
+        updateLabelPreview();
+      }
+      var val = input.value;
+      if (!val.trim()) {
+        closeCompletion();
+        return;
+      }
+      renderCompletion(key, queryForField(key, val));
+    });
+
+    input.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape') {
+        if (state.completion.activeKey === key) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          closeCompletion();
+        }
+        return;
+      }
+
+      if (ev.key === 'Tab') {
+        if (ev.shiftKey) {
+          closeCompletion();
+          return;
+        }
+        var raw = input.value;
+        var normCur = CORE.normalizeText(raw);
+        if (!normCur) {
+          closeCompletion();
+          return;
+        }
+        var bundle = queryForField(key, raw);
+        var data = bundle.data;
+        if (data.totalMatches === 0) {
+          closeCompletion();
+          return;
+        }
+        if (data.totalMatches === 1) {
+          var singleText = bundle.kind === 'product'
+            ? (key === 'prod-barcode' || key === 'sales-barcode-input' ? data.visible[0].barcode : data.visible[0].name)
+            : data.visible[0];
+          if (CORE.normalizeText(singleText) !== normCur) {
+            ev.preventDefault();
+            input.value = singleText;
+            state.completion.highlightedIdx = -1;
+            renderCompletion(key, queryForField(key, singleText));
+            if (key === 'prod-name') runDescriptionParser();
+            return;
+          }
+          closeCompletion();
+          return;
+        }
+
+        // > 1 matches
+        var lcp = data.commonPrefix || '';
+        var lcpNorm = CORE.normalizeText(lcp);
+        if (lcp && lcpNorm.length > normCur.length) {
+          ev.preventDefault();
+          input.value = lcp;
+          state.completion.lastTabNoExtend = false;
+          state.completion.highlightedIdx = -1;
+          renderCompletion(key, queryForField(key, raw));
+          showToast('Prefijo común completado: "' + lcp + '" (' + data.totalMatches + ' coincidencias).');
+          return;
+        }
+
+        // LCP does not strictly extend
+        if (state.completion.activeKey !== key || !state.completion.lastTabNoExtend) {
+          ev.preventDefault();
+          state.completion.lastTabNoExtend = true;
+          state.completion.highlightedIdx = -1;
+          renderCompletion(key, bundle);
+          return;
+        }
+
+        // Second consecutive Tab dismisses and lets focus advance
+        closeCompletion();
+        return;
+      }
+
+      if (ev.key === 'ArrowDown') {
+        if (state.completion.activeKey === key && state.completion.result && state.completion.result.data.visible.length > 0) {
+          ev.preventDefault();
+          var len = state.completion.result.data.visible.length;
+          state.completion.highlightedIdx = (state.completion.highlightedIdx + 1) % len;
+          renderCompletion(key, state.completion.result);
+        }
+        return;
+      }
+
+      if (ev.key === 'ArrowUp') {
+        if (state.completion.activeKey === key && state.completion.result && state.completion.result.data.visible.length > 0) {
+          ev.preventDefault();
+          var lenUp = state.completion.result.data.visible.length;
+          state.completion.highlightedIdx = state.completion.highlightedIdx <= 0 ? lenUp - 1 : state.completion.highlightedIdx - 1;
+          renderCompletion(key, state.completion.result);
+        }
+        return;
+      }
+
+      if (ev.key === 'Enter') {
+        if (state.completion.activeKey === key && state.completion.highlightedIdx >= 0 && state.completion.result) {
+          ev.preventDefault();
+          var chosen = state.completion.result.data.visible[state.completion.highlightedIdx];
+          if (chosen) commitCompletionItem(key, chosen, state.completion.result.kind);
+          return;
+        }
+        if (key === 'prod-barcode' || key === 'sales-barcode-input') {
+          ev.preventDefault();
+          var now = Date.now();
+          var q = input.value.trim();
+          if (state.lastScan.value === q && now - state.lastScan.ts < 120) {
+            return;
+          }
+          state.lastScan = { value: q, ts: now };
+
+          var exact = CORE.getExactBarcodeMatch(q);
+          if (exact) {
+            closeCompletion();
+            if (key === 'prod-barcode') {
+              loadProductIntoForm(exact);
+            } else {
+              addProductToTicket(exact);
+              input.value = '';
+              state.pendingSalesProduct = null;
+              els.btnSalesAddExplicit.disabled = true;
+              hideEl(els.salesSearchMsg);
+            }
+          } else {
+            var res = queryForField(key, q);
+            state.completion.highlightedIdx = -1;
+            renderCompletion(key, res);
+            if (key === 'prod-barcode') {
+              showMsg(els.noteBarcode, res.data.totalMatches > 1
+                ? 'Hay ' + res.data.totalMatches + ' coincidencias. Selecciona una fila explícitamente; no se carga la primera automáticamente.'
+                : 'No se encontró un código exacto.');
+            } else {
+              showMsg(els.salesSearchMsg, res.data.totalMatches > 0
+                ? 'Sin código exacto. Elige una prenda de la lista y pulsa "Agregar prenda".'
+                : 'Sin coincidencias para "' + q + '".');
+            }
+          }
+        }
+      }
+    });
+
+    input.addEventListener('blur', function () {
+      window.setTimeout(function () {
+        if (state.completion.activeKey === key) {
+          closeCompletion();
+        }
+      }, 120);
+    });
+  }
+
+  /* ---- Ticket / Venta ---- */
+  function getTicketTotalCents() {
+    return state.ticket.reduce(function (sum, line) {
+      return sum + line.qty * line.priceCents;
+    }, 0);
+  }
+
+  function addProductToTicket(prod) {
+    var existing = -1;
+    for (var i = 0; i < state.ticket.length; i++) {
+      if (state.ticket[i].barcode === prod.barcode) {
+        existing = i;
+        break;
+      }
+    }
+    if (existing >= 0) {
+      state.ticket[existing].qty += 1;
+      state.selectedTicketIdx = existing;
+    } else {
+      state.ticket.push({
+        barcode: prod.barcode,
+        name: prod.name,
+        size: prod.size,
+        color: prod.color,
+        qty: 1,
+        priceCents: prod.priceCents
+      });
+      state.selectedTicketIdx = state.ticket.length - 1;
+    }
+    renderTicket();
+    showToast('Agregado al ticket: ' + prod.name);
+  }
+
+  function renderTicket() {
+    els.salesTbody.innerHTML = '';
+    if (state.ticket.length === 0) {
+      var trEmpty = document.createElement('tr');
+      trEmpty.innerHTML = '<td colspan="7" style="text-align:center;color:var(--text-muted);padding:14px;">Ticket vacío. Escanea un código o busca una prenda.</td>';
+      els.salesTbody.appendChild(trEmpty);
+    } else {
+      state.ticket.forEach(function (line, idx) {
+        var tr = document.createElement('tr');
+        if (idx === state.selectedTicketIdx) tr.className = 'selected';
+        tr.style.cursor = 'pointer';
+        tr.innerHTML =
+          '<td class="tabular">' + escapeHtml(line.barcode) + '</td>' +
+          '<td>' + escapeHtml(line.name) + '</td>' +
+          '<td>' + escapeHtml(line.size) + '</td>' +
+          '<td>' + escapeHtml(line.color) + '</td>' +
+          '<td class="num"><span class="qty-pill">' + line.qty + '</span></td>' +
+          '<td class="num">' + CORE.formatMoney(line.priceCents) + '</td>' +
+          '<td class="num"><strong>' + CORE.formatMoney(line.qty * line.priceCents) + '</strong></td>';
+        tr.addEventListener('click', function () {
+          state.selectedTicketIdx = idx;
+          renderTicket();
+        });
+        els.salesTbody.appendChild(tr);
+      });
+    }
+    var totalStr = CORE.formatMoney(getTicketTotalCents());
+    els.salesLinesBadge.textContent = state.ticket.length + (state.ticket.length === 1 ? ' línea' : ' líneas');
+    els.salesTotalAmount.textContent = totalStr;
+    els.modalTotalAmount.textContent = totalStr;
+    updateTotalDiagnostics();
+  }
+
+  function updateTotalDiagnostics() {
+    var ventaPx = window.getComputedStyle(els.salesTotalAmount).fontSize;
+    els.diagSalesPx.textContent = ventaPx;
+    els.diagVentaPxRef.textContent = ventaPx;
+    if (!els.modalCobrar.classList.contains('hidden')) {
+      els.diagModalPx.textContent = window.getComputedStyle(els.modalTotalAmount).fontSize;
+    }
+  }
+
+  function switchView(viewName) {
+    closeCompletion();
+    state.activeView = viewName;
+    els.viewProductos.classList.toggle('active', viewName === 'productos');
+    els.viewVenta.classList.toggle('active', viewName === 'venta');
+    els.navProductos.classList.toggle('active', viewName === 'productos');
+    els.navVenta.classList.toggle('active', viewName === 'venta');
+    updateTotalDiagnostics();
+  }
+
+  function openCobrarModal() {
+    switchView('venta');
+    hideEl(els.errPayReceived);
+    els.payReceived.classList.remove('invalid');
+    els.payReceived.value = '';
+    els.payChangeAmount.textContent = '$0.00';
+    els.modalCobrar.classList.remove('hidden');
+    updateTotalDiagnostics();
+    els.payReceived.focus();
+  }
+
+  function closeCobrarModal() {
+    els.modalCobrar.classList.add('hidden');
+  }
+
+  function openHistModal() {
+    els.modalHist.classList.remove('hidden');
+  }
+
+  function closeHistModal() {
+    els.modalHist.classList.add('hidden');
+  }
+
+  /* ---- Harness Controls & Scenarios ---- */
+  els.viewportSel.addEventListener('change', function () {
+    var v = els.viewportSel.value;
+    if (v === 'auto') {
+      els.frame.style.width = '100%';
+      els.frame.style.maxWidth = '100%';
+      els.frame.style.height = 'auto';
+    } else {
+      var parts = v.split('x');
+      els.frame.style.width = parts[0] + 'px';
+      els.frame.style.maxWidth = 'none';
+      els.frame.style.height = parts[1] + 'px';
+    }
+    updateTotalDiagnostics();
+  });
+
+  function setScale(val) {
+    var num = parseFloat(val);
+    document.documentElement.style.setProperty('--pos-text-scale', String(num));
+    els.scaleSel.value = String(num);
+    updateTotalDiagnostics();
+  }
+
+  els.scaleSel.addEventListener('change', function () { setScale(els.scaleSel.value); });
+  els.scaleReset.addEventListener('click', function () { setScale('1'); });
+
+  els.stateSel.addEventListener('change', function () { setMode(els.stateSel.value); });
+  els.offlineChk.addEventListener('change', function () {
+    state.offline = els.offlineChk.checked;
+    applyRoleAndHeading();
+  });
+
+  document.querySelectorAll('[data-scenario]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var sc = btn.getAttribute('data-scenario');
+      switchView('productos');
+      if (sc === 'bl_tab') {
+        setMode('create');
+        els.prodBarcode.value = 'Bl';
+        els.prodBarcode.focus();
+        renderCompletion('prod-barcode', queryForField('prod-barcode', 'Bl'));
+        showToast('Escenario "Bl + Tab": 9 coincidencias totales, mostrando 8; prefijo común "Bl".');
+      } else if (sc === 'bleach_tab') {
+        setMode('create');
+        els.prodBarcode.value = 'Bleach';
+        els.prodBarcode.focus();
+        var bRes = queryForField('prod-barcode', 'Bleach');
+        renderCompletion('prod-barcode', bRes);
+        showToast('Escenario "Bleach + Tab": ' + bRes.data.totalMatches + ' coincidencias; prefijo común "' + bRes.data.commonPrefix + '".');
+      } else if (sc === 'levis') {
+        setMode('create');
+        els.prodName.value = 'Pantalón Levis 501 Azul 36';
+        runDescriptionParser();
+        showToast('Parser ejecutado: color "Azul" y talla "36" inferidos (501 protegido como modelo).');
+      } else if (sc === 'bleach_vaquero') {
+        setMode('create');
+        els.prodName.value = 'Pantalón Mezclilla Stretch Bleach Vaquero 36';
+        runDescriptionParser();
+        showToast('Parser ejecutado: color "Bleach" y talla "36" inferidos.');
+      } else if (sc === 'collision') {
+        setMode('create');
+        els.prodName.value = 'Pantalón 32';
+        runDescriptionParser();
+        showToast('Escenario colisión: "32" es modelo y talla conocidos, queda sin asignar.');
+      } else if (sc === 'scan_exact') {
+        if (state.mode === 'validation_error') setMode('create');
+        var exact = CORE.getExactBarcodeMatch('0007501001234');
+        if (exact) loadProductIntoForm(exact);
+      } else if (sc === 'dup_name') {
+        setMode('create');
+        els.prodBarcode.value = 'Playera Básica Algodón';
+        els.prodBarcode.focus();
+        var dupRes = queryForField('prod-barcode', 'Playera Básica Algodón');
+        renderCompletion('prod-barcode', dupRes);
+        showMsg(els.noteBarcode, 'Nombre duplicado: 2 productos distintos comparten este nombre (uniqueProduct = false).');
+      }
+    });
+  });
+
+  /* ---- Nav & Action Bindings ---- */
+  els.navProductos.addEventListener('click', function () { switchView('productos'); });
+  els.navVenta.addEventListener('click', function () { switchView('venta'); });
+  els.navCobrar.addEventListener('click', openCobrarModal);
+  els.navHistorial.addEventListener('click', openHistModal);
+  els.btnSalesHistory.addEventListener('click', openHistModal);
+  els.btnSalesCobrar.addEventListener('click', openCobrarModal);
+
+  document.querySelectorAll('[data-nav]').forEach(function (btn) {
+    var target = btn.getAttribute('data-nav');
+    if (target !== 'venta' && target !== 'productos' && target !== 'historial') {
+      btn.addEventListener('click', function () {
+        showToast('Vista "' + btn.textContent.trim() + '" fuera del alcance de este mockup interactivo.');
+      });
+    }
+  });
+
+  document.querySelectorAll('[data-quick-action]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      showToast('Acción simulada: ' + btn.getAttribute('data-quick-action') + '.');
+    });
+  });
+
+  $('btn-logout-demo').addEventListener('click', function () {
+    showToast('Cambio de cajero simulado. Usa el selector "Estado / Rol" en la barra superior.');
+  });
+
+  els.btnSave.addEventListener('click', function () {
+    if (!validateFormForSave()) return;
+    showToast(state.mode === 'prices'
+      ? 'Precio actualizado (simulación).'
+      : 'Prenda guardada correctamente (simulación).');
+  });
+
+  els.btnGenBarcode.addEventListener('click', function () {
+    if (!getRole().grants.catalog || state.offline) return;
+    els.prodBarcode.value = CORE.nextBarcode();
+    hideEl(els.errBarcode);
+    els.prodBarcode.classList.remove('invalid');
+    updateLabelPreview();
+    showToast('Código generado localmente: ' + els.prodBarcode.value);
+  });
+
+  els.btnClear.addEventListener('click', function () {
+    if (state.mode === 'validation_error') state.mode = 'create';
+    els.stateSel.value = state.mode === 'edit' ? 'create' : state.mode;
+    if (state.mode === 'edit') state.mode = 'create';
+    clearProductForm();
+    showToast('Formulario restablecido.');
+  });
+
+  els.prodPrice.addEventListener('input', updateLabelPreview);
+  els.labelText.addEventListener('input', function () {
+    state.labelTouched = true;
+    updateLabelPreview();
+  });
+
+  els.btnPrintLabel.addEventListener('click', function () {
+    var check = CORE.validateCopies(els.labelCopies.value);
+    if (!check.ok) {
+      els.labelCopies.classList.add('invalid');
+      showMsg(els.errCopies, check.error);
+      return;
+    }
+    els.labelCopies.classList.remove('invalid');
+    hideEl(els.errCopies);
+    els.printerStatus.textContent = 'Impresora térmica: Enviada ' + check.value + ' copia(s) de "' + (els.labelText.value || 'Etiqueta') + '" (simulación).';
+    showToast('Impresión térmica simulada: ' + check.value + ' copia(s).');
+  });
+
+  els.btnSalesSearch.addEventListener('click', function () {
+    var q = els.salesInput.value.trim();
+    if (!q) return;
+    var exact = CORE.getExactBarcodeMatch(q);
+    if (exact) {
+      addProductToTicket(exact);
+      els.salesInput.value = '';
+      closeCompletion();
+      hideEl(els.salesSearchMsg);
+      return;
+    }
+    var bundle = queryForField('sales-barcode-input', q);
+    state.completion.highlightedIdx = -1;
+    renderCompletion('sales-barcode-input', bundle);
+    showMsg(els.salesSearchMsg, bundle.data.totalMatches > 0
+      ? 'Selecciona una fila explícita y luego pulsa "Agregar prenda".'
+      : 'No se encontraron prendas.');
+  });
+
+  els.btnSalesAddExplicit.addEventListener('click', function () {
+    if (!state.pendingSalesProduct) return;
+    addProductToTicket(state.pendingSalesProduct);
+    state.pendingSalesProduct = null;
+    els.btnSalesAddExplicit.disabled = true;
+    els.salesInput.value = '';
+    hideEl(els.salesSearchMsg);
+  });
+
+  els.btnSalesPlusOne.addEventListener('click', function () {
+    if (state.selectedTicketIdx >= 0 && state.ticket[state.selectedTicketIdx]) {
+      state.ticket[state.selectedTicketIdx].qty += 1;
+      renderTicket();
+    }
+  });
+
+  els.btnSalesRemove.addEventListener('click', function () {
+    if (state.selectedTicketIdx >= 0 && state.ticket[state.selectedTicketIdx]) {
+      state.ticket.splice(state.selectedTicketIdx, 1);
+      state.selectedTicketIdx = Math.min(state.selectedTicketIdx, state.ticket.length - 1);
+      renderTicket();
+    }
+  });
+
+  els.payReceived.addEventListener('input', function () {
+    var check = CORE.validateMoney(els.payReceived.value, { required: false, label: 'Efectivo recibido' });
+    if (!check.ok) {
+      els.payReceived.classList.add('invalid');
+      showMsg(els.errPayReceived, check.error);
+      els.payChangeAmount.textContent = '$0.00';
+      return;
+    }
+    els.payReceived.classList.remove('invalid');
+    hideEl(els.errPayReceived);
+    var total = getTicketTotalCents();
+    var diff = (check.cents || 0) - total;
+    els.payChangeAmount.textContent = diff >= 0 ? CORE.formatMoney(diff) : '$0.00';
+  });
+
+  els.btnCobrarCloseX.addEventListener('click', closeCobrarModal);
+  els.btnCobrarCancel.addEventListener('click', closeCobrarModal);
+  els.btnCobrarConfirm.addEventListener('click', function () {
+    var check = CORE.validateMoney(els.payReceived.value, { required: true, label: 'Efectivo recibido' });
+    if (!check.ok) {
+      els.payReceived.classList.add('invalid');
+      showMsg(els.errPayReceived, check.error);
+      return;
+    }
+    if (check.cents < getTicketTotalCents()) {
+      els.payReceived.classList.add('invalid');
+      showMsg(els.errPayReceived, 'El efectivo recibido es menor que el total a cobrar.');
+      return;
+    }
+    closeCobrarModal();
+    showToast('Cobro simulado completado. Cambio: ' + CORE.formatMoney(check.cents - getTicketTotalCents()));
+  });
+
+  els.btnHistClose.addEventListener('click', closeHistModal);
+  els.btnHistOk.addEventListener('click', closeHistModal);
+
+  /* ---- Global Keyboard Shortcuts ---- */
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'F1') {
+      ev.preventDefault();
+      switchView('venta');
+    } else if (ev.key === 'F3') {
+      ev.preventDefault();
+      switchView('productos');
+    } else if (ev.key === 'F12') {
+      if (state.activeView === 'venta') {
+        ev.preventDefault();
+        openCobrarModal();
+      }
+    } else if (ev.key === 'Escape') {
+      if (state.completion.activeKey) {
+        ev.preventDefault();
+        closeCompletion();
+        return;
+      }
+      if (!els.modalCobrar.classList.contains('hidden')) {
+        ev.preventDefault();
+        closeCobrarModal();
+      } else if (!els.modalHist.classList.contains('hidden')) {
+        ev.preventDefault();
+        closeHistModal();
+      }
+    }
+  });
+
+  /* ---- Initialize ---- */
+  bindCompletionField(els.prodBarcode, 'prod-barcode');
+  bindCompletionField(els.prodName, 'prod-name');
+  bindCompletionField(els.prodCategory, 'prod-category');
+  bindCompletionField(els.prodSize, 'prod-size');
+  bindCompletionField(els.prodColor, 'prod-color');
+  bindCompletionField(els.salesInput, 'sales-barcode-input');
+
+  applyRoleAndHeading();
+  renderTicket();
+})();
+</script>
+</body>
+</html>

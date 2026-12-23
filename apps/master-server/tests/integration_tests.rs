@@ -8,6 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use master_server::backup::{restore_backup, verify_backup, BackupConfig, BackupRunResult};
 use master_server::routes::admin::{AdminInventoryAdjustResponse, StoreInfo, StoreInventoryRow};
+use master_server::routes::reports::CorteSummaryResponseDto;
 use master_server::routes::updater::{PlatformRelease, ReleaseManifest, TauriUpdateResponse};
 use master_server::routes::{build_router, AppState};
 use pos_core::domain::inventory::{
@@ -18,9 +19,9 @@ use pos_core::reports::{
     ResetRestockQueueResponseDto, RestockQueueResponseDto, SalesGroupBy, SalesReportResponseDto,
 };
 use pos_core::sync::protocol::{
-    MixedPaymentPayload, PriceUpdatePayload, ProductUpsertPayload, PullEventsResponse,
-    PushEventStatus, PushEventsRequest, PushEventsResponse, SaleCompletedPayload, SaleLinePayload,
-    SyncEnvelope, SyncEvent, SYNC_PROTOCOL_VERSION,
+    MixedPaymentPayload, NextShiftFloatPayload, PriceUpdatePayload, ProductUpsertPayload,
+    PullEventsResponse, PushEventStatus, PushEventsRequest, PushEventsResponse,
+    SaleCompletedPayload, SaleLinePayload, SyncEnvelope, SyncEvent, SYNC_PROTOCOL_VERSION,
 };
 use reqwest::StatusCode;
 use rusqlite::{params, Connection};
@@ -925,6 +926,7 @@ async fn cashier_inventory_authority_and_convergence() {
                         change_cents: Money(300),
                         reference: None,
                     }],
+                    discount_authorized_by: None,
                 }),
             },
             SyncEnvelope {
@@ -959,6 +961,7 @@ async fn cashier_inventory_authority_and_convergence() {
                         change_cents: Money::ZERO,
                         reference: Some("AUTH-42".to_string()),
                     }],
+                    discount_authorized_by: None,
                 }),
             },
         ],
@@ -2568,6 +2571,7 @@ async fn test_step3_protocol_disputes_actor_dedup_layaway_cancel_and_account_par
                         change_cents: Money::ZERO,
                         reference: None,
                     }],
+                    discount_authorized_by: None,
                 }),
             },
             SyncEnvelope {
@@ -2602,6 +2606,7 @@ async fn test_step3_protocol_disputes_actor_dedup_layaway_cancel_and_account_par
                         change_cents: Money::ZERO,
                         reference: None,
                     }],
+                    discount_authorized_by: None,
                 }),
             },
         ],
@@ -4829,6 +4834,485 @@ async fn test_admin_inventory_reports_apartados_reserved_and_available_qty() {
         .query(&[("storeId",other_store_id.to_string())])
         .send().await.unwrap();
     assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn test_discounted_sale_sync_authorization_and_math_quarantine() {
+    let db = TestDb::create().await;
+    let server =
+        spawn_server(AppState::new(db.pool.clone()).with_admin_token("admin-tok-disc")).await;
+    let http = reqwest::Client::new();
+
+    let store_id = Uuid::new_v4();
+    register_store(
+        &http,
+        &server.base_url,
+        "admin-tok-disc",
+        store_id,
+        "DISC-1",
+        "Tienda Disc",
+        StoreRole::Master,
+        "tok-disc",
+    )
+    .await;
+    let admin = enroll(&db.pool, &server.base_url, "tok-disc").await;
+
+    let verifier = pos_core::accounts::hash_password("password-123").unwrap();
+    sqlx::query("INSERT INTO cashier_accounts(id,username,password_hash,grants,enabled) VALUES($1,$2,$3,$4,true)")
+        .bind(Uuid::new_v4())
+        .bind("disc-cashier")
+        .bind(&verifier)
+        .bind(&["checkout"][..])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let cashier = login_account(&server.base_url, "tok-disc", "disc-cashier", "password-123").await;
+
+    let now = Utc::now();
+    let prod_id = Uuid::new_v4();
+    insert_test_product(
+        &db.pool,
+        prod_id,
+        "750444000001",
+        "SKU-DISC-1",
+        "Camisa Disc",
+        None,
+        None,
+        None,
+        10_000,
+        store_id,
+        now,
+    )
+    .await;
+    sqlx::query("INSERT INTO store_inventory (store_id, product_id, quantity) VALUES ($1, $2, 20)")
+        .bind(store_id)
+        .bind(prod_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    let make_sale = |ticket_no: &str,
+                     subtotal: i64,
+                     discount: i64,
+                     total: i64,
+                     line_discount: i64,
+                     line_total: i64,
+                     auth_by: Option<&str>| {
+        SyncEnvelope {
+            auth: None,
+            event_id: Uuid::new_v4(),
+            origin_store_id: store_id,
+            origin_role: StoreRole::Master,
+            occurred_at: now,
+            event: SyncEvent::SaleCompleted(SaleCompletedPayload {
+                ticket_id: Uuid::new_v4(),
+                store_id,
+                ticket_number: ticket_no.to_string(),
+                cashier_id: None,
+                subtotal_cents: Money(subtotal),
+                discount_cents: Money(discount),
+                total_cents: Money(total),
+                sold_at: now,
+                items: vec![SaleLinePayload {
+                    product_id: prod_id,
+                    barcode_snapshot: "750444000001".to_string(),
+                    product_name_snapshot: "Camisa Disc".to_string(),
+                    quantity: 1,
+                    unit_price_cents: Money(10_000),
+                    discount_cents: Money(line_discount),
+                    line_total_cents: Money(line_total),
+                    used_wholesale: false,
+                }],
+                payments: vec![MixedPaymentPayload {
+                    payment_method: "cash".to_string(),
+                    amount_cents: Money(total),
+                    tendered_cents: Money(total),
+                    change_cents: Money::ZERO,
+                    reference: None,
+                }],
+                discount_authorized_by: auth_by.map(str::to_string),
+            }),
+        }
+    };
+
+    let push_one = |sess: &Session, env: SyncEnvelope| {
+        let http = http.clone();
+        let url = format!("{}/api/v1/sync/push", server.base_url);
+        let req = signed(
+            sess,
+            &PushEventsRequest {
+                protocol_version: SYNC_PROTOCOL_VERSION,
+                store_id,
+                events: vec![env],
+            },
+        );
+        async move {
+            http.post(url)
+                .bearer_auth("tok-disc")
+                .json(&req)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<PushEventsResponse>()
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Admin direct discount without discount_authorized_by -> Accepted, not quarantined
+    let e_admin_ok = make_sale("D-001", 10_000, 1_500, 8_500, 1_500, 8_500, None);
+    let id_admin_ok = e_admin_ok.event_id;
+    let r = push_one(&admin, e_admin_ok).await;
+    assert_eq!(r.results[0].status, PushEventStatus::Accepted);
+
+    // 2. Non-admin discount WITH discount_authorized_by -> Accepted, not quarantined
+    let e_cashier_ok = make_sale(
+        "D-002",
+        10_000,
+        1_000,
+        9_000,
+        1_000,
+        9_000,
+        Some("Admin Demo"),
+    );
+    let id_cashier_ok = e_cashier_ok.event_id;
+    let r = push_one(&cashier, e_cashier_ok).await;
+    assert_eq!(r.results[0].status, PushEventStatus::Accepted);
+
+    // 3. Non-admin discount MISSING discount_authorized_by -> Quarantined
+    let e_cashier_missing = make_sale("D-003", 10_000, 1_000, 9_000, 1_000, 9_000, None);
+    let id_cashier_missing = e_cashier_missing.event_id;
+    let r = push_one(&cashier, e_cashier_missing).await;
+    assert_eq!(r.results[0].status, PushEventStatus::Quarantined);
+
+    // 4. Admin discount with tampered math -> Quarantined
+    let e_tampered = make_sale("D-004", 10_000, 1_000, 8_000, 1_000, 9_000, None);
+    let id_tampered = e_tampered.event_id;
+    let r = push_one(&admin, e_tampered).await;
+    assert_eq!(r.results[0].status, PushEventStatus::Quarantined);
+
+    for (ev_id, expected) in [
+        (id_admin_ok, 0i64),
+        (id_cashier_ok, 0i64),
+        (id_cashier_missing, 1i64),
+        (id_tampered, 1i64),
+    ] {
+        let cnt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM disputed_events WHERE event_id = $1")
+            .bind(ev_id)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(cnt, expected, "unexpected disputed_events count for {ev_id}");
+    }
+
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn test_next_shift_float_sync_persists_and_lww_rejects_older() {
+    let db = TestDb::create().await;
+    let server =
+        spawn_server(AppState::new(db.pool.clone()).with_admin_token("admin-tok-flt")).await;
+    let http = reqwest::Client::new();
+
+    let store_id = Uuid::new_v4();
+    register_store(
+        &http,
+        &server.base_url,
+        "admin-tok-flt",
+        store_id,
+        "FLT-1",
+        "Tienda Flt",
+        StoreRole::Master,
+        "tok-flt",
+    )
+    .await;
+    let admin = enroll(&db.pool, &server.base_url, "tok-flt").await;
+
+    let t_newer = Utc::now();
+    let t_older = t_newer - Duration::seconds(30);
+
+    let req_newer = signed(
+        &admin,
+        &PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            store_id,
+            events: vec![SyncEnvelope {
+                auth: None,
+                event_id: Uuid::new_v4(),
+                origin_store_id: store_id,
+                origin_role: StoreRole::Master,
+                occurred_at: t_newer,
+                event: SyncEvent::NextShiftFloatRecorded(NextShiftFloatPayload {
+                    store_id,
+                    source_corte_id: Uuid::new_v4(),
+                    source_corte_date: "2026-12-22".to_string(),
+                    opening_cash_cents: Money(50_000),
+                    recorded_at: t_newer,
+                    recorded_by: None,
+                }),
+            }],
+        },
+    );
+    let r1: PushEventsResponse = http
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-flt")
+        .json(&req_newer)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r1.results[0].status, PushEventStatus::Accepted);
+
+    let stored: serde_json::Value = sqlx::query_scalar(
+        "SELECT value_json FROM app_settings WHERE store_id = $1 AND key = 'next_shift_opening_cash'",
+    )
+    .bind(store_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored["openingCashCents"], 50_000);
+    assert_eq!(stored["sourceCorteDate"], "2026-12-22");
+
+    // Older recorded_at must NOT overwrite newer persisted float
+    let req_older = signed(
+        &admin,
+        &PushEventsRequest {
+            protocol_version: SYNC_PROTOCOL_VERSION,
+            store_id,
+            events: vec![SyncEnvelope {
+                auth: None,
+                event_id: Uuid::new_v4(),
+                origin_store_id: store_id,
+                origin_role: StoreRole::Master,
+                occurred_at: t_older,
+                event: SyncEvent::NextShiftFloatRecorded(NextShiftFloatPayload {
+                    store_id,
+                    source_corte_id: Uuid::new_v4(),
+                    source_corte_date: "2026-12-21".to_string(),
+                    opening_cash_cents: Money(20_000),
+                    recorded_at: t_older,
+                    recorded_by: None,
+                }),
+            }],
+        },
+    );
+    let r2: PushEventsResponse = http
+        .post(format!("{}/api/v1/sync/push", server.base_url))
+        .bearer_auth("tok-flt")
+        .json(&req_older)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r2.results[0].status, PushEventStatus::Accepted);
+
+    let after: serde_json::Value = sqlx::query_scalar(
+        "SELECT value_json FROM app_settings WHERE store_id = $1 AND key = 'next_shift_opening_cash'",
+    )
+    .bind(store_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(after["openingCashCents"], 50_000);
+    assert_eq!(after["sourceCorteDate"], "2026-12-22");
+
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn test_admin_corte_report_rbac_totals_and_opening_float_carryover() {
+    let db = TestDb::create().await;
+    let server =
+        spawn_server(AppState::new(db.pool.clone()).with_admin_token("admin-tok-cr")).await;
+    let http = reqwest::Client::new();
+
+    let store_id = Uuid::new_v4();
+    register_store(
+        &http,
+        &server.base_url,
+        "admin-tok-cr",
+        store_id,
+        "CR-1",
+        "Tienda Corte",
+        StoreRole::Master,
+        "tok-cr",
+    )
+    .await;
+    let admin = enroll(&db.pool, &server.base_url, "tok-cr").await;
+
+    let verifier = pos_core::accounts::hash_password("password-123").unwrap();
+    sqlx::query("INSERT INTO cashier_accounts(id,username,password_hash,grants,enabled) VALUES($1,$2,$3,$4,true)")
+        .bind(Uuid::new_v4())
+        .bind("corte-cashier")
+        .bind(&verifier)
+        .bind(&["corte"][..])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let cashier = login_account(&server.base_url, "tok-cr", "corte-cashier", "password-123").await;
+
+    let url = format!("{}/api/v1/admin/reports/corte", server.base_url);
+    let rejected = http
+        .get(&url)
+        .bearer_auth("tok-cr")
+        .header("x-cashier-session", &cashier.token)
+        .query(&[("store_id", store_id.to_string()), ("date", "2026-12-22".to_string())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+
+    let sold_at = DateTime::parse_from_rfc3339("2026-12-22T15:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let ticket_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO sales_tickets (id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents, status, is_readonly_archive, sold_at)
+         VALUES ($1, $2, 'CR-T1', 15000, 0, 15000, 'completed', FALSE, $3)",
+    )
+    .bind(ticket_id)
+    .bind(store_id)
+    .bind(sold_at)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sales_mixed_payments (id, ticket_id, payment_method, amount_cents, tendered_cents, change_cents)
+         VALUES ($1, $2, 'cash', 10000, 10000, 2000), ($3, $2, 'card', 7000, 0, 0)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(ticket_id)
+    .bind(Uuid::new_v4())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    // Archived ticket must be excluded
+    sqlx::query(
+        "INSERT INTO sales_tickets (id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents, status, is_readonly_archive, sold_at)
+         VALUES ($1, $2, 'CR-ARCH', 99000, 0, 99000, 'completed', TRUE, $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(store_id)
+    .bind(sold_at)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Layaway payment
+    let client_id = Uuid::new_v4();
+    let layaway_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO clients (id, store_id, full_name) VALUES ($1, $2, 'Cliente Corte')")
+        .bind(client_id)
+        .bind(store_id)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO layaways (id, store_id, client_id, client_name_snapshot, total_cents, paid_cents, remaining_cents, status, opened_at)
+         VALUES ($1, $2, $3, 'Cliente Corte', 20000, 5000, 15000, 'open', $4)",
+    )
+    .bind(layaway_id)
+    .bind(store_id)
+    .bind(client_id)
+    .bind(sold_at)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO layaway_payments (id, layaway_id, store_id, amount_cents, payment_method, paid_at)
+         VALUES ($1, $2, $3, 5000, 'cash', $4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(layaway_id)
+    .bind(store_id)
+    .bind(sold_at)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Exchange net diff
+    sqlx::query(
+        "INSERT INTO exchanges (id, store_id, returned_total_cents, replacement_total_cents, settlement_type, difference_cents, created_at)
+         VALUES ($1, $2, 10000, 12000, 'charge_diff', 2000, $3)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(store_id)
+    .bind(sold_at)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Carryover float from prior date
+    sqlx::query(
+        "INSERT INTO app_settings (store_id, key, value_json, updated_at)
+         VALUES ($1, 'next_shift_opening_cash', $2, $3)",
+    )
+    .bind(store_id)
+    .bind(serde_json::json!({
+        "sourceCorteDate": "2026-12-21",
+        "openingCashCents": 30000
+    }))
+    .bind(sold_at)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let dto: CorteSummaryResponseDto = http
+        .get(&url)
+        .bearer_auth("tok-cr")
+        .header("x-cashier-session", &admin.token)
+        .query(&[("store_id", store_id.to_string()), ("date", "2026-12-22".to_string())])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(dto.sales_count, 1);
+    assert_eq!(dto.sales_total_cents, 15_000);
+    assert_eq!(dto.cash_cents, 8_000);
+    assert_eq!(dto.card_cents, 7_000);
+    assert_eq!(dto.layaway_deposits_cents, 5_000);
+    assert_eq!(dto.layaway_cash_cents, 5_000);
+    assert_eq!(dto.combined_receipts_cents, 20_000);
+    assert_eq!(dto.total_cash_cents, 13_000);
+    assert_eq!(dto.exchanges_net_cents, 2_000);
+    assert_eq!(dto.opening_cash_cents, 30_000);
+    assert_eq!(dto.expected_drawer_cents, 43_000);
+    assert_eq!(dto.latest_corte_closed_at, None);
+
+    // Same-day sourceCorteDate must NOT carry over
+    let same_day: CorteSummaryResponseDto = http
+        .get(&url)
+        .bearer_auth("tok-cr")
+        .header("x-cashier-session", &admin.token)
+        .query(&[("store_id", store_id.to_string()), ("date", "2026-12-21".to_string())])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(same_day.opening_cash_cents, 0);
+    assert_eq!(same_day.expected_drawer_cents, 0);
 
     db.drop_db().await;
 }

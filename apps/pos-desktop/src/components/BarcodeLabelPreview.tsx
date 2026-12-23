@@ -88,23 +88,26 @@ export function BarcodeLabelPreview({
     >
       <rect x={0} y={0} width={layout.width} height={layout.height} fill="#ffffff" />
 
-      <text
-        x={layout.desc.anchorX}
-        y={layout.desc.y + layout.desc.charHeight * 0.8}
-        textAnchor={textAnchorFor(layout.desc.align)}
-        fill="#000000"
-        fontFamily="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
-        fontWeight={700}
-        fontSize={descFontSize}
-        textLength={
-          layout.desc.text.length * layout.desc.charWidth > layout.width - 32
-            ? layout.width - 32
-            : undefined
-        }
-        lengthAdjust="spacingAndGlyphs"
-      >
-        {layout.desc.text}
-      </text>
+      {(layout.desc.lines ?? [{ text: layout.desc.text, x: layout.desc.x, y: layout.desc.y, anchorX: layout.desc.anchorX }]).map((line, idx) => (
+        <text
+          key={`${idx}-${line.y}`}
+          x={line.anchorX}
+          y={line.y + layout.desc.charHeight * 0.8}
+          textAnchor={textAnchorFor(layout.desc.align)}
+          fill="#000000"
+          fontFamily="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+          fontWeight={700}
+          fontSize={descFontSize}
+          textLength={
+            line.text.length * layout.desc.charWidth > layout.width - 32
+              ? layout.width - 32
+              : undefined
+          }
+          lengthAdjust="spacingAndGlyphs"
+        >
+          {line.text}
+        </text>
+      ))}
 
       {layout.hairline && (
         <rect

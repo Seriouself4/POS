@@ -215,6 +215,54 @@ describe('barcodeSvg helpers and layouts', () => {
     });
     expect(longText.length).toBeLessThanOrEqual(MAX_LABEL_TEXT_CHARS);
     expect(longText.endsWith(' XL')).toBe(true);
+    expect(MAX_LABEL_TEXT_CHARS).toBe(80);
+  });
+
+  it('computes 5-tier adaptive description layout and 14px UPC-E HRI parity', () => {
+    const cases: Array<[string, number, number, number[]]> = [
+      ['BLUSA DAMA M', 4, 1, [8]],
+      ['PANTALON MEZCLILLA CORTE RE', 3, 1, [10]],
+      ['PANTALON MEZCLILLA CORTE RECTO 32', 2, 1, [12]],
+      ['PANTALON MEZCLILLA CABALLERO CORTE RECTO TALLA 32 AZUL', 2, 2, [4, 21]],
+      [
+        'PANTALON MEZCLILLA CABALLERO CORTE RECTO STRETCH LAVADO OSCURO TALLA 32 ESPECIAL',
+        1,
+        2,
+        [6, 20],
+      ],
+    ];
+
+    for (const [label, expectedFont, expectedLines, expectedYs] of cases) {
+      const layout = buildBarcodeLabelLayout({
+        barcode: '01000328',
+        labelText: label,
+        name: 'Fallback',
+        size: '32',
+        priceCents: 45000,
+      });
+      expect(layout.desc.font).toBe(expectedFont);
+      expect(layout.desc.lines).toHaveLength(expectedLines);
+      expect(layout.desc.lines?.map((l) => l.y)).toEqual(expectedYs);
+      for (const line of layout.desc.lines ?? []) {
+        expect(line.y + layout.desc.charHeight).toBeLessThanOrEqual(38);
+      }
+      expect(layout.hri.charWidth).toBe(14);
+      expect(layout.hri.x).toBe(68);
+    }
+
+    const twoLine = cases[3][0];
+    const { container } = render(
+      <BarcodeLabelPreview
+        barcode="01000328"
+        labelText={twoLine}
+        name="Fallback"
+        size="32"
+        priceCents={45000}
+      />,
+    );
+    const texts = Array.from(container.querySelectorAll('text'));
+    expect(texts).toHaveLength(4); // 2 desc lines + price + hri
+    expect(texts[2].textContent).toBe('$450');
   });
 });
 
@@ -272,7 +320,7 @@ describe('CatalogView label panel', () => {
 
     expect(container.querySelector('#prod-sku')).toBeNull();
     expect(screen.getByText('Etiqueta térmica (50×25 mm)')).toBeInTheDocument();
-    expect(screen.getByText('0/28')).toBeInTheDocument();
+    expect(screen.getByText('0/80')).toBeInTheDocument();
     expect(screen.getByText('ZEBRA-LP2824')).toBeInTheDocument();
 
     const printBtn = screen.getByRole('button', { name: 'Imprimir etiqueta' });
@@ -285,7 +333,7 @@ describe('CatalogView label panel', () => {
       '#prod-label-text',
     ) as HTMLInputElement;
     fireEvent.change(labelTextInput, { target: { value: 'CAMISA TEST' } });
-    expect(screen.getByText('11/28')).toBeInTheDocument();
+    expect(screen.getByText('11/80')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Generar código' }));
     await waitFor(() =>

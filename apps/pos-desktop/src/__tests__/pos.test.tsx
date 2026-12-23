@@ -12,6 +12,8 @@ import { Accounts } from '../components/Accounts';
 import { CatalogView } from '../components/CatalogView';
 import { ConfigView } from '../components/ConfigView';
 import { ExchangeModal } from '../components/ExchangeModal';
+import { HistoryView } from '../components/HistoryView';
+import { InventoryView } from '../components/InventoryView';
 import { RestockQueuePanel } from '../components/RestockQueuePanel';
 import * as ipc from '../lib/ipc';
 import type {
@@ -41,6 +43,7 @@ vi.mock('../lib/ipc', () => ({
   completeClients: vi.fn(),
   onCatalogUpdated: vi.fn(),
   upsertProduct: vi.fn(),
+  getInventoryFilterOptions: vi.fn(),
   listInventory: vi.fn(),
   listProductStoreInventories: vi.fn(),
   adjustInventory: vi.fn(),
@@ -219,6 +222,11 @@ function setupDefaultMocks(status: StoreStatusDto = MASTER_STATUS) {
     commonPrefix: null,
   });
   mockedIpc.onCatalogUpdated.mockResolvedValue(() => {});
+  mockedIpc.getInventoryFilterOptions.mockResolvedValue({
+    estilos: [],
+    sizes: ['M', '32'],
+    categories: ['Camisas', 'Pantalones'],
+  });
   mockedIpc.listInventory.mockResolvedValue(SAMPLE_PRODUCTS);
   mockedIpc.listProductStoreInventories.mockResolvedValue([
     {
@@ -394,10 +402,9 @@ describe('POS Desktop App', () => {
     const nav = await screen.findByRole('navigation', {name:'Navegación principal'});
     expect(within(nav).getAllByRole('button').map(button => button.textContent)).toEqual([
       'F1 Venta', 'F2 Clientes', 'F3 Productos', 'F4 Inventario',
-      'F5 Corte', 'F6 Configuración', 'F7 Historial', 'Cobrar',
+      'F5 Corte', 'F6 Configuración', 'F7 Historial',
     ]);
     expect(within(nav).getByRole('button', {name:'F3 Productos'})).toBeDisabled();
-    expect(within(nav).getByRole('button', {name:'Cobrar'})).toBeDisabled();
     fireEvent.keyDown(window, {key:'F10'});
     expect(mockedIpc.reprintLastReceipt).not.toHaveBeenCalled();
     fireEvent.keyDown(window, {key:'F12'});
@@ -442,7 +449,7 @@ describe('POS Desktop App', () => {
     const nav = screen.getByRole('navigation', { name: 'Navegación principal' });
     expect(within(nav).getAllByRole('button').map(button => button.textContent)).toEqual([
       'F1 Venta', 'F2 Clientes', 'F3 Productos', 'F4 Inventario',
-      'F5 Corte', 'F6 Configuración', 'F7 Historial', 'Cobrar',
+      'F5 Corte', 'F6 Configuración', 'F7 Historial',
     ]);
 
     // F2..F8 switch views and F1 returns
@@ -632,7 +639,7 @@ describe('POS Desktop App', () => {
     const nav = screen.getByRole('navigation', {name: 'Navegación principal'});
     expect(within(nav).getAllByRole('button').map(button => button.textContent)).toEqual([
       'F1 Venta', 'F2 Clientes', 'F3 Productos', 'F4 Inventario',
-      'F5 Corte', 'F6 Configuración', 'F7 Historial', 'Cobrar',
+      'F5 Corte', 'F6 Configuración', 'F7 Historial',
     ]);
     fireEvent.keyDown(window, { key: 'F10' });
     expect(mockedIpc.reprintLastReceipt).not.toHaveBeenCalled();
@@ -1039,13 +1046,12 @@ describe('POS Desktop App', () => {
     fireEvent.change(barcodeInput, { target: { value: '7501001' } });
     // Blur must not auto-load existing product anymore
     fireEvent.blur(barcodeInput);
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 180));
-    });
     expect(mockedIpc.listProductStoreInventories).not.toHaveBeenCalled();
 
     // Selecting from completion dropdown loads the product
     fireEvent.focus(barcodeInput);
+    fireEvent.change(barcodeInput, { target: { value: '750100' } });
+    fireEvent.change(barcodeInput, { target: { value: '7501001' } });
     fireEvent.mouseDown(
       await screen.findByRole('option', { name: /Camisa Oxford Azul/i }),
     );
@@ -1069,9 +1075,6 @@ describe('POS Desktop App', () => {
 
     const invCallsBeforeReblur = mockedIpc.listProductStoreInventories.mock.calls.length;
     fireEvent.blur(barcodeInput);
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 180));
-    });
     expect(mockedIpc.listProductStoreInventories).toHaveBeenCalledTimes(invCallsBeforeReblur);
     expect(screen.getAllByText(/Prenda existente encontrada/i)).toHaveLength(1);
 
@@ -1086,6 +1089,7 @@ describe('POS Desktop App', () => {
     await satRender.findByText(/\/ Modificar producto/i);
 
     const nameInput = satRender.container.querySelector('#prod-name') as HTMLInputElement;
+    fireEvent.focus(nameInput);
     fireEvent.change(nameInput, { target: { value: 'Camisa Oxford Azul' } });
     fireEvent.mouseDown(
       await satRender.findByRole('option', { name: /Camisa Oxford Azul/i }),
@@ -1110,10 +1114,6 @@ describe('POS Desktop App', () => {
     ).not.toBeInTheDocument();
     expect(satRender.getAllByText(/Prenda existente encontrada/i)).toHaveLength(1);
 
-    // Let CatalogView blur suggestion timeout settle before test teardown
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 180));
-    });
     satRender.unmount();
 
     // Selecting a suggestion via mouseDown + blur must fire onNotify only once
@@ -1122,6 +1122,7 @@ describe('POS Desktop App', () => {
       <CatalogView storeStatus={MASTER_STATUS} onNotify={onNotify} />,
     );
     const directBarcode = directRender.container.querySelector('#prod-barcode') as HTMLInputElement;
+    fireEvent.focus(directBarcode);
     fireEvent.change(directBarcode, { target: { value: '7501001' } });
     const suggestionOpt = await directRender.findByRole('option', {
       name: /Camisa Oxford Azul/i,
@@ -1134,9 +1135,6 @@ describe('POS Desktop App', () => {
       );
     });
     expect(onNotify).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 180));
-    });
   });
 
   it('Suite 7: InventoryView switches store in Master mode and supports barcode scan -> qty focus -> adjustInventory', async () => {
@@ -1486,7 +1484,7 @@ describe('POS Desktop App', () => {
     expect(cashier.container.querySelector('#cfg-text-scale')).not.toBeNull();
   });
 
-  it('D3-B: F2-F6 focus view heading and jump button focuses primary control without breaking other shortcuts', async () => {
+  it('D3-B: F1-F6 focus primary inputs directly without view-focus-heading or jump button', async () => {
     mockedIpc.listClients.mockResolvedValue([]);
     mockedIpc.listLayaways.mockResolvedValue([]);
     mockedIpc.listInventory.mockResolvedValue(SAMPLE_PRODUCTS);
@@ -1509,36 +1507,26 @@ describe('POS Desktop App', () => {
       ['F4', '#inv-scan-barcode'],
       ['F5', 'input[aria-label="Fecha del corte"]'],
       ['F6', '#cfg-text-scale'],
+      ['F1', '#sales-barcode-input'],
     ];
 
     for (const [key, selector] of cases) {
       fireEvent.keyDown(window, { key });
-      const heading = await screen.findByTestId('view-focus-heading');
-      await waitFor(() => expect(heading).toHaveFocus());
-      fireEvent.keyDown(heading, { key: 'Enter' });
       await waitFor(() => {
         const target = document.querySelector(selector);
         expect(target).not.toBeNull();
         expect(target).toHaveFocus();
       });
-      heading.focus();
-      const jumpBtn = screen.getByRole('button', { name: 'Ir al control principal' });
-      fireEvent.click(jumpBtn);
-      await waitFor(() => {
-        const target = document.querySelector(selector);
-        expect(target).not.toBeNull();
-        expect(target).toHaveFocus();
-      });
+      expect(screen.queryByTestId('view-focus-heading')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Ir al control principal' })).not.toBeInTheDocument();
     }
 
-    fireEvent.keyDown(window, { key: 'F1' });
-    await screen.findByText('Ticket de Venta Actual');
     fireEvent.keyDown(window, { key: 'F7' });
     await screen.findByRole('dialog');
     fireEvent.keyDown(window, { key: 'Escape' });
   });
 
-  it('D4-B: shows network status pill, offline capabilities banner, and reconnect toast on offline->online transition', async () => {
+  it('D4-B: omits network status pill and offline banner while keeping reconnect toast', async () => {
     let isOfflineState = true;
     mockedIpc.getStoreStatus.mockImplementation(async () => ({
       ...MASTER_STATUS,
@@ -1550,16 +1538,106 @@ describe('POS Desktop App', () => {
     });
 
     render(<App />);
-    const pill = await screen.findByTestId('network-status-pill');
-    expect(pill).toHaveTextContent('Sin conexión · Solo local');
-    const banner = await screen.findByTestId('offline-capabilities-banner');
-    expect(banner).toHaveTextContent('Local disponible');
-    expect(banner).toHaveTextContent('Requiere servidor');
+    await screen.findByText('Ticket de Venta Actual');
+    expect(screen.queryByTestId('network-status-pill')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Por enviar/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Local disponible/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Requiere servidor/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId('offline-capabilities-banner')).not.toBeInTheDocument();
 
     isOfflineState = false;
     fireEvent(window, new Event('focus'));
-    await waitFor(() => expect(screen.getByTestId('network-status-pill')).toHaveTextContent('En línea'));
-    expect(screen.queryByTestId('offline-capabilities-banner')).not.toBeInTheDocument();
     expect(await screen.findByText('Conexión restablecida con el servidor Master.')).toBeInTheDocument();
+  });
+
+  it('F7 Historial: ArrowDown/ArrowUp navigate rows and load detail without hijacking date input; Enter returns focus to list', async () => {
+    mockedIpc.listSalesHistory.mockResolvedValue([
+      {
+        ticketId: 't-1',
+        folio: 'V-100',
+        createdAt: '2026-12-14T12:00:00Z',
+        totalCents: 49900,
+        itemCount: 1,
+        isReadonlyArchive: false,
+      },
+      {
+        ticketId: 't-2',
+        folio: 'V-101',
+        createdAt: '2026-12-14T13:00:00Z',
+        totalCents: 69900,
+        itemCount: 2,
+        isReadonlyArchive: false,
+      },
+    ]);
+    mockedIpc.getSaleDetail.mockImplementation(async ({ ticketId }) => ({
+      ticketId,
+      folio: ticketId === 't-2' ? 'V-101' : 'V-100',
+      createdAt: '2026-12-14T12:00:00Z',
+      cashierName: 'Cajero',
+      totalCents: ticketId === 't-2' ? 69900 : 49900,
+      isReadonlyArchive: false,
+      items: [],
+      payments: [],
+    }));
+
+    render(<HistoryView isOpen onClose={vi.fn()} onNotify={vi.fn()} />);
+    await screen.findByText('V-100');
+
+    const list = screen.getByLabelText('Lista de ventas del día');
+    expect(list).toHaveFocus();
+
+    fireEvent.keyDown(list, { key: 'ArrowDown' });
+    await waitFor(() => expect(mockedIpc.getSaleDetail).toHaveBeenCalledWith({ ticketId: 't-1' }));
+    expect(screen.getByText('V-100').closest('tr')).toHaveClass('selected');
+
+    fireEvent.keyDown(list, { key: 'ArrowDown' });
+    await waitFor(() => expect(mockedIpc.getSaleDetail).toHaveBeenCalledWith({ ticketId: 't-2' }));
+    expect(screen.getByText('V-101').closest('tr')).toHaveClass('selected');
+
+    fireEvent.keyDown(list, { key: 'ArrowUp' });
+    await waitFor(() => expect(mockedIpc.getSaleDetail).toHaveBeenLastCalledWith({ ticketId: 't-1' }));
+    expect(screen.getByText('V-100').closest('tr')).toHaveClass('selected');
+
+    const dateInput = screen.getByLabelText('Fecha del historial');
+    dateInput.focus();
+    mockedIpc.getSaleDetail.mockClear();
+    fireEvent.keyDown(dateInput, { key: 'ArrowDown' });
+    fireEvent.keyDown(dateInput, { key: 'ArrowUp' });
+    expect(mockedIpc.getSaleDetail).not.toHaveBeenCalled();
+    expect(dateInput).toHaveFocus();
+
+    fireEvent.keyDown(dateInput, { key: 'Enter' });
+    expect(list).toHaveFocus();
+  });
+
+  it('F4 Inventario: Ajustar expands inline row beneath clicked row, focuses #inv-delta, and collapses on Escape, Cancelar, and re-click', async () => {
+    render(
+      <Grants.Provider value={Object.keys(labels) as Grant[]}>
+        <InventoryView storeStatus={MASTER_STATUS} onNotify={vi.fn()} />
+      </Grants.Provider>,
+    );
+
+    await screen.findByText('Camisa Oxford Azul');
+    const firstRow = screen.getByText('Camisa Oxford Azul').closest('tr')!;
+    const adjustBtn = within(firstRow).getByRole('button', { name: 'Ajustar' });
+
+    fireEvent.click(adjustBtn);
+    const inlineRow = screen.getByTestId('inventory-inline-adjust-row');
+    expect(firstRow.nextElementSibling).toBe(inlineRow);
+    const deltaInput = document.querySelector('#inv-delta') as HTMLInputElement;
+    await waitFor(() => expect(deltaInput).toHaveFocus());
+
+    fireEvent.keyDown(deltaInput, { key: 'Escape' });
+    expect(screen.queryByTestId('inventory-inline-adjust-row')).not.toBeInTheDocument();
+
+    fireEvent.click(adjustBtn);
+    expect(screen.getByTestId('inventory-inline-adjust-row')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
+    expect(screen.queryByTestId('inventory-inline-adjust-row')).not.toBeInTheDocument();
+
+    fireEvent.click(adjustBtn);
+    expect(screen.getByTestId('inventory-inline-adjust-row')).toBeInTheDocument();
+    fireEvent.click(adjustBtn);
+    expect(screen.queryByTestId('inventory-inline-adjust-row')).not.toBeInTheDocument();
   });
 });

@@ -35,6 +35,7 @@ pub enum SyncEvent {
     InventoryAdjusted(InventoryAdjustedPayload),
     CorteClosed(CorteClosedPayload),
     CashMovementRecorded(CashMovementPayload),
+    NextShiftFloatRecorded(NextShiftFloatPayload),
     UnverifiableLegacy(serde_json::Value),
 }
 
@@ -54,6 +55,7 @@ impl SyncEvent {
             Self::InventoryAdjusted(_) => "inventory_adjusted",
             Self::CorteClosed(_) => "corte_closed",
             Self::CashMovementRecorded(_) => "cash_movement_recorded",
+            Self::NextShiftFloatRecorded(_) => "next_shift_float_recorded",
             Self::UnverifiableLegacy(_) => "unverifiable_legacy",
         }
     }
@@ -152,6 +154,18 @@ pub struct SaleCompletedPayload {
     pub sold_at: DateTime<Utc>,
     pub items: Vec<SaleLinePayload>,
     pub payments: Vec<MixedPaymentPayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discount_authorized_by: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextShiftFloatPayload {
+    pub store_id: Uuid,
+    pub source_corte_id: Uuid,
+    pub source_corte_date: String,
+    pub opening_cash_cents: Money,
+    pub recorded_at: DateTime<Utc>,
+    pub recorded_by: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -544,5 +558,53 @@ mod tests {
         let cancelled_rt: LayawayCancelledPayload =
             serde_json::from_str(&serde_json::to_string(&cancelled).unwrap()).unwrap();
         assert_eq!(cancelled_rt, cancelled);
+    }
+
+    #[test]
+    fn legacy_sale_discount_auth_default_and_next_shift_float_round_trip() {
+        let id = Uuid::new_v4();
+        let ts = Utc::now();
+        let legacy_sale_json = serde_json::json!({
+            "ticket_id": id,
+            "store_id": id,
+            "ticket_number": "T-100",
+            "cashier_id": id,
+            "subtotal_cents": 10000,
+            "discount_cents": 0,
+            "total_cents": 10000,
+            "sold_at": ts,
+            "items": [{
+                "product_id": id,
+                "barcode_snapshot": "7500001",
+                "product_name_snapshot": "Camisa",
+                "quantity": 1,
+                "unit_price_cents": 10000,
+                "discount_cents": 0,
+                "line_total_cents": 10000,
+                "used_wholesale": false
+            }],
+            "payments": [{
+                "payment_method": "cash",
+                "amount_cents": 10000,
+                "tendered_cents": 10000,
+                "change_cents": 0,
+                "reference": null
+            }]
+        });
+        let sale: SaleCompletedPayload = serde_json::from_value(legacy_sale_json).unwrap();
+        assert_eq!(sale.discount_authorized_by, None);
+
+        let float_event = SyncEvent::NextShiftFloatRecorded(NextShiftFloatPayload {
+            store_id: id,
+            source_corte_id: Uuid::new_v4(),
+            source_corte_date: "2026-12-22".to_string(),
+            opening_cash_cents: Money(50_000),
+            recorded_at: ts,
+            recorded_by: Some(id),
+        });
+        assert_eq!(float_event.event_type_name(), "next_shift_float_recorded");
+        let rt: SyncEvent =
+            serde_json::from_str(&serde_json::to_string(&float_event).unwrap()).unwrap();
+        assert_eq!(rt, float_event);
     }
 }

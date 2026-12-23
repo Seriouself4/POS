@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>D2 · Opción B · F6 Configuración</title>
+  <link rel="stylesheet" href="heatmap.css">
+  <link rel="stylesheet" href="hub.css">
+  <link rel="stylesheet" href="study.css">
+</head>
+<body>
+  <header>
+    <strong>POS · F6 Configuración</strong>
+    <div class="study-header-links">
+      <span class="variant-tag is-b">D2-B · Moderna</span>
+      <a href="index.html" data-keep-params>← Volver a decisiones</a>
+    </div>
+  </header>
+  <nav class="variant-bar" aria-label="Variantes de D2">
+    <div class="variant-pills">
+      <span>D2 · Configuración:</span>
+      <a class="variant-pill is-base" href="d2-config-baseline.html" data-keep-params>BASE · Actual</a>
+      <a class="variant-pill" href="d2-config-opcion-a.html" data-keep-params>Opción A · Conservadora</a>
+      <a class="variant-pill" href="d2-config-opcion-b.html" aria-current="page" data-keep-params>Opción B · Moderna</a>
+    </div>
+    <span class="subtle">Simulación local · datos ficticios</span>
+  </nav>
+  <div class="controls">
+    <label>Resolución <select id="viewport"></select></label>
+    <label>Tamaño de texto <select id="scale"></select></label>
+    <button id="reset" type="button">Restablecer</button>
+  </div>
+
+  <main class="shell">
+    <div class="heading">
+      <div>
+        <p class="eyebrow">Decisión D2 · Opción B (Moderna)</p>
+        <h1>Configuración guiada por pestañas</h1>
+        <p class="subtle">Agrupa los ajustes en tres pestañas enfocadas, muestra indicadores de estado en vivo y fija una barra inferior de guardado siempre visible sin desbordar a 1024×768 @ 150%.</p>
+      </div>
+      <span class="status-pill status-local">Estado en vivo</span>
+    </div>
+
+    <div id="overflowStatus" class="overflow-ok" role="status"></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <section class="role-bar" aria-label="Rol de sesión">
+      <div>
+        <strong>Sesión activa: <span id="roleLabel">Administrador (estudio)</span></strong>
+        <p class="subtle" id="roleDesc" style="margin:0">Todas las pestañas están habilitadas para edición.</p>
+      </div>
+      <div class="role-toggle" role="group" aria-label="Cambiar rol de sesión">
+        <button type="button" id="roleAdmin" class="primary" aria-pressed="true">Administrador (estudio)</button>
+        <button type="button" id="roleCashier" aria-pressed="false">Cajero (caja)</button>
+      </div>
+    </section>
+
+    <div class="chip-row" aria-label="Estado de preparación de la estación">
+      <span class="readiness-chip" id="chipSync"><span class="dot"></span><span>Sincronización lista</span></span>
+      <span class="readiness-chip" id="chipTicket"><span class="dot"></span><span>Tickets listos</span></span>
+      <span class="readiness-chip" id="chipLabels"><span class="dot"></span><span>Etiquetas calibradas</span></span>
+      <span class="readiness-chip" id="chipRole"><span class="dot"></span><span>Rol: estudio</span></span>
+    </div>
+
+    <section class="panel" data-overflow-watch data-overflow-status="#overflowStatus">
+      <div class="seg-tabs" role="tablist" aria-label="Secciones de configuración">
+        <button type="button" class="tab-btn" role="tab" id="tabBtnSync" aria-selected="true" aria-controls="panelSync">Sincronización</button>
+        <button type="button" class="tab-btn" role="tab" id="tabBtnPrinters" aria-selected="false" aria-controls="panelPrinters">Impresoras y etiquetas</button>
+        <button type="button" class="tab-btn" role="tab" id="tabBtnAppearance" aria-selected="false" aria-controls="panelAppearance">Apariencia</button>
+      </div>
+
+      <div id="panelSync" role="tabpanel" aria-labelledby="tabBtnSync">
+        <div class="cfg-card" id="syncRestrictedBanner" hidden style="border-left:4px solid var(--warn-border);margin-bottom:.75rem">
+          <strong>Sección restringida para Cajero (caja)</strong>
+          <p class="subtle" style="margin:0">Los parámetros de sincronización solo pueden modificarse con sesión de Administrador (estudio). Los campos se muestran bloqueados en solo lectura.</p>
+        </div>
+        <div class="cfg-grid-b">
+          <div class="cfg-card">
+            <h2>Credenciales y enlace</h2>
+            <div class="cfg-field">
+              <label for="cfg-credentials-file">Archivo de credenciales</label>
+              <input id="cfg-credentials-file" type="text" value="C:\POS\estudio\credenciales-sync.json">
+              <small>Certificado emitido para esta estación.</small>
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-server-url">Servidor central (red privada)</label>
+              <input id="cfg-server-url" type="text" value="pos-central.red-tienda:8443">
+              <small>Dirección interna dentro de la red VPN.</small>
+            </div>
+          </div>
+          <div class="cfg-card">
+            <h2>Autenticación y envío</h2>
+            <div class="cfg-field">
+              <label for="cfg-sync-token">Clave de sincronización</label>
+              <input id="cfg-sync-token" type="password" value="tok_estudio_9420_demo">
+              <small>Obligatoria para autorizar envíos y descargas.</small>
+            </div>
+            <div class="cfg-actions-bar">
+              <button type="button" id="btnToggleToken" class="ghost">Mostrar clave</button>
+              <button type="button" id="btnSaveSync" class="primary">Guardar Sync</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="panelPrinters" role="tabpanel" aria-labelledby="tabBtnPrinters" hidden>
+        <div class="cfg-grid-b">
+          <div class="cfg-card">
+            <h2>Tickets y puerto serie</h2>
+            <div class="cfg-field">
+              <label for="cfg-printer-name">Impresora de tickets</label>
+              <input id="cfg-printer-name" type="text" value="EPSON TM-T20III Mostrador">
+              <small>Cola térmica activa en el equipo.</small>
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-serial-port">Puerto serie (báscula o cajón)</label>
+              <input id="cfg-serial-port" type="text" value="COM3">
+              <small>Usado para apertura de cajón o lectura de peso.</small>
+            </div>
+          </div>
+          <div class="cfg-card">
+            <h2>Etiquetas de prendas</h2>
+            <div class="cfg-field">
+              <label for="cfg-label-printer-name">Impresora de etiquetas</label>
+              <input id="cfg-label-printer-name" type="text" value="Zebra ZD220 Prendas">
+              <small>Rollo adhesivo de 50×25 mm.</small>
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-label-gap-dots">Separación de etiqueta (dots)</label>
+              <input id="cfg-label-gap-dots" type="number" min="0" max="120" step="1" value="24">
+              <small>Rango recomendado: 16 a 32 dots.</small>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="panelAppearance" role="tabpanel" aria-labelledby="tabBtnAppearance" hidden>
+        <div class="cfg-grid-b">
+          <div class="cfg-card">
+            <h2>Identidad de sucursal</h2>
+            <div class="cfg-field">
+              <label for="cfg-store-name">Nombre visible</label>
+              <input id="cfg-store-name" type="text" value="Sucursal Centro">
+            </div>
+            <div class="cfg-field">
+              <label for="cfg-font-preset">Tamaño base de interfaz</label>
+              <select id="cfg-font-preset">
+                <option value="normal">Estándar (100%)</option>
+                <option value="grande" selected>Cómoda (120%)</option>
+                <option value="amplia">Amplia (140%)</option>
+              </select>
+            </div>
+          </div>
+          <div class="cfg-card">
+            <h2>Mensaje de comprobante</h2>
+            <div class="cfg-field">
+              <label for="cfg-ticket-footer">Pie de ticket</label>
+              <textarea id="cfg-ticket-footer" rows="4">Gracias por su compra. Cambios dentro de 15 días presentando este ticket.</textarea>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="sticky-save" role="region" aria-label="Barra fija de guardado">
+      <div>
+        <strong id="dirtyState">Todo al día · sin cambios pendientes</strong>
+        <div class="subtle" id="stickyContext">Sesión Administrador (estudio) · 3 pestañas verificadas</div>
+      </div>
+      <div class="row-actions">
+        <button type="button" id="btnDiscard">Descartar</button>
+        <button type="button" id="btnSaveAll" class="primary">Guardar cambios</button>
+      </div>
+    </div>
+  </main>
+
+  <script src="viewport.js"></script>
+  <script src="study.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      var role = 'estudio';
+      var activeTab = 'sync';
+      var dirty = false;
+
+      var btnAdmin = document.getElementById('roleAdmin');
+      var btnCashier = document.getElementById('roleCashier');
+      var roleLabel = document.getElementById('roleLabel');
+      var roleDesc = document.getElementById('roleDesc');
+      var syncBanner = document.getElementById('syncRestrictedBanner');
+      var toastEl = document.getElementById('toast');
+      var dirtyState = document.getElementById('dirtyState');
+      var stickyContext = document.getElementById('stickyContext');
+
+      var credEl = document.getElementById('cfg-credentials-file');
+      var serverEl = document.getElementById('cfg-server-url');
+      var tokenEl = document.getElementById('cfg-sync-token');
+      var saveSyncBtn = document.getElementById('btnSaveSync');
+      var toggleTokenBtn = document.getElementById('btnToggleToken');
+      var printerEl = document.getElementById('cfg-printer-name');
+      var portEl = document.getElementById('cfg-serial-port');
+      var labelPrinterEl = document.getElementById('cfg-label-printer-name');
+      var gapEl = document.getElementById('cfg-label-gap-dots');
+      var storeEl = document.getElementById('cfg-store-name');
+      var fontEl = document.getElementById('cfg-font-preset');
+      var footerEl = document.getElementById('cfg-ticket-footer');
+
+      var tabs = [
+        { key: 'sync', btn: document.getElementById('tabBtnSync'), panel: document.getElementById('panelSync') },
+        { key: 'printers', btn: document.getElementById('tabBtnPrinters'), panel: document.getElementById('panelPrinters') },
+        { key: 'appearance', btn: document.getElementById('tabBtnAppearance'), panel: document.getElementById('panelAppearance') }
+      ];
+
+      function snapshotValues() {
+        return {
+          cred: credEl.value,
+          server: serverEl.value,
+          token: tokenEl.value,
+          printer: printerEl.value,
+          port: portEl.value,
+          labelPrinter: labelPrinterEl.value,
+          gap: gapEl.value,
+          store: storeEl.value,
+          font: fontEl.value,
+          footer: footerEl.value
+        };
+      }
+
+      var saved = snapshotValues();
+
+      function setChip(id, dotCls, label) {
+        var el = document.getElementById(id);
+        el.innerHTML = '<span class="dot' + (dotCls ? ' ' + dotCls : '') + '"></span><span>' + label + '</span>';
+      }
+
+      function updateReadiness() {
+        var syncReady = credEl.value.trim() && serverEl.value.trim() && tokenEl.value.trim();
+        var ticketReady = printerEl.value.trim() && portEl.value.trim();
+        var gapVal = Number(gapEl.value);
+        var labelReady = labelPrinterEl.value.trim() && !isNaN(gapVal) && gapVal > 0;
+
+        if (syncReady) {
+          setChip('chipSync', '', role === 'estudio' ? 'Sincronización lista' : 'Sincronización activa (bloqueada)');
+        } else {
+          setChip('chipSync', 'is-off', 'Sincronización incompleta');
+        }
+
+        if (ticketReady) {
+          setChip('chipTicket', '', 'Tickets y ' + portEl.value.trim() + ' listos');
+        } else {
+          setChip('chipTicket', 'is-warn', 'Revisar tickets o puerto');
+        }
+
+        if (labelReady) {
+          setChip('chipLabels', '', 'Etiquetas (' + gapVal + ' dots)');
+        } else {
+          setChip('chipLabels', 'is-warn', 'Calibrar etiquetas');
+        }
+
+        setChip('chipRole', role === 'estudio' ? '' : 'is-warn', 'Rol: ' + role);
+      }
+
+      function updateDirty() {
+        var now = snapshotValues();
+        dirty = Object.keys(saved).some(function (k) { return saved[k] !== now[k]; });
+        dirtyState.textContent = dirty
+          ? 'Hay cambios sin guardar en esta estación'
+          : 'Todo al día · sin cambios pendientes';
+        stickyContext.textContent =
+          'Sesión ' + (role === 'estudio' ? 'Administrador (estudio)' : 'Cajero (caja)') +
+          ' · Pestaña: ' + (activeTab === 'sync' ? 'Sincronización' : activeTab === 'printers' ? 'Impresoras y etiquetas' : 'Apariencia');
+      }
+
+      function switchTab(key) {
+        activeTab = key;
+        tabs.forEach(function (t) {
+          var active = t.key === key;
+          t.btn.setAttribute('aria-selected', String(active));
+          t.panel.hidden = !active;
+        });
+        updateDirty();
+        window.StudyUI.checkOverflow();
+      }
+
+      function applyRole(nextRole) {
+        role = nextRole;
+        var isAdmin = role === 'estudio';
+        btnAdmin.className = isAdmin ? 'primary' : '';
+        btnCashier.className = isAdmin ? '' : 'primary';
+        btnAdmin.setAttribute('aria-pressed', String(isAdmin));
+        btnCashier.setAttribute('aria-pressed', String(!isAdmin));
+        roleLabel.textContent = isAdmin ? 'Administrador (estudio)' : 'Cajero (caja)';
+        roleDesc.textContent = isAdmin
+          ? 'Todas las pestañas están habilitadas para edición.'
+          : 'Sincronización queda en solo lectura; puedes editar impresoras y apariencia.';
+        syncBanner.hidden = isAdmin;
+        credEl.disabled = !isAdmin;
+        serverEl.disabled = !isAdmin;
+        tokenEl.disabled = !isAdmin;
+        saveSyncBtn.disabled = !isAdmin;
+        toggleTokenBtn.disabled = !isAdmin;
+        if (!isAdmin && activeTab === 'sync') {
+          switchTab('printers');
+        }
+        updateReadiness();
+        updateDirty();
+      }
+
+      tabs.forEach(function (t) {
+        t.btn.addEventListener('click', function () {
+          switchTab(t.key);
+        });
+      });
+
+      btnAdmin.addEventListener('click', function () {
+        applyRole('estudio');
+      });
+      btnCashier.addEventListener('click', function () {
+        applyRole('caja');
+      });
+
+      toggleTokenBtn.addEventListener('click', function () {
+        var masked = tokenEl.type === 'password';
+        tokenEl.type = masked ? 'text' : 'password';
+        toggleTokenBtn.textContent = masked ? 'Ocultar clave' : 'Mostrar clave';
+      });
+
+      saveSyncBtn.addEventListener('click', function () {
+        if (!credEl.value.trim() || !serverEl.value.trim() || !tokenEl.value.trim()) {
+          window.StudyUI.showToast(toastEl, 'Completa credenciales, servidor central y clave para guardar Sincronización.', 'danger');
+          return;
+        }
+        saved.cred = credEl.value;
+        saved.server = serverEl.value;
+        saved.token = tokenEl.value;
+        updateReadiness();
+        updateDirty();
+        window.StudyUI.showToast(toastEl, 'Sincronización guardada para ' + serverEl.value.trim() + '.', 'ok');
+      });
+
+      document.getElementById('btnDiscard').addEventListener('click', function () {
+        credEl.value = saved.cred;
+        serverEl.value = saved.server;
+        tokenEl.value = saved.token;
+        printerEl.value = saved.printer;
+        portEl.value = saved.port;
+        labelPrinterEl.value = saved.labelPrinter;
+        gapEl.value = saved.gap;
+        storeEl.value = saved.store;
+        fontEl.value = saved.font;
+        footerEl.value = saved.footer;
+        updateReadiness();
+        updateDirty();
+        window.StudyUI.showToast(toastEl, 'Cambios pendientes descartados.', 'warn');
+      });
+
+      document.getElementById('btnSaveAll').addEventListener('click', function () {
+        saved = snapshotValues();
+        updateReadiness();
+        updateDirty();
+        window.StudyUI.showToast(toastEl, 'Cambios aplicados en la estación (simulación local).', 'ok');
+      });
+
+      [credEl, serverEl, tokenEl, printerEl, portEl, labelPrinterEl, gapEl, storeEl, fontEl, footerEl].forEach(function (el) {
+        el.addEventListener('input', function () {
+          updateReadiness();
+          updateDirty();
+        });
+        el.addEventListener('change', function () {
+          updateReadiness();
+          updateDirty();
+        });
+      });
+
+      applyRole('estudio');
+      switchTab('sync');
+    })();
+  </script>
+</body>
+</html>

@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::commands::catalog::query_available_qty;
 use crate::commands::sales::validate_and_allocate_payment_legs;
-use crate::completion::{compute_common_prefix, matches_word_boundary, normalize_text};
+use crate::completion::{matches_word_boundary, prefix_from_pairs, normalize_text};
 use crate::db::{
     active_store_id, enqueue_outbox, ensure_default_cashier, next_folio, AppState, ClientDto,
     LayawayDetailDto, LayawayDto, LayawayItemDto, LayawayPaymentRecordDto, ListLayawaysFilter,
@@ -130,22 +130,22 @@ pub fn list_clients_headless(
     query: Option<String>,
 ) -> Result<Vec<ClientDto>, String> {
     let conn = state.conn()?;
+    let store_id = active_store_id(&conn)?;
     let q = query.unwrap_or_default();
     let trimmed = q.trim();
-    let like = format!("%{trimmed}%");
-    let sql = if trimmed.is_empty() {
-        "SELECT id, full_name, phone, notes FROM clients WHERE store_id = ?1 ORDER BY full_name ASC LIMIT 200"
-    } else {
-        "SELECT id, full_name, phone, notes FROM clients
-         WHERE store_id=?2 AND (full_name LIKE ?1 OR COALESCE(phone, '') LIKE ?1)
-         ORDER BY full_name ASC LIMIT 200"
-    };
-
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     if trimmed.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, full_name, phone, notes
+                 FROM clients
+                 WHERE store_id = ?1
+                 ORDER BY full_name ASC
+                 LIMIT 200",
+            )
+            .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![active_store_id(&conn)?], |r| {
+            .query_map(params![store_id], |r| {
                 Ok(ClientDto {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -158,8 +158,17 @@ pub fn list_clients_headless(
             out.push(row.map_err(|e| e.to_string())?);
         }
     } else {
+        let norm_q = normalize_text(trimmed);
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, full_name, phone, notes
+                 FROM clients
+                 WHERE store_id = ?1
+                 ORDER BY full_name ASC",
+            )
+            .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![like, active_store_id(&conn)?], |r| {
+            .query_map(params![store_id], |r| {
                 Ok(ClientDto {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -169,7 +178,18 @@ pub fn list_clients_headless(
             })
             .map_err(|e| e.to_string())?;
         for row in rows {
-            out.push(row.map_err(|e| e.to_string())?);
+            let client = row.map_err(|e| e.to_string())?;
+            let matched = normalize_text(&client.name).contains(&norm_q)
+                || client
+                    .phone
+                    .as_deref()
+                    .is_some_and(|p| normalize_text(p).contains(&norm_q));
+            if matched {
+                out.push(client);
+                if out.len() >= 200 {
+                    break;
+                }
+            }
         }
     }
     Ok(out)
@@ -204,14 +224,14 @@ pub fn complete_clients_headless(
         })
         .map_err(|e| e.to_string())?;
 
-    let mut scored: Vec<(u8, ClientDto)> = Vec::new();
+    let mut scored: Vec<(u8, String, ClientDto)> = Vec::new();
     for row in rows {
         let client = row.map_err(|e| e.to_string())?;
+        let norm_name = normalize_text(&client.name);
         if norm_query.is_empty() {
-            scored.push((0, client));
+            scored.push((0, norm_name, client));
             continue;
         }
-        let norm_name = normalize_text(&client.name);
         let norm_phone = client.phone.as_deref().map(normalize_text).unwrap_or_default();
         let rank = if norm_name == norm_query {
             Some(0)
@@ -229,25 +249,27 @@ pub fn complete_clients_headless(
             None
         };
         if let Some(r) = rank {
-            scored.push((r, client));
+            scored.push((r, norm_name, client));
         }
     }
 
     scored.sort_by(|a, b| {
         a.0.cmp(&b.0)
-            .then_with(|| normalize_text(&a.1.name).cmp(&normalize_text(&b.1.name)))
-            .then_with(|| a.1.name.cmp(&b.1.name))
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.name.cmp(&b.2.name))
     });
 
-    let all_names: Vec<String> = scored.iter().map(|(_, c)| c.name.clone()).collect();
     let common_prefix = if norm_query.is_empty() {
         None
     } else {
-        compute_common_prefix(&all_names, &norm_query)
+        let pairs = scored
+            .iter()
+            .map(|(_, norm, client)| (client.name.as_str(), norm.as_str()));
+        prefix_from_pairs(pairs, &norm_query)
     };
     let total_matches = scored.len();
     let truncated = total_matches > lim;
-    let items: Vec<ClientDto> = scored.into_iter().take(lim).map(|(_, c)| c).collect();
+    let items: Vec<ClientDto> = scored.into_iter().take(lim).map(|(_, _, c)| c).collect();
 
     Ok(ClientCompletionResultDto {
         items,
@@ -305,31 +327,17 @@ pub fn list_active_layaways_headless(
     let store_id = active_store_id(&conn)?;
     let q = query.unwrap_or_default();
     let trimmed = q.trim();
-    let like = format!("%{trimmed}%");
 
-    let sql = if trimmed.is_empty() {
-        "SELECT l.id
-         FROM layaways l
-         WHERE l.store_id = ?1 AND l.status = 'open'
-         ORDER BY l.opened_at ASC"
-    } else {
-        "SELECT l.id
-         FROM layaways l
-         LEFT JOIN clients c ON c.id = l.client_id
-         WHERE l.store_id = ?1 AND l.status = 'open'
-           AND (
-             l.ticket_number LIKE ?2
-             OR l.client_name_snapshot LIKE ?2
-             OR COALESCE(l.client_phone_snapshot, '') LIKE ?2
-             OR COALESCE(c.full_name, '') LIKE ?2
-             OR COALESCE(c.phone, '') LIKE ?2
-           )
-         ORDER BY l.opened_at ASC"
-    };
-
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
     let mut ids = Vec::new();
     if trimmed.is_empty() {
+        let mut stmt = conn
+            .prepare(
+                "SELECT l.id
+                 FROM layaways l
+                 WHERE l.store_id = ?1 AND l.status = 'open'
+                 ORDER BY l.opened_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![store_id], |r| r.get::<_, String>(0))
             .map_err(|e| e.to_string())?;
@@ -337,11 +345,42 @@ pub fn list_active_layaways_headless(
             ids.push(r.map_err(|e| e.to_string())?);
         }
     } else {
+        let norm_q = normalize_text(trimmed);
+        let mut stmt = conn
+            .prepare(
+                "SELECT l.id, l.ticket_number, l.client_name_snapshot,
+                        COALESCE(l.client_phone_snapshot, ''),
+                        COALESCE(c.full_name, ''),
+                        COALESCE(c.phone, '')
+                 FROM layaways l
+                 LEFT JOIN clients c ON c.id = l.client_id
+                 WHERE l.store_id = ?1 AND l.status = 'open'
+                 ORDER BY l.opened_at ASC",
+            )
+            .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![store_id, like], |r| r.get::<_, String>(0))
+            .query_map(params![store_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })
             .map_err(|e| e.to_string())?;
         for r in rows {
-            ids.push(r.map_err(|e| e.to_string())?);
+            let (id, folio, snap_name, snap_phone, live_name, live_phone) =
+                r.map_err(|e| e.to_string())?;
+            if normalize_text(&folio).contains(&norm_q)
+                || normalize_text(&snap_name).contains(&norm_q)
+                || normalize_text(&snap_phone).contains(&norm_q)
+                || normalize_text(&live_name).contains(&norm_q)
+                || normalize_text(&live_phone).contains(&norm_q)
+            {
+                ids.push(id);
+            }
         }
     }
 
@@ -437,12 +476,12 @@ pub fn list_layaways_headless(
 
     sql.push_str(" ORDER BY l.opened_at DESC, l.id DESC");
 
-    let q_lower = filter
+    let q_norm = filter
         .query
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
+        .map(normalize_text);
 
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let rows = stmt
@@ -462,21 +501,18 @@ pub fn list_layaways_headless(
         if status_filter == "overdue" && !dto.is_overdue_60d {
             continue;
         }
-        if let Some(ref q) = q_lower {
-            let matched = dto.folio.to_lowercase().contains(q)
-                || snap_name.to_lowercase().contains(q)
+        if let Some(ref q) = q_norm {
+            let matched = normalize_text(&dto.folio).contains(q)
+                || normalize_text(&snap_name).contains(q)
                 || snap_phone
                     .as_deref()
-                    .map(|s| s.to_lowercase().contains(q))
-                    .unwrap_or(false)
+                    .is_some_and(|s| normalize_text(s).contains(q))
                 || live_name
                     .as_deref()
-                    .map(|s| s.to_lowercase().contains(q))
-                    .unwrap_or(false)
+                    .is_some_and(|s| normalize_text(s).contains(q))
                 || live_phone
                     .as_deref()
-                    .map(|s| s.to_lowercase().contains(q))
-                    .unwrap_or(false);
+                    .is_some_and(|s| normalize_text(s).contains(q));
             if !matched {
                 continue;
             }
@@ -688,6 +724,16 @@ pub fn open_layaway_headless(
         .ok_or_else(|| format!("Client '{}' not found", input.client_id))?;
 
     for (product_id, needed_qty) in &needed_by_product {
+        let (product_name, is_active): (String, i64) = tx
+            .query_row(
+                "SELECT name, is_active FROM products WHERE id = ?1",
+                params![product_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|_| format!("Product '{product_id}' not found"))?;
+        if is_active == 0 {
+            return Err(format!("El producto '{product_name}' está desactivado."));
+        }
         let available = query_available_qty(&tx, &store_id, product_id)?;
         if available < *needed_qty {
             return Err(format!(

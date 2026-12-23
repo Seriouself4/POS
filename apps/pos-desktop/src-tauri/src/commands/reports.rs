@@ -203,8 +203,8 @@ fn query_sales_report_sqlite(
         JOIN stores s ON s.id = st.store_id
         LEFT JOIN departments d ON d.id = p.department_id
         WHERE st.status = 'completed'
-          AND julianday(st.sold_at) >= julianday(?1) - (0.002 / 86400)
-          AND julianday(st.sold_at) < julianday(?2) + (0.002 / 86400)
+          AND julianday(st.sold_at) >= julianday(?1) - st.is_readonly_archive - (0.002 / 86400)
+          AND julianday(st.sold_at) < julianday(?2) + st.is_readonly_archive + (0.002 / 86400)
           AND (?3 IS NULL OR st.store_id = ?3)
 
         UNION ALL
@@ -340,7 +340,7 @@ fn query_sales_report_sqlite(
             .as_deref()
             .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
         {
-            if timestamp < start_dt || timestamp >= end_dt {
+            if line.source_type != SaleSourceType::ArchiveSale && (timestamp < start_dt || timestamp >= end_dt) {
                 continue;
             }
         }

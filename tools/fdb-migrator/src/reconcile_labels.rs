@@ -10,11 +10,12 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use image::{DynamicImage, RgbaImage};
 use pos_core::epl::barcode::normalize_barcode_key;
-use pos_core::epl::normalize_and_clamp_label_text;
+use pos_core::epl::{format_label_price, normalize_and_clamp_label_text};
 use rusqlite::{params, Connection};
 use rxing::common::{GlobalHistogramBinarizer, HybridBinarizer};
 use rxing::{
     BarcodeFormat, BinaryBitmap, DecodeHints, Luma8LuminanceSource, MultiFormatReader, Reader,
+    ResultPoint,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgPoolOptions;
@@ -44,6 +45,7 @@ pub struct ReconcileSummary {
     pub matched_exact: usize,
     pub matched_normalized: usize,
     pub ambiguous: usize,
+    pub duplicate_conflicts: usize,
     pub dead_code: usize,
     pub unreadable: usize,
     pub ocr_backend: String,
@@ -64,6 +66,7 @@ struct ProductRow {
     name: String,
     size: Option<String>,
     label_text: Option<String>,
+    price_cents: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +74,7 @@ enum MatchStatus {
     MatchedExact,
     MatchedNormalized,
     Ambiguous,
+    ConflictDuplicateProduct,
     DeadCode,
     Unreadable,
 }
@@ -81,6 +85,7 @@ impl MatchStatus {
             Self::MatchedExact => "MATCHED_EXACT",
             Self::MatchedNormalized => "MATCHED_NORMALIZED",
             Self::Ambiguous => "AMBIGUOUS",
+            Self::ConflictDuplicateProduct => "CONFLICT_DUPLICATE_PRODUCT",
             Self::DeadCode => "DEAD_CODE",
             Self::Unreadable => "UNREADABLE",
         }
@@ -103,6 +108,10 @@ pub struct ReconcileRow {
     pub product_id: String,
     #[serde(default)]
     pub db_barcode: String,
+    #[serde(default)]
+    pub db_price_cents: String,
+    #[serde(default)]
+    pub db_price_display: String,
     #[serde(default)]
     pub product_name: String,
     #[serde(default)]
@@ -344,6 +353,47 @@ impl LumaImage {
         }
     }
 
+    fn crop_rows(&self, y0: u32, y1: u32) -> Self {
+        let start = y0.min(self.height);
+        let end = y1.min(self.height);
+        if end <= start || self.width == 0 {
+            return Self {
+                width: self.width,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
+        let w = self.width as usize;
+        let pixels = self.pixels[(start as usize) * w..(end as usize) * w].to_vec();
+        Self {
+            width: self.width,
+            height: end - start,
+            pixels,
+        }
+    }
+
+    fn has_dark_pixels(&self, threshold: u8) -> bool {
+        self.pixels.iter().any(|&px| px < threshold)
+    }
+
+    fn row_transition_count(&self, y: u32) -> usize {
+        if y >= self.height || self.width < 2 {
+            return 0;
+        }
+        let w = self.width as usize;
+        let row = &self.pixels[(y as usize) * w..((y as usize) + 1) * w];
+        let mut transitions = 0usize;
+        let mut prev_dark = row[0] < 128;
+        for &px in &row[1..] {
+            let dark = px < 128;
+            if dark != prev_dark {
+                transitions += 1;
+                prev_dark = dark;
+            }
+        }
+        transitions
+    }
+
     fn save_png(&self, path: &Path) -> Result<()> {
         image::save_buffer_with_format(
             path,
@@ -371,85 +421,248 @@ fn target_hints() -> DecodeHints {
     }
 }
 
-fn try_decode_luma(img: &LumaImage, hints: &DecodeHints) -> Option<(String, String)> {
+#[derive(Debug, Clone)]
+struct DecodeHit {
+    text: String,
+    symbology: String,
+    pass: &'static str,
+    barcode_y_hint: Option<u32>,
+}
+
+fn try_decode_luma_with_points(
+    img: &LumaImage,
+    hints: &DecodeHints,
+) -> Option<(String, String, Option<u32>)> {
     let mut reader = MultiFormatReader::default();
 
     let source_h = Luma8LuminanceSource::new(img.pixels.clone(), img.width, img.height);
     let mut bm_h = BinaryBitmap::new(HybridBinarizer::new(source_h));
     if let Ok(res) = reader.decode_with_hints(&mut bm_h, hints) {
+        let min_y = res
+            .getPoints()
+            .iter()
+            .map(|p| p.getY().max(0.0) as u32)
+            .min();
         return Some((
             res.getText().trim().to_string(),
             format!("{:?}", res.getBarcodeFormat()),
+            min_y,
         ));
     }
 
     let source_g = Luma8LuminanceSource::new(img.pixels.clone(), img.width, img.height);
     let mut bm_g = BinaryBitmap::new(GlobalHistogramBinarizer::new(source_g));
     if let Ok(res) = reader.decode_with_hints(&mut bm_g, hints) {
+        let min_y = res
+            .getPoints()
+            .iter()
+            .map(|p| p.getY().max(0.0) as u32)
+            .min();
         return Some((
             res.getText().trim().to_string(),
             format!("{:?}", res.getBarcodeFormat()),
+            min_y,
         ));
     }
 
     None
 }
 
-/// Decodes a barcode from an image using white-compositing, quiet-zone padding, and multi-pass retries.
-fn decode_barcode_multipass(padded: &LumaImage) -> Option<(String, String, &'static str)> {
+fn try_decode_luma(img: &LumaImage, hints: &DecodeHints) -> Option<(String, String)> {
+    try_decode_luma_with_points(img, hints).map(|(text, fmt, _)| (text, fmt))
+}
+
+fn untransform_point_y(
+    y: Option<u32>,
+    pass_scale: u32,
+    rot_deg: u16,
+    padded_w: u32,
+    padded_h: u32,
+    luma_h: u32,
+) -> Option<u32> {
+    // Only un-transform horizontal passes directly; for rotated barcodes rely on transition density.
+    if rot_deg != 0 {
+        return None;
+    }
+    let py = y? / pass_scale;
+    if py >= padded_h || padded_w == 0 {
+        return None;
+    }
+    let unpadded = py.saturating_sub(QUIET_ZONE_PX);
+    Some(unpadded.min(luma_h))
+}
+
+fn decode_barcode_multipass_with_hint(
+    padded: &LumaImage,
+    luma_h: u32,
+) -> Option<DecodeHit> {
     if padded.width == 0 || padded.height == 0 {
         return None;
     }
     let hints = target_hints();
 
-    if let Some((text, fmt)) = try_decode_luma(padded, &hints) {
-        return Some((text, fmt, "orig"));
+    if let Some((text, fmt, py)) = try_decode_luma_with_points(padded, &hints) {
+        return Some(DecodeHit {
+            text,
+            symbology: fmt,
+            pass: "orig",
+            barcode_y_hint: untransform_point_y(py, 1, 0, padded.width, padded.height, luma_h),
+        });
     }
 
     let up2 = padded.upscale_nearest(2);
-    if let Some((text, fmt)) = try_decode_luma(&up2, &hints) {
-        return Some((text, fmt, "scale_2x"));
+    if let Some((text, fmt, py)) = try_decode_luma_with_points(&up2, &hints) {
+        return Some(DecodeHit {
+            text,
+            symbology: fmt,
+            pass: "scale_2x",
+            barcode_y_hint: untransform_point_y(py, 2, 0, padded.width, padded.height, luma_h),
+        });
     }
 
     let up3 = padded.upscale_nearest(3);
-    if let Some((text, fmt)) = try_decode_luma(&up3, &hints) {
-        return Some((text, fmt, "scale_3x"));
+    if let Some((text, fmt, py)) = try_decode_luma_with_points(&up3, &hints) {
+        return Some(DecodeHit {
+            text,
+            symbology: fmt,
+            pass: "scale_3x",
+            barcode_y_hint: untransform_point_y(py, 3, 0, padded.width, padded.height, luma_h),
+        });
     }
 
     let bin = padded.binarize_otsu();
-    if let Some((text, fmt)) = try_decode_luma(&bin, &hints) {
-        return Some((text, fmt, "binarized"));
+    if let Some((text, fmt, py)) = try_decode_luma_with_points(&bin, &hints) {
+        return Some(DecodeHit {
+            text,
+            symbology: fmt,
+            pass: "binarized",
+            barcode_y_hint: untransform_point_y(py, 1, 0, padded.width, padded.height, luma_h),
+        });
     }
 
     let bin2 = bin.upscale_nearest(2);
-    if let Some((text, fmt)) = try_decode_luma(&bin2, &hints) {
-        return Some((text, fmt, "binarized_2x"));
+    if let Some((text, fmt, py)) = try_decode_luma_with_points(&bin2, &hints) {
+        return Some(DecodeHit {
+            text,
+            symbology: fmt,
+            pass: "binarized_2x",
+            barcode_y_hint: untransform_point_y(py, 2, 0, padded.width, padded.height, luma_h),
+        });
     }
 
     let r90 = padded.rotate_90_cw();
-    if let Some((text, fmt)) = try_decode_luma(&r90, &hints) {
-        return Some((text, fmt, "rot_90"));
+    if let Some((text, fmt, _)) = try_decode_luma_with_points(&r90, &hints) {
+        return Some(DecodeHit {
+            text,
+            symbology: fmt,
+            pass: "rot_90",
+            barcode_y_hint: None,
+        });
     }
 
     let r180 = r90.rotate_90_cw();
-    if let Some((text, fmt)) = try_decode_luma(&r180, &hints) {
-        return Some((text, fmt, "rot_180"));
+    if let Some((text, fmt, _)) = try_decode_luma_with_points(&r180, &hints) {
+        return Some(DecodeHit {
+            text,
+            symbology: fmt,
+            pass: "rot_180",
+            barcode_y_hint: None,
+        });
     }
 
     let r270 = r180.rotate_90_cw();
-    if let Some((text, fmt)) = try_decode_luma(&r270, &hints) {
-        return Some((text, fmt, "rot_270"));
+    if let Some((text, fmt, _)) = try_decode_luma_with_points(&r270, &hints) {
+        return Some(DecodeHit {
+            text,
+            symbology: fmt,
+            pass: "rot_270",
+            barcode_y_hint: None,
+        });
     }
 
     if let Some((text, fmt, pass)) = try_decode_truncated_stop(&r90, &hints) {
-        return Some((text, fmt, pass));
+        return Some(DecodeHit {
+            text,
+            symbology: fmt,
+            pass,
+            barcode_y_hint: None,
+        });
     }
 
     if let Some((text, fmt, pass)) = try_decode_truncated_stop(padded, &hints) {
-        return Some((text, fmt, pass));
+        return Some(DecodeHit {
+            text,
+            symbology: fmt,
+            pass,
+            barcode_y_hint: None,
+        });
     }
 
     None
+}
+
+/// Decodes a barcode from an image using white-compositing, quiet-zone padding, and multi-pass retries.
+#[cfg(test)]
+fn decode_barcode_multipass(padded: &LumaImage) -> Option<(String, String, &'static str)> {
+    decode_barcode_multipass_with_hint(padded, padded.height.saturating_sub(QUIET_ZONE_PX * 2))
+        .map(|h| (h.text, h.symbology, h.pass))
+}
+
+/// Detects the top row (`barcode_y0`) of a horizontal barcode band in unpadded `luma` coordinates.
+/// Uses `rxing` y-hint walk-up first, then falls back to horizontal transition density scan
+/// (`>= 16` black↔white transitions/row across a contiguous band `>= 12%` of image height).
+fn detect_barcode_y0(luma: &LumaImage, rxing_y_hint: Option<u32>) -> Option<u32> {
+    const MIN_TRANSITIONS: usize = 16;
+    if luma.width == 0 || luma.height < 4 {
+        return None;
+    }
+
+    if let Some(hint_y) = rxing_y_hint {
+        let mut y = hint_y.min(luma.height - 1);
+        // Walk upward only if the hint row itself lies inside the high-density barcode band.
+        if luma.row_transition_count(y) >= MIN_TRANSITIONS {
+            while y > 0 && luma.row_transition_count(y - 1) >= MIN_TRANSITIONS {
+                y -= 1;
+            }
+            return Some(y);
+        }
+    }
+
+    let min_band_h = ((luma.height as usize) * 12).div_ceil(100).max(4);
+    let mut run_start: Option<u32> = None;
+    let mut run_len = 0usize;
+    for y in 0..luma.height {
+        if luma.row_transition_count(y) >= MIN_TRANSITIONS {
+            if run_start.is_none() {
+                run_start = Some(y);
+                run_len = 1;
+            } else {
+                run_len += 1;
+            }
+            if run_len >= min_band_h {
+                return run_start;
+            }
+        } else {
+            run_start = None;
+            run_len = 0;
+        }
+    }
+
+    rxing_y_hint
+}
+
+/// Isolates the upper description text ROI `[0 .. barcode_y0 - 2]` from `luma`.
+fn isolate_description_roi(luma: &LumaImage, rxing_y_hint: Option<u32>) -> (LumaImage, Option<u32>) {
+    let barcode_y0 = detect_barcode_y0(luma, rxing_y_hint);
+    let Some(y0) = barcode_y0 else {
+        return (luma.clone(), None);
+    };
+    let crop_h = y0.saturating_sub(2);
+    if crop_h < 4 {
+        return (luma.crop_rows(0, 0), Some(y0));
+    }
+    let cropped = luma.crop_rows(0, crop_h);
+    (cropped, Some(y0))
 }
 
 /// Repairs barcodes clipped inside a known trailing stop pattern (e.g. legacy GIFs cut off at the
@@ -676,30 +889,285 @@ fn resolve_ocr_backend(no_ocr: bool, ocr_cmd: Option<&str>) -> OcrBackend {
     }
 }
 
-fn run_ocr(backend: &OcrBackend, padded: &LumaImage) -> Option<String> {
-    if matches!(backend, OcrBackend::None) {
+#[derive(Debug, Clone)]
+struct OcrToken {
+    text: String,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    line_key: (i32, i32, i32),
+}
+
+fn parse_tesseract_tsv(tsv: &str, scale: u32, pad: u32) -> Vec<OcrToken> {
+    let mut tokens = Vec::new();
+    let s = scale.max(1) as i32;
+    let p = pad as i32;
+    for (idx, line) in tsv.lines().enumerate() {
+        if idx == 0 && line.starts_with("level\t") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        if cols[0] != "5" {
+            continue;
+        }
+        let text = cols[11].trim();
+        if text.is_empty() {
+            continue;
+        }
+        let block = cols[2].parse::<i32>().unwrap_or(0);
+        let par = cols[3].parse::<i32>().unwrap_or(0);
+        let ln = cols[4].parse::<i32>().unwrap_or(0);
+        let left = cols[6].parse::<i32>().unwrap_or(0) / s - p;
+        let top = cols[7].parse::<i32>().unwrap_or(0) / s - p;
+        let width = cols[8].parse::<i32>().unwrap_or(0) / s;
+        let height = cols[9].parse::<i32>().unwrap_or(0) / s;
+        tokens.push(OcrToken {
+            text: text.to_string(),
+            left,
+            top,
+            width,
+            height,
+            line_key: (block, par, ln),
+        });
+    }
+    tokens
+}
+
+fn is_price_token(tok: &str) -> bool {
+    let t = tok.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t == "$" {
+        return true;
+    }
+    let no_dollar = t.strip_prefix('$').unwrap_or(t);
+    let has_dollar = t.starts_with('$');
+    if has_dollar && !no_dollar.is_empty() && no_dollar.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '.') {
+        return true;
+    }
+    // Formatted thousands currency e.g. 1,250 or 1,250.00
+    if no_dollar.contains(',') {
+        let parts: Vec<&str> = no_dollar.split('.').collect();
+        if parts.len() <= 2 && (parts.len() == 1 || (parts[1].len() == 2 && parts[1].chars().all(|c| c.is_ascii_digit()))) {
+            let groups: Vec<&str> = parts[0].split(',').collect();
+            if groups.len() >= 2
+                && !groups[0].is_empty()
+                && groups[0].len() <= 3
+                && groups[0].chars().all(|c| c.is_ascii_digit())
+                && groups[1..].iter().all(|g| g.len() == 3 && g.chars().all(|c| c.is_ascii_digit()))
+            {
+                return true;
+            }
+        }
+    }
+    // Decimal price e.g. 320.00 or 99.50
+    if let Some((whole, frac)) = no_dollar.split_once('.') {
+        if !whole.is_empty()
+            && whole.chars().all(|c| c.is_ascii_digit())
+            && frac.len() == 2
+            && frac.chars().all(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_hri_token_match(tok: &str, decoded_barcode: &str) -> bool {
+    let bc = decoded_barcode.trim();
+    if bc.is_empty() {
+        return false;
+    }
+    let clean_tok: String = tok.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if clean_tok.is_empty() {
+        return false;
+    }
+    let clean_bc: String = bc.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if clean_tok.eq_ignore_ascii_case(&clean_bc) {
+        return true;
+    }
+    if clean_tok.chars().all(|c| c.is_ascii_digit()) {
+        let norm_bc = normalize_barcode_key(&clean_bc);
+        if clean_tok.len() >= 5 && (clean_tok == norm_bc || clean_bc.starts_with(&clean_tok)) {
+            return true;
+        }
+        if clean_bc.len() == 8 && clean_tok.len() >= 5 && clean_bc[1..7].contains(&clean_tok) {
+            return true;
+        }
+    }
+    false
+}
+
+fn filter_hri_digit_runs(tokens: &[&str], decoded_barcode: &str) -> Vec<bool> {
+    let mut drop = vec![false; tokens.len()];
+    let bc_digits: String = decoded_barcode
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if bc_digits.is_empty() {
+        return drop;
+    }
+    let norm_bc = normalize_barcode_key(&bc_digits);
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let clean: String = tokens[i]
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < tokens.len() {
+            let cj: String = tokens[j]
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if cj.is_empty() || !cj.chars().all(|c| c.is_ascii_digit()) {
+                break;
+            }
+            j += 1;
+        }
+        let digit_tokens: Vec<String> = tokens[i..j]
+            .iter()
+            .map(|t| {
+                t.chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .collect::<String>()
+            })
+            .collect();
+        let mut a = 0usize;
+        while a < digit_tokens.len() {
+            let mut matched_end = None;
+            let mut concat = String::new();
+            for b in a..digit_tokens.len() {
+                concat.push_str(&digit_tokens[b]);
+                let norm_concat = normalize_barcode_key(&concat);
+                let matches = (concat.len() >= 6
+                    && (concat == bc_digits || norm_concat == norm_bc))
+                    || (bc_digits.len() == 8
+                        && concat.len() >= 6
+                        && bc_digits.starts_with(&concat))
+                    || (bc_digits.len() == 8 && concat.len() == 6 && bc_digits[1..7] == concat);
+                if matches {
+                    matched_end = Some(b + 1);
+                }
+            }
+            if let Some(end) = matched_end {
+                for d in &mut drop[i + a..i + end] {
+                    *d = true;
+                }
+                a = end;
+            } else {
+                a += 1;
+            }
+        }
+        i = j;
+    }
+    drop
+}
+
+fn filter_ocr_tokens(
+    tokens: &[OcrToken],
+    roi_w: i32,
+    roi_h: i32,
+    decoded_barcode: &str,
+) -> (String, String) {
+    let raw = tokens
+        .iter()
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let in_roi: Vec<&OcrToken> = tokens
+        .iter()
+        .filter(|t| t.top < roi_h && (t.top + t.height.max(1)) <= roi_h + 2)
+        .collect();
+
+    let texts: Vec<&str> = in_roi.iter().map(|t| t.text.as_str()).collect();
+    let hri_run_drop = filter_hri_digit_runs(&texts, decoded_barcode);
+
+    // Identify isolated right-edge numeric price stamps.
+    let mut kept = Vec::new();
+    for (idx, tok) in in_roi.iter().enumerate() {
+        if hri_run_drop[idx] || is_price_token(&tok.text) || is_hri_token_match(&tok.text, decoded_barcode) {
+            continue;
+        }
+        let is_pure_digits = tok.text.len() >= 2 && tok.text.chars().all(|c| c.is_ascii_digit());
+        if is_pure_digits && roi_w > 0 && tok.left >= (roi_w * 65) / 100 {
+            let has_close_left_word = in_roi.iter().enumerate().any(|(other_idx, other)| {
+                other_idx != idx
+                    && other.line_key == tok.line_key
+                    && !is_price_token(&other.text)
+                    && other.left + other.width <= tok.left
+                    && (tok.left - (other.left + other.width)) < roi_w / 3
+            });
+            if !has_close_left_word {
+                continue;
+            }
+        }
+        kept.push(tok.text.as_str());
+    }
+
+    (raw, kept.join(" "))
+}
+
+fn filter_plain_ocr_text(raw: &str, decoded_barcode: &str) -> String {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    let hri_run_drop = filter_hri_digit_runs(&parts, decoded_barcode);
+    let kept: Vec<&str> = parts
+        .iter()
+        .enumerate()
+        .filter(|(idx, tok)| {
+            !hri_run_drop[*idx] && !is_price_token(tok) && !is_hri_token_match(tok, decoded_barcode)
+        })
+        .map(|(_, tok)| *tok)
+        .collect();
+    kept.join(" ")
+}
+
+enum OcrResult {
+    Tsv(Vec<OcrToken>),
+    Plain(String),
+}
+
+fn run_ocr(backend: &OcrBackend, roi: &LumaImage) -> Option<OcrResult> {
+    if matches!(backend, OcrBackend::None) || roi.width == 0 || roi.height == 0 {
         return None;
     }
+    if !roi.has_dark_pixels(200) {
+        return None;
+    }
+
+    let padded = roi.pad_white(QUIET_ZONE_PX);
+    let scale = if padded.height < 200 { 2 } else { 1 };
+    let ocr_img = if scale > 1 {
+        padded.upscale_nearest(scale)
+    } else {
+        padded
+    };
 
     let tmp = tempfile::Builder::new()
         .prefix("pos-ocr-")
         .suffix(".png")
         .tempfile()
         .ok()?;
-    let upscaled = if padded.height < 200 {
-        padded.upscale_nearest(2)
-    } else {
-        padded.clone()
-    };
-    upscaled.save_png(tmp.path()).ok()?;
+    ocr_img.save_png(tmp.path()).ok()?;
 
-    let raw_output = match backend {
-        OcrBackend::None => return None,
+    match backend {
+        OcrBackend::None => None,
         OcrBackend::Tesseract { bin } => {
             let spa_eng = Command::new(bin)
                 .arg(tmp.path())
                 .arg("stdout")
-                .args(["--psm", "6", "-l", "spa+eng"])
+                .args(["--psm", "6", "-l", "spa+eng", "tsv"])
                 .output()
                 .ok();
             let out = match spa_eng {
@@ -707,14 +1175,20 @@ fn run_ocr(backend: &OcrBackend, padded: &LumaImage) -> Option<String> {
                 _ => Command::new(bin)
                     .arg(tmp.path())
                     .arg("stdout")
-                    .args(["--psm", "6"])
+                    .args(["--psm", "6", "tsv"])
                     .output()
                     .ok()?,
             };
             if !out.status.success() {
                 return None;
             }
-            String::from_utf8_lossy(&out.stdout).to_string()
+            let tsv = String::from_utf8_lossy(&out.stdout);
+            let tokens = parse_tesseract_tsv(&tsv, scale, QUIET_ZONE_PX);
+            if tokens.is_empty() {
+                None
+            } else {
+                Some(OcrResult::Tsv(tokens))
+            }
         }
         OcrBackend::Custom { parts } => {
             let mut cmd = Command::new(&parts[0]);
@@ -725,20 +1199,18 @@ fn run_ocr(backend: &OcrBackend, padded: &LumaImage) -> Option<String> {
             if !out.status.success() {
                 return None;
             }
-            String::from_utf8_lossy(&out.stdout).to_string()
+            let cleaned = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(OcrResult::Plain(cleaned))
+            }
         }
-    };
-
-    let cleaned = raw_output
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
     }
 }
 
@@ -756,7 +1228,7 @@ async fn load_products(args: &ReconcileArgs) -> Result<Vec<ProductRow>> {
             let conn = Connection::open(sqlite_path)
                 .with_context(|| format!("opening SQLite DB {}", sqlite_path.display()))?;
             let mut stmt = conn.prepare(
-                "SELECT id, barcode, name, size, label_text FROM products WHERE is_active = 1 ORDER BY id",
+                "SELECT id, barcode, name, size, label_text, price_cents FROM products WHERE is_active = 1 ORDER BY id",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok(ProductRow {
@@ -765,6 +1237,7 @@ async fn load_products(args: &ReconcileArgs) -> Result<Vec<ProductRow>> {
                     name: r.get(2)?,
                     size: r.get(3)?,
                     label_text: r.get(4)?,
+                    price_cents: r.get(5)?,
                 })
             })?;
             let mut products = Vec::new();
@@ -780,7 +1253,7 @@ async fn load_products(args: &ReconcileArgs) -> Result<Vec<ProductRow>> {
                 .await
                 .context("connecting to PostgreSQL")?;
             let rows = sqlx::query(
-                "SELECT id::text, barcode, name, size, label_text FROM products WHERE is_active = TRUE ORDER BY id",
+                "SELECT id::text, barcode, name, size, label_text, price_cents FROM products WHERE is_active = TRUE ORDER BY id",
             )
             .fetch_all(&pool)
             .await
@@ -793,6 +1266,7 @@ async fn load_products(args: &ReconcileArgs) -> Result<Vec<ProductRow>> {
                     name: r.try_get(2)?,
                     size: r.try_get(3)?,
                     label_text: r.try_get(4)?,
+                    price_cents: r.try_get(5)?,
                 });
             }
             Ok(products)
@@ -859,25 +1333,48 @@ fn process_zip_images(
         }
         let padded = luma.pad_white(QUIET_ZONE_PX);
 
-        let ocr_raw = if !matches!(ocr_backend, OcrBackend::None) {
+        let hit_opt = decode_barcode_multipass_with_hint(&padded, luma.height);
+        let decoded_for_filter = hit_opt
+            .as_ref()
+            .map(|h| h.text.as_str())
+            .unwrap_or("");
+        let y_hint = hit_opt.as_ref().and_then(|h| h.barcode_y_hint);
+        let (roi, _barcode_y0) = isolate_description_roi(&luma, y_hint);
+
+        let (ocr_raw, ocr_filtered) = if !matches!(ocr_backend, OcrBackend::None) {
             summary.ocr_attempted += 1;
-            match run_ocr(ocr_backend, &padded) {
-                Some(txt) => {
-                    summary.ocr_succeeded += 1;
-                    txt
+            match run_ocr(ocr_backend, &roi) {
+                Some(OcrResult::Tsv(tokens)) => {
+                    let (raw, filtered) = filter_ocr_tokens(
+                        &tokens,
+                        roi.width as i32,
+                        roi.height as i32,
+                        decoded_for_filter,
+                    );
+                    if !filtered.is_empty() {
+                        summary.ocr_succeeded += 1;
+                    }
+                    (raw, filtered)
                 }
-                None => String::new(),
+                Some(OcrResult::Plain(raw)) => {
+                    let filtered = filter_plain_ocr_text(&raw, decoded_for_filter);
+                    if !filtered.is_empty() {
+                        summary.ocr_succeeded += 1;
+                    }
+                    (raw, filtered)
+                }
+                None => (String::new(), String::new()),
             }
         } else {
-            String::new()
+            (String::new(), String::new())
         };
-        let proposed_label_text = if ocr_raw.is_empty() {
+        let proposed_label_text = if ocr_filtered.is_empty() {
             String::new()
         } else {
-            normalize_and_clamp_label_text(&ocr_raw)
+            normalize_and_clamp_label_text(&ocr_filtered)
         };
 
-        let Some((decoded, symbology, pass)) = decode_barcode_multipass(&padded) else {
+        let Some(hit) = hit_opt else {
             summary.unreadable += 1;
             rows.push(ReconcileRow {
                 filename: entry_name,
@@ -889,28 +1386,39 @@ fn process_zip_images(
             });
             continue;
         };
+        let (decoded, symbology, pass) = (hit.text, hit.symbology, hit.pass);
 
         let (status, product_opt, match_kind, notes) = index.match_barcode(&decoded);
         match status {
             MatchStatus::MatchedExact => summary.matched_exact += 1,
             MatchStatus::MatchedNormalized => summary.matched_normalized += 1,
             MatchStatus::Ambiguous => summary.ambiguous += 1,
+            MatchStatus::ConflictDuplicateProduct => summary.duplicate_conflicts += 1,
             MatchStatus::DeadCode => summary.dead_code += 1,
             MatchStatus::Unreadable => summary.unreadable += 1,
         }
 
-        let (product_id, db_barcode, product_name, product_size, existing_label_text) =
-            if let Some(p) = product_opt {
-                (
-                    p.id.clone(),
-                    p.barcode.clone(),
-                    p.name.clone(),
-                    p.size.clone().unwrap_or_default(),
-                    p.label_text.clone().unwrap_or_default(),
-                )
-            } else {
-                Default::default()
-            };
+        let (
+            product_id,
+            db_barcode,
+            db_price_cents,
+            db_price_display,
+            product_name,
+            product_size,
+            existing_label_text,
+        ) = if let Some(p) = product_opt {
+            (
+                p.id.clone(),
+                p.barcode.clone(),
+                p.price_cents.to_string(),
+                format_label_price(p.price_cents),
+                p.name.clone(),
+                p.size.clone().unwrap_or_default(),
+                p.label_text.clone().unwrap_or_default(),
+            )
+        } else {
+            Default::default()
+        };
 
         rows.push(ReconcileRow {
             filename: entry_name,
@@ -920,6 +1428,8 @@ fn process_zip_images(
             match_kind: match_kind.to_string(),
             product_id,
             db_barcode,
+            db_price_cents,
+            db_price_display,
             product_name,
             product_size,
             existing_label_text,
@@ -989,6 +1499,7 @@ fn process_from_csv(
             MatchStatus::MatchedExact => summary.matched_exact += 1,
             MatchStatus::MatchedNormalized => summary.matched_normalized += 1,
             MatchStatus::Ambiguous => summary.ambiguous += 1,
+            MatchStatus::ConflictDuplicateProduct => summary.duplicate_conflicts += 1,
             MatchStatus::DeadCode => summary.dead_code += 1,
             MatchStatus::Unreadable => summary.unreadable += 1,
         }
@@ -999,12 +1510,16 @@ fn process_from_csv(
         if let Some(p) = product_opt {
             row.product_id = p.id.clone();
             row.db_barcode = p.barcode.clone();
+            row.db_price_cents = p.price_cents.to_string();
+            row.db_price_display = format_label_price(p.price_cents);
             row.product_name = p.name.clone();
             row.product_size = p.size.clone().unwrap_or_default();
             row.existing_label_text = p.label_text.clone().unwrap_or_default();
         } else {
             row.product_id.clear();
             row.db_barcode.clear();
+            row.db_price_cents.clear();
+            row.db_price_display.clear();
             row.product_name.clear();
             row.product_size.clear();
             row.existing_label_text.clear();
@@ -1014,6 +1529,77 @@ fn process_from_csv(
     }
 
     Ok(rows)
+}
+
+fn detect_duplicate_product_conflicts(
+    rows: &mut [ReconcileRow],
+    summary: &mut ReconcileSummary,
+) {
+    let mut by_pid: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if (row.status == MatchStatus::MatchedExact.as_str()
+            || row.status == MatchStatus::MatchedNormalized.as_str())
+            && !row.product_id.is_empty()
+        {
+            by_pid.entry(row.product_id.clone()).or_default().push(idx);
+        }
+    }
+
+    let mut matched_exact = 0usize;
+    let mut matched_normalized = 0usize;
+    let mut duplicate_conflicts = 0usize;
+
+    for (pid, indices) in by_pid {
+        if indices.len() < 2 {
+            continue;
+        }
+        let mut distinct_texts: Vec<String> = Vec::new();
+        let mut non_empty_count = 0usize;
+        for &idx in &indices {
+            let norm = normalize_and_clamp_label_text(&rows[idx].proposed_label_text);
+            if !norm.is_empty() {
+                non_empty_count += 1;
+                if !distinct_texts.contains(&norm) {
+                    distinct_texts.push(norm);
+                }
+            }
+        }
+        if distinct_texts.len() >= 2 {
+            duplicate_conflicts += 1;
+            let joined = distinct_texts.join(" | ");
+            for &idx in &indices {
+                rows[idx].status = MatchStatus::ConflictDuplicateProduct.as_str().to_string();
+                let note = format!(
+                    "conflicting proposed_label_text for product_id '{pid}': {joined}"
+                );
+                if rows[idx].notes.is_empty() {
+                    rows[idx].notes = note;
+                } else {
+                    rows[idx].notes = format!("{}; {note}", rows[idx].notes);
+                }
+            }
+        } else if non_empty_count >= 2 {
+            let note = format!("duplicate match for product_id '{pid}' deduplicated (identical label_text)");
+            for &idx in &indices {
+                if rows[idx].notes.is_empty() {
+                    rows[idx].notes = note.clone();
+                } else {
+                    rows[idx].notes = format!("{}; {note}", rows[idx].notes);
+                }
+            }
+        }
+    }
+
+    for row in rows.iter() {
+        if row.status == MatchStatus::MatchedExact.as_str() {
+            matched_exact += 1;
+        } else if row.status == MatchStatus::MatchedNormalized.as_str() {
+            matched_normalized += 1;
+        }
+    }
+    summary.matched_exact = matched_exact;
+    summary.matched_normalized = matched_normalized;
+    summary.duplicate_conflicts = duplicate_conflicts;
 }
 
 fn write_csv(path: &Path, rows: &[&ReconcileRow]) -> Result<()> {
@@ -1124,12 +1710,14 @@ pub async fn run(args: &ReconcileArgs) -> Result<ReconcileSummary> {
         ..Default::default()
     };
 
-    let rows = if let Some(csv_path) = &args.from_csv {
+    let mut rows = if let Some(csv_path) = &args.from_csv {
         process_from_csv(csv_path, &index, &mut summary)?
     } else {
         let zip_path = args.zip_path.as_deref().expect("checked above");
         process_zip_images(zip_path, &index, &ocr_backend, &mut summary)?
     };
+
+    detect_duplicate_product_conflicts(&mut rows, &mut summary);
 
     std::fs::create_dir_all(&args.out_dir)
         .with_context(|| format!("creating out dir {}", args.out_dir.display()))?;
@@ -1150,6 +1738,7 @@ pub async fn run(args: &ReconcileArgs) -> Result<ReconcileSummary> {
         .filter(|r| {
             r.status == MatchStatus::Ambiguous.as_str()
                 || r.status == MatchStatus::Unreadable.as_str()
+                || r.status == MatchStatus::ConflictDuplicateProduct.as_str()
         })
         .collect();
 
@@ -1187,6 +1776,7 @@ mod tests {
                 name TEXT NOT NULL,
                 size TEXT,
                 label_text TEXT,
+                price_cents INTEGER NOT NULL DEFAULT 32000,
                 is_active INTEGER NOT NULL DEFAULT 1,
                 updated_at TEXT NOT NULL
             );",
@@ -1508,5 +2098,116 @@ mod tests {
             assert_eq!(decoded.1, format!("{format:?}"));
             assert_eq!(decoded.2, expected_pass);
         }
+    }
+
+    #[test]
+    fn isolates_upper_description_roi_and_filters_price_and_hri_tokens() {
+        // Build a synthetic 200x100 image: dark text block at y=10..26, barcode band at y=36..80.
+        let mut luma = LumaImage {
+            width: 200,
+            height: 100,
+            pixels: vec![255u8; 200 * 100],
+        };
+        for y in 10..26 {
+            for x in 20..80 {
+                luma.pixels[y * 200 + x] = 0;
+            }
+        }
+        for y in 36..80 {
+            for x in (10..190).step_by(4) {
+                luma.pixels[y * 200 + x] = 0;
+                luma.pixels[y * 200 + x + 1] = 0;
+            }
+        }
+
+        let (roi, barcode_y0) = isolate_description_roi(&luma, Some(55));
+        assert_eq!(barcode_y0, Some(36));
+        assert_eq!(roi.height, 34); // [0 .. 36 - 2]
+        assert!(roi.has_dark_pixels(128));
+
+        // Token filtering removes below-ROI tokens, price stamps, and HRI barcode digits.
+        let tsv = "\
+level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t20\t12\t40\t12\t95\tPANTALON\n\
+5\t1\t1\t1\t1\t2\t64\t12\t28\t12\t95\tDAMA\n\
+5\t1\t1\t1\t1\t3\t96\t12\t16\t12\t95\t32\n\
+5\t1\t1\t1\t1\t4\t150\t12\t30\t12\t95\t$1,250.00\n\
+5\t1\t1\t1\t2\t1\t155\t24\t28\t10\t95\t320\n\
+5\t1\t1\t1\t3\t1\t40\t26\t10\t10\t95\t0\n\
+5\t1\t1\t1\t3\t2\t52\t26\t42\t10\t95\t028536\n\
+5\t1\t1\t1\t3\t3\t96\t26\t10\t10\t95\t0\n\
+5\t1\t1\t1\t4\t1\t20\t50\t40\t10\t95\tBELOWROI\n";
+
+        let tokens = parse_tesseract_tsv(tsv, 1, 0);
+        let (_raw, filtered) = filter_ocr_tokens(&tokens, 200, 34, "00285360");
+        assert_eq!(filtered, "PANTALON DAMA 32");
+
+        // Plain stdout fallback filter
+        let plain = filter_plain_ocr_text("BLUSA NIÑA $320 0 028536 0 1,250.00", "00285360");
+        assert_eq!(plain, "BLUSA NIÑA");
+    }
+
+    #[tokio::test]
+    async fn csv_includes_db_prices_and_blocks_duplicate_product_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pos.db");
+        let csv_path = dir.path().join("dups.csv");
+        let out_dir = dir.path().join("out");
+
+        create_test_sqlite(
+            &db_path,
+            &[
+                ("p1", "00285360", "Pantalon 36", Some("36"), None, 1),
+                ("p2", "02884200", "Blusa 42", Some("42"), None, 1),
+            ],
+        );
+
+        std::fs::write(
+            &csv_path,
+            "filename,decoded_barcode,product_id,proposed_label_text\n\
+             a.gif,00285360,p1,TEXTO UNO\n\
+             b.gif,00285360,p1,TEXTO DOS\n\
+             c.gif,02884200,p2,IGUAL TEXTO\n\
+             d.gif,02884200,p2,  IGUAL TEXTO \n",
+        )
+        .unwrap();
+
+        let summary = run(&ReconcileArgs {
+            zip_path: None,
+            postgres_url: None,
+            sqlite_path: Some(db_path.clone()),
+            out_dir: out_dir.clone(),
+            apply: true,
+            from_csv: Some(csv_path),
+            ocr_cmd: None,
+            no_ocr: true,
+            overwrite_existing: false,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(summary.duplicate_conflicts, 1);
+        assert_eq!(summary.matched_exact, 2);
+        assert_eq!(summary.updated_rows, 1); // only p2 updated; p1 blocked
+
+        let review_csv = std::fs::read_to_string(out_dir.join("reconcile-review.csv")).unwrap();
+        assert!(review_csv.contains("CONFLICT_DUPLICATE_PRODUCT"));
+        assert!(review_csv.contains("db_price_cents"));
+        assert!(review_csv.contains("db_price_display"));
+        assert!(review_csv.contains("$320"));
+
+        let matched_csv = std::fs::read_to_string(out_dir.join("reconcile-matched.csv")).unwrap();
+        assert!(matched_csv.contains("32000"));
+        assert!(matched_csv.contains("$320"));
+
+        let conn = Connection::open(&db_path).unwrap();
+        let p1_label: Option<String> = conn
+            .query_row("SELECT label_text FROM products WHERE id='p1'", [], |r| r.get(0))
+            .unwrap();
+        let p2_label: Option<String> = conn
+            .query_row("SELECT label_text FROM products WHERE id='p2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(p1_label, None);
+        assert_eq!(p2_label.as_deref(), Some("IGUAL TEXTO"));
     }
 }

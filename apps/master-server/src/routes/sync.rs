@@ -9,7 +9,7 @@ use pos_core::domain::inventory::{should_apply_price_lww, validate_event_authori
 use pos_core::sync::protocol::{
     CashMovementPayload, CorteClosedPayload, DepartmentUpsertPayload, ExchangeCompletedPayload,
     InventoryAdjustedPayload, LayawayOpenedPayload, LayawayPaymentLegPayload,
-    LayawayPaymentPayload, PriceUpdatePayload,
+    LayawayPaymentPayload, NextShiftFloatPayload, PriceUpdatePayload,
     ProductUpsertPayload, PromotionUpsertPayload, PullEventsQuery, PullEventsResponse,
     PushEventResult, PushEventStatus, PushEventsRequest, PushEventsResponse, SaleCompletedPayload,
     ServerSyncEvent, SyncEnvelope, SyncEvent, SYNC_PROTOCOL_VERSION,
@@ -216,6 +216,13 @@ async fn authorize(
         SyncEvent::CashMovementRecorded(p) => {
             allowed("corte") && p.store_id == store && stamp(&mut p.cashier_id)
         }
+        SyncEvent::NextShiftFloatRecorded(p) => {
+            allowed("corte")
+                && p.store_id == store
+                && stamp(&mut p.recorded_by)
+                && p.opening_cash_cents.0 >= 0
+                && !p.source_corte_date.trim().is_empty()
+        }
         SyncEvent::ExchangeCompleted(p) => {
             if !allowed("exchanges")
                 || p.store_id != store
@@ -317,11 +324,50 @@ async fn authorize(
             true
         }
         SyncEvent::SaleCompleted(p) => {
-            allowed("checkout")
-                && p.store_id == store
-                && stamp(&mut p.cashier_id)
-                && !p.items.is_empty()
-                && p.items.iter().all(|i| i.quantity > 0)
+            if !allowed("checkout")
+                || p.store_id != store
+                || !stamp(&mut p.cashier_id)
+                || p.items.is_empty()
+            {
+                return Ok(false);
+            }
+            let mut sum_gross: i64 = 0;
+            let mut sum_discount: i64 = 0;
+            for i in &p.items {
+                if i.quantity <= 0 || i.unit_price_cents.0 < 0 || i.discount_cents.0 < 0 {
+                    return Ok(false);
+                }
+                let Some(gross) = i.quantity.checked_mul(i.unit_price_cents.0) else {
+                    return Ok(false);
+                };
+                if i.discount_cents.0 > gross || i.line_total_cents.0 != gross - i.discount_cents.0
+                {
+                    return Ok(false);
+                }
+                let Some(next_gross) = sum_gross.checked_add(gross) else {
+                    return Ok(false);
+                };
+                let Some(next_discount) = sum_discount.checked_add(i.discount_cents.0) else {
+                    return Ok(false);
+                };
+                sum_gross = next_gross;
+                sum_discount = next_discount;
+            }
+            if p.subtotal_cents.0 != sum_gross
+                || p.discount_cents.0 != sum_discount
+                || p.total_cents.0 != sum_gross - sum_discount
+            {
+                return Ok(false);
+            }
+            if p.discount_cents.0 > 0
+                && !account.is_admin()
+                && p.discount_authorized_by
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
+                return Ok(false);
+            }
+            true
         }
         SyncEvent::ClientUpserted(p) => {
             (allowed("layaways") || allowed("clients"))
@@ -768,6 +814,7 @@ pub async fn apply_event_projection(
         }
         SyncEvent::CorteClosed(p) => project_corte_closed(tx, p).await,
         SyncEvent::CashMovementRecorded(p) => project_cash_movement(tx, p).await,
+        SyncEvent::NextShiftFloatRecorded(p) => project_next_shift_float(tx, p).await,
         SyncEvent::UnverifiableLegacy(_) => Ok(()),
     }
 }
@@ -1546,6 +1593,33 @@ async fn project_cash_movement(
     .bind(&p.reason)
     .bind(valid_cashier)
     .bind(p.created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn project_next_shift_float(
+    tx: &mut Transaction<'_, Postgres>,
+    p: &NextShiftFloatPayload,
+) -> Result<(), sqlx::Error> {
+    let value = serde_json::json!({
+        "sourceCorteId": p.source_corte_id,
+        "sourceCorteDate": p.source_corte_date,
+        "openingCashCents": p.opening_cash_cents.0,
+        "recordedAt": p.recorded_at,
+        "recordedBy": p.recorded_by,
+    });
+    sqlx::query(
+        "INSERT INTO app_settings (store_id, key, value_json, updated_at)
+         VALUES ($1, 'next_shift_opening_cash', $2, $3)
+         ON CONFLICT (store_id, key) DO UPDATE
+         SET value_json = EXCLUDED.value_json,
+             updated_at = EXCLUDED.updated_at
+         WHERE app_settings.updated_at <= EXCLUDED.updated_at",
+    )
+    .bind(p.store_id)
+    .bind(value)
+    .bind(p.recorded_at)
     .execute(&mut **tx)
     .await?;
     Ok(())

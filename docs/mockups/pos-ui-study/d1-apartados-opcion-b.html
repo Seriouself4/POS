@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>D1 · Opción B · F2 Clientes · Apartados</title>
+  <link rel="stylesheet" href="heatmap.css">
+  <link rel="stylesheet" href="study.css">
+</head>
+<body>
+  <header>
+    <strong>POS · F2 Clientes · Apartados</strong>
+    <div class="study-header-links">
+      <span class="variant-tag is-b">D1-B · Moderna</span>
+      <a href="index.html" data-keep-params>← Volver a decisiones</a>
+    </div>
+  </header>
+  <nav class="variant-bar" aria-label="Variantes de D1">
+    <div class="variant-pills">
+      <span>D1 · Apartados:</span>
+      <a class="variant-pill is-base" href="d1-apartados-baseline.html" data-keep-params>BASE · Actual</a>
+      <a class="variant-pill" href="d1-apartados-opcion-a.html" data-keep-params>Opción A · Conservadora</a>
+      <a class="variant-pill" href="d1-apartados-opcion-b.html" aria-current="page" data-keep-params>Opción B · Moderna</a>
+    </div>
+    <span class="subtle">Simulación local · datos ficticios</span>
+  </nav>
+  <div class="controls">
+    <label>Resolución <select id="viewport"></select></label>
+    <label>Tamaño de texto <select id="scale"></select></label>
+    <button id="reset" type="button">Restablecer</button>
+  </div>
+
+  <main class="shell">
+    <div class="heading">
+      <div>
+        <p class="eyebrow">Decisión D1 · Opción B (Moderna)</p>
+        <h1>Apartados de clientes</h1>
+        <p class="subtle">Pestañas segmentadas compactas, barra rápida por folio o cliente, cajón desplegable de fechas y tarjetas con panel lateral de auditoría.</p>
+      </div>
+      <span class="status-pill status-local">Vista adaptativa</span>
+    </div>
+
+    <div id="overflowStatus" class="overflow-ok" role="status"></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <section class="panel" data-overflow-watch data-overflow-status="#overflowStatus">
+      <div class="seg-tabs" role="tablist" aria-label="Estados de apartados" id="tabs"></div>
+
+      <div class="toolbar-wrap">
+        <div class="field" style="flex:2 1 16rem">
+          <label for="search">Búsqueda rápida: folio o cliente</label>
+          <input id="search" type="search" placeholder="Escribe AP-VENCIDO, Laura o 750001">
+        </div>
+        <div class="toolbar-actions">
+          <button id="clearFilters" type="button">Limpiar</button>
+          <button id="exportStub" type="button" class="primary">Exportar listado</button>
+        </div>
+      </div>
+
+      <details class="filter-drawer">
+        <summary>
+          <span>Filtros de fecha y tienda</span>
+          <span class="subtle" id="filterSummary">Sin filtros adicionales</span>
+        </summary>
+        <div class="filter-drawer-body">
+          <div class="cfg-field" style="flex:1 1 10rem">
+            <label for="dateFrom">Abierto desde</label>
+            <input id="dateFrom" type="date">
+          </div>
+          <div class="cfg-field" style="flex:1 1 10rem">
+            <label for="dateTo">Abierto hasta</label>
+            <input id="dateTo" type="date">
+          </div>
+          <div class="cfg-field" style="flex:1 1 10rem">
+            <label for="storeFilter">Tienda</label>
+            <select id="storeFilter">
+              <option value="todas">Todas las tiendas</option>
+              <option value="Centro">Centro</option>
+              <option value="Norte">Norte</option>
+            </select>
+          </div>
+        </div>
+      </details>
+
+      <div class="layaway-layout-b">
+        <div>
+          <div id="cardList" class="layaway-cards"></div>
+          <p id="emptyMsg" class="subtle" hidden style="padding:.7rem 0">No hay apartados que coincidan con la búsqueda actual.</p>
+        </div>
+
+        <aside class="drawer" id="detailDrawer" aria-label="Detalle y auditoría del apartado">
+          <div class="heading">
+            <div>
+              <p class="eyebrow">Panel de consulta</p>
+              <h2 id="detailTitle">Selecciona un folio</h2>
+            </div>
+            <button id="closeDetail" type="button" hidden>Cerrar</button>
+          </div>
+          <div id="detailBody">
+            <p class="subtle">Pulsa <strong>Ver prendas</strong> en cualquier tarjeta para consultar prendas, estado de inventario y auditoría de cierre (incluidos folios cerrados y devueltos).</p>
+          </div>
+        </aside>
+      </div>
+    </section>
+  </main>
+
+  <div class="modal-backdrop" id="returnModal" hidden aria-hidden="true">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="returnModalTitle">
+      <div class="modal-header">
+        <div>
+          <p class="eyebrow">Confirmar devolución a piso</p>
+          <h2 id="returnModalTitle">Devolver prendas a piso</h2>
+        </div>
+        <button type="button" class="ghost" data-modal-close="returnModal" aria-label="Cerrar diálogo">Cerrar</button>
+      </div>
+      <p id="returnModalSummary"></p>
+      <div class="modal-notice">
+        <strong>Aviso importante:</strong> esta acción regresa la prenda a piso y mueve el folio a <em>Cancelados y devueltos</em>, <strong>sin reembolso automático en efectivo</strong>. Si existe devolución o saldo a favor, se registra aparte en caja.
+      </div>
+      <div class="cfg-field">
+        <label for="returnReason">Motivo de cierre</label>
+        <input id="returnReason" type="text" value="Devuelto a piso (>60 días)">
+      </div>
+      <div class="cfg-field">
+        <label for="returnBy">Cerrado por</label>
+        <input id="returnBy" type="text" value="Estudio (Administrador)">
+      </div>
+      <div class="modal-footer">
+        <button type="button" data-modal-close="returnModal">Cancelar</button>
+        <button type="button" class="danger" id="confirmReturnBtn">Confirmar devolución a piso</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="viewport.js"></script>
+  <script src="study.js"></script>
+  <script>
+    (function () {
+      'use strict';
+      var data = [
+        {
+          folio: 'AP-VIGENTE',
+          cliente: 'Sofía Morales',
+          telefono: '55 4120 1180',
+          sku: '750014',
+          prenda: 'Blusa Lino crema',
+          qty: 1,
+          abierto: '2026-12-10',
+          vence: '2027-02-08',
+          tienda: 'Centro',
+          estado: 'activo',
+          total: 580,
+          anticipo: 200,
+          saldo: 380,
+          auditoria: null
+        },
+        {
+          folio: 'AP-VIGENTE-2',
+          cliente: 'Diego Herrera',
+          telefono: '55 4892 3304',
+          sku: '750022',
+          prenda: 'Camisa Oxford azul',
+          qty: 2,
+          abierto: '2026-12-14',
+          vence: '2027-02-12',
+          tienda: 'Norte',
+          estado: 'activo',
+          total: 920,
+          anticipo: 300,
+          saldo: 620,
+          auditoria: null
+        },
+        {
+          folio: 'AP-VENCIDO',
+          cliente: 'Laura Méndez',
+          telefono: '55 6014 7721',
+          sku: '750001',
+          prenda: 'Pantalón Stretch índigo',
+          qty: 1,
+          abierto: '2026-09-01',
+          vence: '2026-10-31',
+          tienda: 'Centro',
+          estado: 'vencido',
+          total: 690,
+          anticipo: 250,
+          saldo: 440,
+          auditoria: null
+        },
+        {
+          folio: 'AP-LIQ-01',
+          cliente: 'Valeria Cruz',
+          telefono: '55 7710 4920',
+          sku: '750031',
+          prenda: 'Vestido Algodón terracota',
+          qty: 1,
+          abierto: '2026-11-05',
+          vence: '2027-01-04',
+          tienda: 'Norte',
+          estado: 'liquidado',
+          total: 740,
+          anticipo: 740,
+          saldo: 0,
+          auditoria: {
+            estado: 'Liquidado y entregado',
+            cerradoPor: 'Caja 1 (Lucía)',
+            fecha: '28/11/2026 16:42',
+            stock: 'Existencia descontada de forma definitiva (1 pza)',
+            nota: 'Pago final en tarjeta terminado en 4421.'
+          }
+        },
+        {
+          folio: 'AP-DEV-00',
+          cliente: 'Carlos Vega',
+          telefono: '55 3918 5563',
+          sku: '750009',
+          prenda: 'Falda Plisada oliva',
+          qty: 1,
+          abierto: '2026-07-12',
+          vence: '2026-09-10',
+          tienda: 'Centro',
+          estado: 'cancelado',
+          total: 510,
+          anticipo: 150,
+          saldo: 360,
+          auditoria: {
+            estado: 'Devuelto a piso (>60 días)',
+            cerradoPor: 'Estudio (Administrador)',
+            fecha: '20/09/2026 11:15',
+            stock: 'Existencia previamente descontada restaurada (+1 pza en SKU 750009)',
+            nota: 'Sin reembolso automático en efectivo.'
+          }
+        }
+      ];
+
+      var tabDefs = [
+        { id: 'activos', label: 'Activos' },
+        { id: 'vencidos', label: 'Vencidos (>60 días)' },
+        { id: 'liquidados', label: 'Liquidados' },
+        { id: 'cancelados', label: 'Cancelados y devueltos' },
+        { id: 'todos', label: 'Todos' }
+      ];
+
+      var activeTab = 'todos';
+      var pendingFolio = null;
+      var tabsEl = document.getElementById('tabs');
+      var listEl = document.getElementById('cardList');
+      var emptyMsg = document.getElementById('emptyMsg');
+      var searchEl = document.getElementById('search');
+      var fromEl = document.getElementById('dateFrom');
+      var toEl = document.getElementById('dateTo');
+      var storeEl = document.getElementById('storeFilter');
+      var filterSummary = document.getElementById('filterSummary');
+      var toastEl = document.getElementById('toast');
+      var detailTitle = document.getElementById('detailTitle');
+      var detailBody = document.getElementById('detailBody');
+      var closeDetailBtn = document.getElementById('closeDetail');
+
+      function money(n) {
+        return '$' + n.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+      }
+
+      function statusMeta(estado) {
+        if (estado === 'activo') return { cls: 'status-active', card: '', label: 'Activo' };
+        if (estado === 'vencido') return { cls: 'status-overdue', card: 'is-overdue', label: 'Vencido (>60 días)' };
+        if (estado === 'liquidado') return { cls: 'status-settled', card: 'is-settled', label: 'Liquidado' };
+        return { cls: 'status-returned', card: 'is-returned', label: 'Devuelto a piso' };
+      }
+
+      function matchesTab(item, tabId) {
+        if (tabId === 'todos') return true;
+        if (tabId === 'activos') return item.estado === 'activo';
+        if (tabId === 'vencidos') return item.estado === 'vencido';
+        if (tabId === 'liquidados') return item.estado === 'liquidado';
+        if (tabId === 'cancelados') return item.estado === 'cancelado';
+        return true;
+      }
+
+      function updateFilterSummary() {
+        var parts = [];
+        if (fromEl.value) parts.push('Desde ' + fromEl.value);
+        if (toEl.value) parts.push('Hasta ' + toEl.value);
+        if (storeEl.value !== 'todas') parts.push('Tienda ' + storeEl.value);
+        filterSummary.textContent = parts.length ? parts.join(' · ') : 'Sin filtros adicionales';
+      }
+
+      function renderTabs() {
+        tabsEl.innerHTML = '';
+        tabDefs.forEach(function (t) {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'tab-btn';
+          btn.setAttribute('role', 'tab');
+          btn.setAttribute('aria-selected', String(activeTab === t.id));
+          var count = data.filter(function (item) { return matchesTab(item, t.id); }).length;
+          btn.innerHTML = t.label + ' <span class="count">' + count + '</span>';
+          btn.addEventListener('click', function () {
+            activeTab = t.id;
+            renderTabs();
+            renderCards();
+          });
+          tabsEl.appendChild(btn);
+        });
+      }
+
+      function showDetail(item) {
+        closeDetailBtn.hidden = false;
+        detailTitle.textContent = item.folio + ' · ' + item.cliente;
+        var st = statusMeta(item.estado);
+        var html =
+          '<p style="margin-bottom:.45rem"><span class="status-pill ' + st.cls + '">' + st.label + '</span></p>' +
+          '<p class="subtle" style="margin-bottom:.5rem">Tel. ' + item.telefono + ' · Tienda ' + item.tienda + '</p>' +
+          '<div class="table-wrap"><table><thead><tr><th>SKU</th><th>Prenda</th><th class="num">Total</th></tr></thead>' +
+          '<tbody><tr><td>' + item.sku + '</td><td>' + item.prenda + ' (' + item.qty + ' pza)</td><td class="num">' + money(item.total) + '</td></tr></tbody></table></div>';
+        if (item.auditoria) {
+          html +=
+            '<div class="audit-box" style="margin-top:.7rem">' +
+            '<strong>Trazabilidad de cierre</strong>' +
+            '<dl class="audit-dl">' +
+            '<dt>Resolución</dt><dd>' + item.auditoria.estado + '</dd>' +
+            '<dt>Cerrado por</dt><dd>' + item.auditoria.cerradoPor + '</dd>' +
+            '<dt>Fecha</dt><dd>' + item.auditoria.fecha + '</dd>' +
+            '<dt>Inventario</dt><dd>' + item.auditoria.stock + '</dd>' +
+            '<dt>Nota</dt><dd>' + item.auditoria.nota + '</dd>' +
+            '</dl></div>';
+        } else {
+          html += '<p class="note">Apartado abierto. Existencia descontada al apartar (' + item.qty + ' pza).</p>';
+        }
+        detailBody.innerHTML = html;
+      }
+
+      function openReturnModal(item, trigger) {
+        pendingFolio = item.folio;
+        document.getElementById('returnModalSummary').textContent =
+          item.folio + ' · ' + item.cliente + ' · ' + item.prenda + ' (SKU ' + item.sku + ', ' + item.qty + ' pza) · Anticipo registrado: ' + money(item.anticipo) + '.';
+        document.getElementById('returnReason').value = 'Devuelto a piso (>60 días)';
+        window.StudyModal.open('returnModal', trigger);
+      }
+
+      function renderCards() {
+        updateFilterSummary();
+        var q = searchEl.value.trim().toLowerCase();
+        var from = fromEl.value;
+        var to = toEl.value;
+        var store = storeEl.value;
+
+        var filtered = data.filter(function (item) {
+          if (!matchesTab(item, activeTab)) return false;
+          if (store !== 'todas' && item.tienda !== store) return false;
+          if (from && item.abierto < from) return false;
+          if (to && item.abierto > to) return false;
+          if (q) {
+            var haystack = (item.folio + ' ' + item.cliente + ' ' + item.sku + ' ' + item.prenda).toLowerCase();
+            if (haystack.indexOf(q) === -1) return false;
+          }
+          return true;
+        });
+
+        listEl.innerHTML = '';
+        emptyMsg.hidden = filtered.length > 0;
+
+        filtered.forEach(function (item) {
+          var st = statusMeta(item.estado);
+          var card = document.createElement('article');
+          card.className = 'layaway-card ' + st.card;
+          var actionsHtml = '<button type="button" data-view="' + item.folio + '">Ver prendas</button>';
+          if (item.estado === 'vencido' || item.estado === 'activo') {
+            actionsHtml += '<button type="button" class="danger" data-return="' + item.folio + '">Devolver prendas a piso</button>';
+          }
+          card.innerHTML =
+            '<div class="layaway-card-head">' +
+              '<div><strong>' + item.folio + '</strong> · ' + item.cliente + '<div class="subtle">' + item.prenda + ' · SKU ' + item.sku + '</div></div>' +
+              '<span class="status-pill ' + st.cls + '">' + st.label + '</span>' +
+            '</div>' +
+            '<div class="layaway-card-meta">' +
+              '<span><strong>Apertura:</strong> ' + window.StudyUI.formatDateShort(item.abierto) + '</span>' +
+              '<span><strong>Tienda:</strong> ' + item.tienda + '</span>' +
+              '<span><strong>Total:</strong> ' + money(item.total) + '</span>' +
+              '<span><strong>Anticipo / Saldo:</strong> ' + money(item.anticipo) + ' / ' + money(item.saldo) + '</span>' +
+            '</div>' +
+            '<div class="layaway-card-actions">' + actionsHtml + '</div>';
+          listEl.appendChild(card);
+        });
+
+        listEl.querySelectorAll('[data-view]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var item = data.find(function (d) { return d.folio === btn.getAttribute('data-view'); });
+            if (item) showDetail(item);
+          });
+        });
+
+        listEl.querySelectorAll('[data-return]').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            var item = data.find(function (d) { return d.folio === btn.getAttribute('data-return'); });
+            if (item) openReturnModal(item, btn);
+          });
+        });
+      }
+
+      document.getElementById('confirmReturnBtn').addEventListener('click', function () {
+        var item = data.find(function (d) { return d.folio === pendingFolio; });
+        if (!item) return;
+        var reason = document.getElementById('returnReason').value.trim() || 'Devuelto a piso (>60 días)';
+        var closedBy = document.getElementById('returnBy').value.trim() || 'Estudio (Administrador)';
+        item.estado = 'cancelado';
+        item.auditoria = {
+          estado: reason,
+          cerradoPor: closedBy,
+          fecha: '21/12/2026 16:25',
+          stock: 'Existencia previamente descontada restaurada (+' + item.qty + ' pza en SKU ' + item.sku + ')',
+          nota: 'Sin reembolso automático en efectivo. Folio movido a Cancelados y devueltos.'
+        };
+        window.StudyModal.close('returnModal');
+        activeTab = 'cancelados';
+        renderTabs();
+        renderCards();
+        showDetail(item);
+        window.StudyUI.showToast(
+          toastEl,
+          item.folio + ' movido a Cancelados y devueltos. Existencia restaurada para SKU ' + item.sku + ' (sin reembolso automático en efectivo).',
+          'warn'
+        );
+      });
+
+      closeDetailBtn.addEventListener('click', function () {
+        closeDetailBtn.hidden = true;
+        detailTitle.textContent = 'Selecciona un folio';
+        detailBody.innerHTML = '<p class="subtle">Pulsa <strong>Ver prendas</strong> en cualquier tarjeta para consultar prendas, estado de inventario y auditoría de cierre.</p>';
+      });
+
+      document.getElementById('clearFilters').addEventListener('click', function () {
+        searchEl.value = '';
+        fromEl.value = '';
+        toEl.value = '';
+        storeEl.value = 'todas';
+        renderCards();
+      });
+
+      document.getElementById('exportStub').addEventListener('click', function () {
+        var lines = ['folio,cliente,sku,prenda,abierto,estado,total,anticipo,saldo'];
+        data.forEach(function (i) {
+          lines.push([i.folio, i.cliente, i.sku, i.prenda, i.abierto, i.estado, i.total, i.anticipo, i.saldo].join(','));
+        });
+        window.StudyUI.downloadCSV('apartados-opcion-b.csv', lines.join('\n'));
+        window.StudyUI.showToast(toastEl, 'CSV local generado: apartados-opcion-b.csv.', 'ok');
+      });
+
+      [searchEl, fromEl, toEl, storeEl].forEach(function (el) {
+        el.addEventListener('input', renderCards);
+        el.addEventListener('change', renderCards);
+      });
+
+      renderTabs();
+      renderCards();
+    })();
+  </script>
+</body>
+</html>

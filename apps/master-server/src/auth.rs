@@ -179,6 +179,7 @@ impl FromRequestParts<AppState> for AdminPrincipal {
         let store = authenticate_store_token(state, token).await?;
         let grant = match path {
             "/api/v1/admin/reports/sales" => "reports_local",
+            "/api/v1/admin/reports/corte" => "corte",
             "/api/v1/admin/reports/inventory" => "stock_local|stock_other",
             "/api/v1/admin/stores" if parts.method == axum::http::Method::GET => {
                 "stock_local|reports_local"

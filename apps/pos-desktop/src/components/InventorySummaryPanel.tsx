@@ -1,5 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { downloadCsv, exportInventorySummaryCsv, getInventorySummary } from '../lib/ipc';
+import { CATEGORY_PATHS } from '../lib/categories';
+import { normalizeText } from '../lib/normalize';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  downloadCsv,
+  exportInventorySummaryCsv,
+  getInventoryFilterOptions,
+  getInventorySummary,
+} from '../lib/ipc';
 import { useCan } from '../lib/session';
 import type {
   InventoryGroupBy,
@@ -25,14 +32,59 @@ const GROUPINGS: { value: InventoryGroupBy; label: string }[] = [
   { value: 'sku_detail', label: 'Detalle por SKU' },
 ];
 
-const FILTERS = [
-  ['colorTela', 'Color tela'],
-  ['color', 'Color'],
-  ['estilo', 'Estilo'],
-  ['size', 'Talla'],
-  ['category', 'Categoría'],
-  ['search', 'Buscar SKU, código o prenda'],
+const SELECT_FILTERS = [
+  { key: 'estilo', label: 'Estilo', emptyLabel: 'Todos', optionKey: 'estilos' },
+  { key: 'size', label: 'Talla', emptyLabel: 'Todas', optionKey: 'sizes' },
+  { key: 'category', label: 'Categoría', emptyLabel: 'Todas', optionKey: 'categories' },
 ] as const;
+
+type TextFilterKey = 'search';
+const TEXT_FILTER_KEYS = new Set<string>(['search']);
+
+function pickTextFilters(
+  source: InventorySummaryQuery,
+): Partial<Record<TextFilterKey, string>> {
+  return {
+    search: source.search,
+  };
+}
+
+interface FilterOptionsState {
+  estilos: string[];
+  sizes: string[];
+  categories: string[];
+}
+
+function mergeOptions(
+  existing: string[],
+  incoming: Iterable<string | null | undefined>,
+): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const raw of existing) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = normalizeText(trimmed);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(trimmed);
+    }
+  }
+  let changed = false;
+  for (const raw of incoming) {
+    if (!raw) continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = normalizeText(trimmed);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(trimmed);
+      changed = true;
+    }
+  }
+  if (!changed && merged.length === existing.length) return existing;
+  return merged.sort((a, b) => a.localeCompare(b, 'es', { numeric: true }));
+}
 
 const TOTALS: { key: keyof InventorySummaryTotals; label: string }[] = [
   { key: 'skuCount', label: 'SKUs' },
@@ -55,6 +107,22 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
     groupBy: 'color_tela',
     stockFilter: 'all',
   });
+  const [appliedTextFilters, setAppliedTextFilters] = useState<
+    Partial<Record<TextFilterKey, string>>
+  >({});
+  const textTimerRef = useRef<number | null>(null);
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+
+  const clearTextTimer = useCallback(() => {
+    if (textTimerRef.current !== null) {
+      window.clearTimeout(textTimerRef.current);
+      textTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearTextTimer, [clearTextTimer]);
+
   const [refresh, setRefresh] = useState(0);
   const [result, setResult] = useState<{ query: InventorySummaryQuery; data: InventorySummaryDto } | null>(null);
   const [loading, setLoading] = useState(true);
@@ -62,11 +130,59 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
   const [exporting, setExporting] = useState(false);
   const [sort, setSort] = useState<{ key: SortKey; ascending: boolean }>({ key: 'label', ascending: true });
   const [expanded, setExpanded] = useState<InventorySummaryDto['rows'][number] | null>(null);
+  const [filterOptions, setFilterOptions] = useState<FilterOptionsState>(() => ({
+    estilos: [],
+    sizes: [],
+    categories: mergeOptions([], CATEGORY_PATHS),
+  }));
 
-  const query = useMemo<InventorySummaryQuery>(() => ({
+  useEffect(() => {
+    if (!allowed) return;
+    if (typeof getInventoryFilterOptions !== 'function') return;
+    let cancelled = false;
+    void Promise.resolve()
+      .then(() => getInventoryFilterOptions())
+      .then((opts) => {
+        if (cancelled || !opts) return;
+        setFilterOptions((prev) => ({
+          estilos: mergeOptions(prev.estilos, opts.estilos ?? []),
+          sizes: mergeOptions(prev.sizes, opts.sizes ?? []),
+          categories: mergeOptions(prev.categories, [
+            ...CATEGORY_PATHS,
+            ...(opts.categories ?? []),
+          ]),
+        }));
+      })
+      .catch(() => null);
+    return () => {
+      cancelled = true;
+    };
+  }, [allowed]);
+
+  const latestQuery = useMemo<InventorySummaryQuery>(() => ({
     ...filters,
     storeId: otherStock ? filters.storeId || storeStatus.storeId : storeStatus.storeId,
   }), [filters, otherStock, storeStatus.storeId]);
+
+  const query = useMemo<InventorySummaryQuery>(() => ({
+    ...appliedTextFilters,
+    estilo: filters.estilo,
+    size: filters.size,
+    category: filters.category,
+    groupBy: filters.groupBy,
+    stockFilter: filters.stockFilter,
+    storeId: otherStock ? filters.storeId || storeStatus.storeId : storeStatus.storeId,
+  }), [
+    appliedTextFilters,
+    filters.estilo,
+    filters.size,
+    filters.category,
+    filters.groupBy,
+    filters.stockFilter,
+    filters.storeId,
+    otherStock,
+    storeStatus.storeId,
+  ]);
 
   useEffect(() => {
     if (!allowed) return;
@@ -77,7 +193,15 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
     setExpanded(null);
     void getInventorySummary(query)
       .then((data) => {
-        if (!cancelled) setResult({ query, data });
+        if (!cancelled) {
+          setResult({ query, data });
+          const allItems = data.rows.flatMap((row) => row.items);
+          setFilterOptions((prev) => ({
+            estilos: mergeOptions(prev.estilos, allItems.map((item) => item.estilo)),
+            sizes: mergeOptions(prev.sizes, allItems.map((item) => item.size)),
+            categories: mergeOptions(prev.categories, allItems.map((item) => item.category)),
+          }));
+        }
       })
       .catch((err) => {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
@@ -98,8 +222,27 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
     ));
   }, [report, sort]);
 
+  function flushTextFilters(nextFilters: InventorySummaryQuery) {
+    if (textTimerRef.current !== null) {
+      window.clearTimeout(textTimerRef.current);
+      textTimerRef.current = null;
+      setAppliedTextFilters(pickTextFilters(nextFilters));
+    }
+  }
+
   function updateFilter<K extends keyof InventorySummaryQuery>(key: K, value: InventorySummaryQuery[K]) {
-    setFilters((previous) => ({ ...previous, [key]: value }));
+    const nextFilters = { ...filtersRef.current, [key]: value };
+    filtersRef.current = nextFilters;
+    setFilters(nextFilters);
+    if (TEXT_FILTER_KEYS.has(key)) {
+      clearTextTimer();
+      textTimerRef.current = window.setTimeout(() => {
+        textTimerRef.current = null;
+        setAppliedTextFilters(pickTextFilters(filtersRef.current));
+      }, 120);
+    } else {
+      flushTextFilters(nextFilters);
+    }
   }
 
   function changeSort(key: SortKey) {
@@ -110,7 +253,7 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
     if (!report || exporting) return;
     setExporting(true);
     try {
-      const csv = await exportInventorySummaryCsv(query, {
+      const csv = await exportInventorySummaryCsv(latestQuery, {
         storeId: report.storeId, offlineFallback: report.offlineFallback,
       });
       downloadCsv(csv);
@@ -138,7 +281,7 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
       <div className="panel-header">
         <h2>Conteo / Resumen</h2>
         <div className="row">
-          <button type="button" className="btn" onClick={() => setRefresh((n) => n + 1)} disabled={loading}>Actualizar</button>
+          <button type="button" className="btn" onClick={() => { flushTextFilters(filtersRef.current); setRefresh((n) => n + 1); }} disabled={loading}>Actualizar</button>
           <button type="button" className="btn btn-primary" onClick={() => void exportCsv()} disabled={loading || !report || exporting}>
             {exporting ? 'Exportando...' : 'Exportar CSV'}
           </button>
@@ -158,11 +301,32 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
             {GROUPINGS.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
-        {FILTERS.map(([key, label]) => (
-          <label className="field" key={key}>{label}
-            <input type="text" value={filters[key] ?? ''} onChange={(event) => updateFilter(key, event.target.value || undefined)} />
-          </label>
-        ))}
+        {SELECT_FILTERS.map(({ key, label, emptyLabel, optionKey }) => {
+          const id = `inventory-summary-filter-${key}`;
+          return (
+            <label className="field" key={key} htmlFor={id}>{label}
+              <select
+                id={id}
+                aria-label={label}
+                value={filters[key] ?? ''}
+                onChange={(event) => updateFilter(key, event.target.value || undefined)}
+              >
+                <option value="">{emptyLabel}</option>
+                {filterOptions[optionKey].map((option) => (
+                  <option key={option} value={option}>{option}</option>
+                ))}
+              </select>
+            </label>
+          );
+        })}
+        <label className="field" htmlFor="inventory-summary-filter-search">Buscar SKU, código o prenda
+          <input
+            id="inventory-summary-filter-search"
+            type="text"
+            value={filters.search ?? ''}
+            onChange={(event) => updateFilter('search', event.target.value || undefined)}
+          />
+        </label>
         <label className="field">Existencias
           <select value={query.stockFilter} onChange={(event) => updateFilter('stockFilter', event.target.value as InventorySummaryQuery['stockFilter'])}>
             <option value="all">Todas</option>

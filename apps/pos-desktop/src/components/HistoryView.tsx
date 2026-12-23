@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { getSaleDetail, listSalesHistory } from '../lib/ipc';
 import {
   formatCents,
@@ -26,8 +26,14 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   const [selectedDetail, setSelectedDetail] = useState<SaleDetailDto | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
+  const detailRequestSeqRef = useRef(0);
+
   async function loadHistory(dateIso: string) {
     setLoading(true);
+    detailRequestSeqRef.current += 1;
+    setDetailLoading(false);
     try {
       const list = await listSalesHistory({
         dateIso,
@@ -48,21 +54,56 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   }
 
   async function handleSelectSale(ticketId: string) {
+    const requestSeq = ++detailRequestSeqRef.current;
     setSelectedTicketId(ticketId);
     setDetailLoading(true);
     try {
       const detail = await getSaleDetail({ ticketId });
+      if (requestSeq !== detailRequestSeqRef.current) return;
       setSelectedDetail(detail);
     } catch (err) {
+      if (requestSeq !== detailRequestSeqRef.current) return;
       setSelectedDetail(null);
       onNotify(
         err instanceof Error ? err.message : 'Error cargando detalle de venta',
         true,
       );
     } finally {
-      setDetailLoading(false);
+      if (requestSeq === detailRequestSeqRef.current) {
+        setDetailLoading(false);
+      }
     }
   }
+
+  function handleModalKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    if (
+      e.target instanceof HTMLElement &&
+      ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)
+    ) {
+      return;
+    }
+    if (sales.length === 0) return;
+    e.preventDefault();
+    const currentIdx = sales.findIndex((s) => s.ticketId === selectedTicketId);
+    const nextIdx =
+      e.key === 'ArrowDown'
+        ? currentIdx < 0
+          ? 0
+          : Math.min(currentIdx + 1, sales.length - 1)
+        : currentIdx < 0
+          ? sales.length - 1
+          : Math.max(currentIdx - 1, 0);
+    const nextSale = sales[nextIdx];
+    if (!nextSale) return;
+    void handleSelectSale(nextSale.ticketId);
+    rowRefs.current.get(nextSale.ticketId)?.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  useEffect(() => {
+    if (!isOpen) return;
+    listContainerRef.current?.focus();
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -80,16 +121,21 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       aria-modal="true"
       aria-label="Historial de Ventas del Día"
     >
-      <div className="modal-card wide">
+      <div className="modal-card wide" onKeyDown={handleModalKeyDown}>
         <div className="panel-header">
           <h2>Historial de Ventas del Día</h2>
           <div className="row">
             <input
               type="date"
-              autoFocus
               aria-label="Fecha del historial"
               value={selectedDate}
               onChange={(e) => setSelectedDate(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  listContainerRef.current?.focus();
+                }
+              }}
             />
             <button
               type="button"
@@ -106,7 +152,13 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
         </div>
 
         <div className="history-modal-grid">
-          <div className="pos-table-wrap" style={{ maxHeight: 420 }}>
+          <div
+            ref={listContainerRef}
+            tabIndex={0}
+            className="pos-table-wrap history-list-wrap"
+            aria-label="Lista de ventas del día"
+            style={{ maxHeight: 420 }}
+          >
             <table className="pos-table">
               <thead>
                 <tr>
@@ -134,6 +186,13 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   sales.map((sale) => (
                     <tr
                       key={sale.ticketId}
+                      ref={(el) => {
+                        if (el) {
+                          rowRefs.current.set(sale.ticketId, el);
+                        } else {
+                          rowRefs.current.delete(sale.ticketId);
+                        }
+                      }}
                       className={
                         selectedTicketId === sale.ticketId ? 'selected' : ''
                       }

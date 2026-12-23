@@ -199,8 +199,10 @@ describe('F-key labels and SalesView action bar', () => {
       F5: 'F5 Corte',
       F6: 'F6 Configuración',
       F7: 'F7 Historial',
+      F8: 'F8 Pendiente',
       F9: 'F9 Cambio',
       F10: 'F10 Reimprimir',
+      F11: 'F11 Descuento',
       F12: 'F12 Cobrar',
     });
     expect(navigation.map((n) => n.key)).toEqual([
@@ -221,7 +223,7 @@ describe('F-key labels and SalesView action bar', () => {
       <Grants.Provider value={admin}>
         <SalesView
           searchInputRef={searchRef}
-          cart={[{ product: SAMPLE_PRODUCT, qty: 1, unitPriceCents: 70000 }]}
+          cart={[{ product: SAMPLE_PRODUCT, qty: 1, unitPriceCents: 70000, discountCents: 0 }]}
           selectedCartIdx={0}
           onSelectCartIdx={noop}
           onAddProduct={noop}
@@ -345,7 +347,7 @@ describe('SalesView total parity and checkout modal', () => {
 
   it('displays matching total classes, inline breakdown arithmetic without Saldo restante KPI, and proper method focus/reference rules', async () => {
     const cart: CartLine[] = [
-      { product: SAMPLE_PRODUCT, qty: 1, unitPriceCents: 70000 },
+      { product: SAMPLE_PRODUCT, qty: 1, unitPriceCents: 70000, discountCents: 0 },
     ];
     const searchRef = createRef<HTMLInputElement | null>();
     const noop = vi.fn();

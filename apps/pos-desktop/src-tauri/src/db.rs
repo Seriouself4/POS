@@ -8,6 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::commands::catalog::CatalogSearchCache;
 use crate::hardware::{CapturingMockSink, LabelPrinterSettings, PrinterConfig};
 
 pub const DEFAULT_STORE_ID: &str = "store-master-001";
@@ -19,6 +20,8 @@ pub const DEFAULT_SUPERVISOR_NAME: &str = "Supervisor";
 pub struct AppState {
     pub gate: Arc<tokio::sync::Mutex<()>>,
     pub db: Arc<Mutex<Connection>>,
+    /// Lock order invariant: always lock `state.db` (`state.conn()?`) BEFORE `state.search_cache`.
+    pub(crate) search_cache: Arc<Mutex<Option<CatalogSearchCache>>>,
     pub db_path: PathBuf,
     installation_lock: Option<Arc<std::fs::File>>,
     pub mock_printer: CapturingMockSink,
@@ -69,6 +72,7 @@ impl AppState {
 
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
+            search_cache: Arc::new(Mutex::new(None)),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             db_path,
             installation_lock: None,
@@ -833,6 +837,8 @@ pub struct SaleItemInput {
     pub product_id: String,
     pub qty: i64,
     pub unit_price_cents: i64,
+    #[serde(default)]
+    pub discount_cents: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -853,6 +859,8 @@ pub struct CreateSaleInput {
     pub payments: Vec<PaymentInput>,
     pub cashier_name: String,
     pub print_receipt: Option<bool>,
+    #[serde(default)]
+    pub discount_auth_pin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1088,6 +1096,10 @@ pub struct RecordLayawayPaymentsInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CorteSummaryDto {
+    #[serde(default)]
+    pub store_id: Option<String>,
+    #[serde(default)]
+    pub store_name: Option<String>,
     pub date: String,
     pub sales_count: i64,
     pub sales_total_cents: i64,
@@ -1106,7 +1118,11 @@ pub struct CorteSummaryDto {
     pub total_transfer_cents: i64,
     pub total_voucher_cents: i64,
     pub exchanges_net_cents: i64,
+    #[serde(default)]
+    pub opening_cash_cents: i64,
     pub expected_drawer_cents: i64,
+    #[serde(default)]
+    pub latest_corte_closed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

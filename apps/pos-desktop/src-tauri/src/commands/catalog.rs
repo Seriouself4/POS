@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::Utc;
 use pos_core::epl::barcode::{
@@ -8,11 +8,15 @@ use pos_core::epl::{
     effective_label_text, format_label_price, normalize_and_clamp_label_text, render_label_epl,
     LabelData,
 };
+use pos_core::search::{numeric_canonical_barcode, score_doc, MatchScore, ParsedQuery, SearchDoc, SearchMode};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::completion::{compute_common_prefix, matches_word_boundary, normalize_text};
+use crate::completion::{
+    matches_word_boundary, prefix_from_pairs,
+    normalize_text,
+};
 use crate::db::{
     active_store_id, enqueue_outbox, ensure_default_department, load_label_printer_config,
     AppState, ProductStockDto, ProductStoreStockDto, ProductUpsertInput, StoreDto,
@@ -78,30 +82,6 @@ fn is_excluded_model_token(tok: &str, color_tokens: &HashSet<String>) -> bool {
         || is_length_token(tok)
         || MODEL_STOP_WORDS.contains(&tok)
         || MODEL_MARKER_WORDS.contains(&tok)
-}
-
-fn strip_leading_zeros_if_numeric(s: &str) -> Option<&str> {
-    if s.is_empty() || !s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let trimmed = s.trim_start_matches('0');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
-}
-
-fn numeric_canonical_barcode(s: &str) -> Option<&str> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let trimmed = s.trim_start_matches('0');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed)
-    }
 }
 
 const PRODUCT_STOCK_SELECT: &str = "SELECT
@@ -251,6 +231,500 @@ pub fn find_product_by_barcode(
     Ok(None)
 }
 
+pub(crate) struct CachedProduct {
+    pub id: String,
+    pub sku: String,
+    pub barcode: String,
+    pub name: String,
+    pub category: String,
+    pub size: String,
+    pub color: String,
+    pub price_cents: i64,
+    pub cost_cents: i64,
+    pub active: bool,
+    pub label_text: Option<String>,
+    pub doc: SearchDoc,
+}
+
+pub(crate) struct CatalogSearchCache {
+    version_key: (u64, i64),
+    pub entries: Vec<CachedProduct>,
+    pub active_indices: Vec<usize>,
+    pub exact_barcode_idx: HashMap<String, usize>,
+    pub canonical_num_idx: HashMap<String, Option<usize>>,
+    pub all_exact_barcode_idx: HashMap<String, usize>,
+    pub all_canonical_num_idx: HashMap<String, Option<usize>>,
+}
+
+fn cache_version_key(conn: &Connection) -> Result<(u64, i64), String> {
+    let data_version: i64 = conn
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    Ok((conn.total_changes(), data_version))
+}
+
+fn insert_canonical_idx(map: &mut HashMap<String, Option<usize>>, key: &str, idx: usize) {
+    map.entry(key.to_string())
+        .and_modify(|slot| {
+            if *slot != Some(idx) {
+                *slot = None;
+            }
+        })
+        .or_insert(Some(idx));
+}
+
+impl CatalogSearchCache {
+    fn build(conn: &Connection) -> Result<Self, String> {
+        let version_key = cache_version_key(conn)?;
+        let mut aliases_by_product: HashMap<String, Vec<String>> = HashMap::new();
+        let mut alias_stmt = conn
+            .prepare("SELECT product_id, barcode FROM legacy_scan_aliases ORDER BY barcode ASC")
+            .map_err(|e| e.to_string())?;
+        let alias_rows = alias_stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        for row in alias_rows {
+            let (product_id, barcode) = row.map_err(|e| e.to_string())?;
+            let trimmed = barcode.trim();
+            if !trimmed.is_empty() {
+                aliases_by_product
+                    .entry(product_id)
+                    .or_default()
+                    .push(trimmed.to_string());
+            }
+        }
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT
+                    p.id,
+                    COALESCE(p.sku, ''),
+                    p.barcode,
+                    p.name,
+                    COALESCE(d.name, 'General'),
+                    COALESCE(p.size, ''),
+                    COALESCE(p.color, ''),
+                    p.price_cents,
+                    p.cost_cents,
+                    p.is_active,
+                    p.label_text
+                 FROM products p
+                 LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
+                 ORDER BY p.name ASC, p.id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let sku: String = r.get(1)?;
+                let barcode: String = r.get(2)?;
+                let name: String = r.get(3)?;
+                let category: String = r.get(4)?;
+                let size: String = r.get(5)?;
+                let color: String = r.get(6)?;
+                let price_cents: i64 = r.get(7)?;
+                let cost_cents: i64 = r.get(8)?;
+                let active_int: i64 = r.get(9)?;
+                let label_text: Option<String> = r.get(10)?;
+                Ok((
+                    id,
+                    sku,
+                    barcode,
+                    name,
+                    category,
+                    size,
+                    color,
+                    price_cents,
+                    cost_cents,
+                    active_int != 0,
+                    label_text,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut entries = Vec::new();
+        let mut active_indices = Vec::new();
+        for row in rows {
+            let (id, sku, barcode, name, category, size, color, price_cents, cost_cents, active, label_text) =
+                row.map_err(|e| e.to_string())?;
+            let aliases = aliases_by_product.remove(&id).unwrap_or_default();
+            let doc = SearchDoc::new(&barcode, &sku, &name, &category, &size, &color, aliases);
+            let idx = entries.len();
+            if active {
+                active_indices.push(idx);
+            }
+            entries.push(CachedProduct {
+                id,
+                sku,
+                barcode,
+                name,
+                category,
+                size,
+                color,
+                price_cents,
+                cost_cents,
+                active,
+                label_text,
+                doc,
+            });
+        }
+
+        // Exact maps: insert products.barcode first, then legacy_scan_aliases so aliases take precedence.
+        // For all_*, insert inactive entries before active ones so active wins on ties while aliases still win.
+        let mut exact_barcode_idx = HashMap::new();
+        let mut canonical_num_idx = HashMap::new();
+        let mut all_exact_barcode_idx = HashMap::new();
+        let mut all_canonical_num_idx = HashMap::new();
+
+        for (idx, entry) in entries.iter().enumerate() {
+            if !entry.active {
+                let raw = entry.barcode.trim();
+                if !raw.is_empty() {
+                    all_exact_barcode_idx.insert(raw.to_string(), idx);
+                }
+            }
+        }
+        for &idx in &active_indices {
+            let raw = entries[idx].barcode.trim();
+            if !raw.is_empty() {
+                exact_barcode_idx.insert(raw.to_string(), idx);
+                all_exact_barcode_idx.insert(raw.to_string(), idx);
+            }
+        }
+        for (idx, entry) in entries.iter().enumerate() {
+            if !entry.active {
+                for alias in &entry.doc.alias_barcodes {
+                    all_exact_barcode_idx.insert(alias.clone(), idx);
+                }
+            }
+        }
+        for &idx in &active_indices {
+            for alias in &entries[idx].doc.alias_barcodes {
+                exact_barcode_idx.insert(alias.clone(), idx);
+                all_exact_barcode_idx.insert(alias.clone(), idx);
+            }
+        }
+
+        for (idx, entry) in entries.iter().enumerate() {
+            if let Some(canon) = entry.doc.canonical_barcode.as_deref() {
+                insert_canonical_idx(&mut all_canonical_num_idx, canon, idx);
+                if entry.active {
+                    insert_canonical_idx(&mut canonical_num_idx, canon, idx);
+                }
+            }
+            for canon in &entry.doc.canonical_alias_barcodes {
+                insert_canonical_idx(&mut all_canonical_num_idx, canon, idx);
+                if entry.active {
+                    insert_canonical_idx(&mut canonical_num_idx, canon, idx);
+                }
+            }
+        }
+
+        Ok(Self {
+            version_key,
+            entries,
+            active_indices,
+            exact_barcode_idx,
+            canonical_num_idx,
+            all_exact_barcode_idx,
+            all_canonical_num_idx,
+        })
+    }
+
+    fn resolve_exact(&self, q: &ParsedQuery, active_only: bool) -> Option<usize> {
+        if q.raw_trimmed.is_empty() {
+            return None;
+        }
+        let (exact_map, canon_map) = if active_only {
+            (&self.exact_barcode_idx, &self.canonical_num_idx)
+        } else {
+            (&self.all_exact_barcode_idx, &self.all_canonical_num_idx)
+        };
+        exact_map.get(&q.raw_trimmed).copied().or_else(|| {
+            q.canonical_num
+                .as_deref()
+                .and_then(|qn| canon_map.get(qn).copied().flatten())
+        })
+    }
+}
+
+fn with_search_cache<R>(
+    state: &AppState,
+    conn: &Connection,
+    f: impl FnOnce(&CatalogSearchCache) -> Result<R, String>,
+) -> Result<R, String> {
+    let key = cache_version_key(conn)?;
+    let mut guard = state
+        .search_cache
+        .lock()
+        .map_err(|_| "Search cache mutex poisoned".to_string())?;
+    let needs_rebuild = match guard.as_ref() {
+        Some(cache) => cache.version_key != key,
+        None => true,
+    };
+    if needs_rebuild {
+        *guard = Some(CatalogSearchCache::build(conn)?);
+    }
+    f(guard.as_ref().expect("search cache initialized"))
+}
+
+fn dto_from_cached(
+    entry: &CachedProduct,
+    stock_qty: i64,
+    apartados_qty: i64,
+    reserved_un_deducted_qty: i64,
+    stock_known: bool,
+) -> ProductStockDto {
+    let available_qty = stock_qty.saturating_sub(reserved_un_deducted_qty).max(0);
+    ProductStockDto {
+        id: entry.id.clone(),
+        sku: entry.sku.clone(),
+        barcode: entry.barcode.clone(),
+        name: entry.name.clone(),
+        category: entry.category.clone(),
+        size: entry.size.clone(),
+        color: entry.color.clone(),
+        price_cents: entry.price_cents,
+        cost_cents: entry.cost_cents,
+        active: entry.active,
+        stock_qty,
+        apartados_qty,
+        reserved_un_deducted_qty,
+        available_qty,
+        stock_known,
+        label_text: entry.label_text.clone(),
+    }
+}
+
+fn hydrate_product_stocks(
+    conn: &Connection,
+    store_id: &str,
+    entries: &[&CachedProduct],
+    allow_stock: bool,
+) -> Result<Vec<ProductStockDto>, String> {
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !allow_stock || store_id.is_empty() {
+        return Ok(entries
+            .iter()
+            .map(|e| dto_from_cached(e, 0, 0, 0, false))
+            .collect());
+    }
+
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut ids: Vec<&str> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if seen.insert(entry.id.as_str()) {
+            ids.push(entry.id.as_str());
+        }
+    }
+
+    let mut stock_map: HashMap<String, i64> = HashMap::with_capacity(ids.len());
+    let mut holds_map: HashMap<String, (i64, i64)> = HashMap::new();
+
+    if ids.len() <= 64 {
+        let placeholders: String = (0..ids.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let stock_sql = format!(
+            "SELECT product_id, quantity
+             FROM store_inventory
+             WHERE store_id = ?1 AND product_id IN ({placeholders})"
+        );
+        let mut stock_params = Vec::with_capacity(ids.len() + 1);
+        stock_params.push(Value::from(store_id.to_string()));
+        for &id in &ids {
+            stock_params.push(Value::from(id.to_string()));
+        }
+        let mut stock_stmt = conn.prepare(&stock_sql).map_err(|e| e.to_string())?;
+        let stock_rows = stock_stmt
+            .query_map(params_from_iter(stock_params), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in stock_rows {
+            let (pid, qty) = row.map_err(|e| e.to_string())?;
+            stock_map.insert(pid, qty);
+        }
+
+        let holds_sql = format!(
+            "SELECT li.product_id,
+                    SUM(li.quantity),
+                    SUM(CASE WHEN l.stock_already_deducted = 0 THEN li.quantity ELSE 0 END)
+             FROM layaway_items li
+             JOIN layaways l ON l.id = li.layaway_id
+             WHERE l.store_id = ?1 AND l.status = 'open' AND li.product_id IN ({placeholders})
+             GROUP BY li.product_id"
+        );
+        let mut holds_params = Vec::with_capacity(ids.len() + 1);
+        holds_params.push(Value::from(store_id.to_string()));
+        for &id in &ids {
+            holds_params.push(Value::from(id.to_string()));
+        }
+        let mut holds_stmt = conn.prepare(&holds_sql).map_err(|e| e.to_string())?;
+        let holds_rows = holds_stmt
+            .query_map(params_from_iter(holds_params), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in holds_rows {
+            let (pid, apartados, reserved) = row.map_err(|e| e.to_string())?;
+            holds_map.insert(pid, (apartados, reserved));
+        }
+    } else {
+        let mut stock_stmt = conn
+            .prepare(
+                "SELECT product_id, quantity
+                 FROM store_inventory
+                 WHERE store_id = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let stock_rows = stock_stmt
+            .query_map(params![store_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in stock_rows {
+            let (pid, qty) = row.map_err(|e| e.to_string())?;
+            if seen.contains(pid.as_str()) {
+                stock_map.insert(pid, qty);
+            }
+        }
+
+        let mut holds_stmt = conn
+            .prepare(
+                "SELECT li.product_id,
+                        SUM(li.quantity),
+                        SUM(CASE WHEN l.stock_already_deducted = 0 THEN li.quantity ELSE 0 END)
+                 FROM layaway_items li
+                 JOIN layaways l ON l.id = li.layaway_id
+                 WHERE l.store_id = ?1 AND l.status = 'open'
+                 GROUP BY li.product_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let holds_rows = holds_stmt
+            .query_map(params![store_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in holds_rows {
+            let (pid, apartados, reserved) = row.map_err(|e| e.to_string())?;
+            if seen.contains(pid.as_str()) {
+                holds_map.insert(pid, (apartados, reserved));
+            }
+        }
+    }
+
+    Ok(entries
+        .iter()
+        .map(|e| {
+            let (stock_qty, stock_known) = match stock_map.get(e.id.as_str()) {
+                Some(&qty) => (qty, true),
+                None => (0, false),
+            };
+            let (apartados_qty, reserved_un_deducted_qty) = holds_map
+                .get(e.id.as_str())
+                .copied()
+                .unwrap_or((0, 0));
+            dto_from_cached(e, stock_qty, apartados_qty, reserved_un_deducted_qty, stock_known)
+        })
+        .collect())
+}
+
+fn score_and_sort_indices(
+    cache: &CatalogSearchCache,
+    q: &ParsedQuery,
+    mode: SearchMode,
+    active_only: bool,
+    exact_idx: Option<usize>,
+) -> Vec<(MatchScore, usize)> {
+    let mut scored: Vec<(MatchScore, usize)> = Vec::new();
+    if active_only {
+        for &idx in &cache.active_indices {
+            let entry = &cache.entries[idx];
+            if let Some(score) = score_doc(&entry.doc, q, mode, exact_idx == Some(idx)) {
+                scored.push((score, idx));
+            }
+        }
+    } else {
+        for (idx, entry) in cache.entries.iter().enumerate() {
+            if let Some(score) = score_doc(&entry.doc, q, mode, exact_idx == Some(idx)) {
+                scored.push((score, idx));
+            }
+        }
+    }
+    scored.sort_by(|a, b| {
+        let ea = &cache.entries[a.1];
+        let eb = &cache.entries[b.1];
+        a.0.cmp(&b.0)
+            .then_with(|| ea.doc.norm_name.cmp(&eb.doc.norm_name))
+            .then_with(|| ea.name.cmp(&eb.name))
+            .then_with(|| ea.barcode.cmp(&eb.barcode))
+    });
+    scored
+}
+
+fn query_product_stock_from_cache(
+    conn: &Connection,
+    cache: &CatalogSearchCache,
+    store_id: &str,
+    query: &str,
+    limit: i64,
+    active_only: bool,
+) -> Result<Vec<ProductStockDto>, String> {
+    let lim = limit.max(0) as usize;
+    if lim == 0 {
+        return Ok(Vec::new());
+    }
+    let q = ParsedQuery::parse(query);
+    if q.norm_query.is_empty() {
+        let selected: Vec<&CachedProduct> = if active_only {
+            cache
+                .active_indices
+                .iter()
+                .take(lim)
+                .map(|&idx| &cache.entries[idx])
+                .collect()
+        } else {
+            cache.entries.iter().take(lim).collect()
+        };
+        return hydrate_product_stocks(conn, store_id, &selected, true);
+    }
+
+    let exact_idx = cache.resolve_exact(&q, active_only);
+    let scored = score_and_sort_indices(cache, &q, SearchMode::InventoryQuery, active_only, exact_idx);
+    let selected: Vec<&CachedProduct> = scored
+        .into_iter()
+        .take(lim)
+        .map(|(_, idx)| &cache.entries[idx])
+        .collect();
+    hydrate_product_stocks(conn, store_id, &selected, true)
+}
+
+pub fn query_product_stock_from_state(
+    state: &AppState,
+    store_id: &str,
+    query: &str,
+    limit: i64,
+    active_only: bool,
+) -> Result<Vec<ProductStockDto>, String> {
+    let conn = state.conn()?;
+    with_search_cache(state, &conn, |cache| {
+        query_product_stock_from_cache(&conn, cache, store_id, query, limit, active_only)
+    })
+}
+
 pub fn query_product_stock(
     conn: &Connection,
     store_id: &str,
@@ -258,50 +732,8 @@ pub fn query_product_stock(
     limit: i64,
     active_only: bool,
 ) -> Result<Vec<ProductStockDto>, String> {
-    let trimmed = query.trim();
-    let like = format!("%{}%", trimmed.to_lowercase());
-    let stripped_like = strip_leading_zeros_if_numeric(trimmed).map(|s| format!("%{s}%"));
-    let active_clause = if active_only {
-        "AND p.is_active = 1"
-    } else {
-        ""
-    };
-    let filter_clause = if trimmed.is_empty() {
-        ""
-    } else if stripped_like.is_some() {
-        "AND (COALESCE(p.sku, '') LIKE ?2 OR p.barcode LIKE ?2 OR p.barcode LIKE ?4 OR p.name LIKE ?2 OR COALESCE(d.name, '') LIKE ?2 OR LOWER(COALESCE(p.size, '')) LIKE ?2 OR LOWER(COALESCE(p.color, '')) LIKE ?2)"
-    } else {
-        "AND (COALESCE(p.sku, '') LIKE ?2 OR p.barcode LIKE ?2 OR p.name LIKE ?2 OR COALESCE(d.name, '') LIKE ?2 OR LOWER(COALESCE(p.size, '')) LIKE ?2 OR LOWER(COALESCE(p.color, '')) LIKE ?2)"
-    };
-
-    let sql = format!(
-        "{PRODUCT_STOCK_SELECT}
-         WHERE 1 = 1
-           {active_clause}
-           {filter_clause}
-         ORDER BY p.name ASC
-         LIMIT ?3"
-    );
-
-    let mut query_params = vec![
-        Value::from(store_id.to_string()),
-        Value::from(like),
-        Value::from(limit),
-    ];
-    if let Some(slike) = stripped_like {
-        query_params.push(Value::from(slike));
-    }
-
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params_from_iter(query_params), map_product_stock_row)
-        .map_err(|e| e.to_string())?;
-
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row.map_err(|e| e.to_string())?);
-    }
-    Ok(out)
+    let cache = CatalogSearchCache::build(conn)?;
+    query_product_stock_from_cache(conn, &cache, store_id, query, limit, active_only)
 }
 
 pub fn get_single_product_stock(
@@ -436,10 +868,12 @@ pub fn search_products_headless(
     query: String,
     limit: Option<i64>,
 ) -> Result<Vec<ProductStockDto>, String> {
-    let conn = state.conn()?;
-    let store_id = active_store_id(&conn)?;
+    let store_id = {
+        let conn = state.conn()?;
+        active_store_id(&conn)?
+    };
     let lim = limit.unwrap_or(50).clamp(1, 500);
-    query_product_stock(&conn, &store_id, &query, lim, true)
+    query_product_stock_from_state(state, &store_id, &query, lim, true)
 }
 
 pub fn complete_products_with_stock_scope(
@@ -450,9 +884,12 @@ pub fn complete_products_with_stock_scope(
     allow_stock: bool,
 ) -> Result<ProductCompletionResultDto, String> {
     let mode = mode.trim();
-    if !matches!(mode, "sale_search" | "barcode_or_name" | "description") {
-        return Err(format!("Modo de búsqueda inválido: {mode}"));
-    }
+    let search_mode = match mode {
+        "sale_search" => SearchMode::SaleSearch,
+        "barcode_or_name" => SearchMode::BarcodeOrName,
+        "description" => SearchMode::Description,
+        _ => return Err(format!("Modo de búsqueda inválido: {mode}")),
+    };
 
     let conn = state.conn()?;
     // A catalog-only reader has no stock scope. Never join its rows to inventory.
@@ -462,146 +899,89 @@ pub fn complete_products_with_stock_scope(
         String::new()
     };
     let lim = limit.unwrap_or(25).clamp(1, 500) as usize;
-    let trimmed = query.trim();
-    let norm_query = normalize_text(trimmed);
-    let query_canonical_num = numeric_canonical_barcode(trimmed);
+    let q = ParsedQuery::parse(query);
 
-    let sql = format!(
-        "{PRODUCT_STOCK_SELECT}
-         WHERE p.is_active = 1
-         ORDER BY p.name ASC"
-    );
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let all_products: Vec<ProductStockDto> = stmt
-        .query_map(params![scope], map_product_stock_row)
-        .map_err(|e| e.to_string())?
-        .map(|row| {
-            let mut p = row.map_err(|e| e.to_string())?;
-            if !allow_stock {
-                p.stock_qty = 0;
-                p.stock_known = false;
-                p.apartados_qty = 0;
-                p.reserved_un_deducted_qty = 0;
-                p.available_qty = 0;
-            }
-            Ok(p)
-        })
-        .collect::<Result<Vec<_>, String>>()?;
-
-    let exact_barcode_match = if trimmed.is_empty() {
-        None
-    } else if let Some(exact) = all_products.iter().find(|p| p.barcode.trim() == trimmed) {
-        Some(exact.clone())
-    } else if let Some(q_num) = query_canonical_num {
-        let mut canonical_matches = all_products
-            .iter()
-            .filter(|p| numeric_canonical_barcode(p.barcode.trim()) == Some(q_num));
-        match (canonical_matches.next(), canonical_matches.next()) {
-            (Some(only), None) => Some(only.clone()),
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    let exact_barcode_id = exact_barcode_match.as_ref().map(|p| p.id.as_str());
-    let mut scored: Vec<(u8, ProductStockDto)> = Vec::new();
-    for p in all_products {
-        if norm_query.is_empty() {
-            scored.push((0, p));
-            continue;
-        }
-        let norm_barcode = normalize_text(&p.barcode);
-        let norm_sku = normalize_text(&p.sku);
-        let norm_name = normalize_text(&p.name);
-        let norm_cat = normalize_text(&p.category);
-        let norm_size = normalize_text(&p.size);
-        let norm_color = normalize_text(&p.color);
-
-        let is_exact_barcode =
-            p.barcode.trim() == trimmed || exact_barcode_id == Some(p.id.as_str());
-        let barcode_prefix = norm_barcode.starts_with(&norm_query)
-            || query_canonical_num.is_some_and(|qn| {
-                numeric_canonical_barcode(p.barcode.trim()).is_some_and(|bn| bn.starts_with(qn))
+    with_search_cache(state, &conn, |cache| {
+        if q.norm_query.is_empty() {
+            let total_matches = cache.active_indices.len();
+            let truncated = total_matches > lim;
+            let unique_product = total_matches == 1;
+            let selected: Vec<&CachedProduct> = cache
+                .active_indices
+                .iter()
+                .take(lim)
+                .map(|&idx| &cache.entries[idx])
+                .collect();
+            let items = hydrate_product_stocks(&conn, &scope, &selected, allow_stock)?;
+            return Ok(ProductCompletionResultDto {
+                items,
+                total_matches,
+                truncated,
+                exact_barcode_match: None,
+                common_prefix: None,
+                unique_product,
             });
-        let name_prefix = norm_name.starts_with(&norm_query);
-
-        let rank = if is_exact_barcode {
-            Some(0)
-        } else if mode != "description" && !norm_sku.is_empty() && norm_sku == norm_query {
-            Some(1)
-        } else if mode != "description" && barcode_prefix {
-            Some(2)
-        } else if name_prefix {
-            Some(3)
-        } else if matches_word_boundary(&norm_name, &norm_query)
-            || (mode != "description"
-                && (matches_word_boundary(&norm_barcode, &norm_query)
-                    || matches_word_boundary(&norm_sku, &norm_query)))
-            || (mode == "sale_search"
-                && (matches_word_boundary(&norm_cat, &norm_query)
-                    || matches_word_boundary(&norm_size, &norm_query)
-                    || matches_word_boundary(&norm_color, &norm_query)))
-        {
-            Some(4)
-        } else if norm_name.contains(&norm_query)
-            || (mode != "description"
-                && (norm_barcode.contains(&norm_query) || norm_sku.contains(&norm_query)))
-            || (mode == "sale_search"
-                && (norm_cat.contains(&norm_query)
-                    || norm_size.contains(&norm_query)
-                    || norm_color.contains(&norm_query)))
-        {
-            Some(5)
-        } else {
-            None
-        };
-
-        if let Some(r) = rank {
-            scored.push((r, p));
         }
-    }
 
-    scored.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| normalize_text(&a.1.name).cmp(&normalize_text(&b.1.name)))
-            .then_with(|| a.1.name.cmp(&b.1.name))
-            .then_with(|| a.1.barcode.cmp(&b.1.barcode))
-    });
+        let exact_idx = cache.resolve_exact(&q, true);
+        let scored = score_and_sort_indices(cache, &q, search_mode, true, exact_idx);
 
-    let common_prefix = if norm_query.is_empty() {
-        None
-    } else {
-        let barcode_candidates: Vec<String> = if mode != "description" {
+        // Compute the prefix across every match, including those beyond the display limit.
+        let entries = scored.iter().map(|&(_, idx)| &cache.entries[idx]);
+        let barcode_prefix = if mode == "description" {
+            None
+        } else {
+            let barcodes = entries.clone().flat_map(|entry| {
+                let doc = &entry.doc;
+                std::iter::once((entry.barcode.as_str(), doc.norm_barcode.as_str())).chain(
+                    doc.alias_barcodes
+                        .iter()
+                        .zip(&doc.norm_alias_barcodes)
+                        .map(|(alias, norm)| (alias.as_str(), norm.as_str())),
+                )
+            });
+            prefix_from_pairs(barcodes, &q.norm_query)
+        };
+        let common_prefix = barcode_prefix.or_else(|| {
+            let names = entries.map(|entry| (entry.name.as_str(), entry.doc.norm_name.as_str()));
+            prefix_from_pairs(names, &q.norm_query)
+        });
+
+        let total_matches = scored.len();
+        let truncated = total_matches > lim;
+        let unique_product = total_matches == 1;
+
+        let mut to_hydrate: Vec<&CachedProduct> = scored
+            .iter()
+            .take(lim)
+            .map(|&(_, idx)| &cache.entries[idx])
+            .collect();
+        let exact_in_top_pos = exact_idx.and_then(|ex| {
             scored
                 .iter()
-                .filter(|(_, p)| normalize_text(&p.barcode).starts_with(&norm_query))
-                .map(|(_, p)| p.barcode.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if !barcode_candidates.is_empty() {
-            compute_common_prefix(&barcode_candidates, &norm_query)
-        } else {
-            let name_candidates: Vec<String> =
-                scored.iter().map(|(_, p)| p.name.clone()).collect();
-            compute_common_prefix(&name_candidates, &norm_query)
+                .take(lim)
+                .position(|&(_, idx)| idx == ex)
+        });
+        let append_exact = exact_idx.is_some() && exact_in_top_pos.is_none();
+        if append_exact {
+            to_hydrate.push(&cache.entries[exact_idx.unwrap()]);
         }
-    };
 
-    let total_matches = scored.len();
-    let truncated = total_matches > lim;
-    let unique_product = total_matches == 1;
-    let items: Vec<ProductStockDto> = scored.into_iter().take(lim).map(|(_, p)| p).collect();
+        let mut hydrated = hydrate_product_stocks(&conn, &scope, &to_hydrate, allow_stock)?;
+        let exact_barcode_match = if append_exact {
+            hydrated.pop()
+        } else {
+            exact_in_top_pos.map(|pos| hydrated[pos].clone())
+        };
 
-    Ok(ProductCompletionResultDto {
-        items,
-        total_matches,
-        truncated,
-        exact_barcode_match,
-        common_prefix,
-        unique_product,
+        Ok(ProductCompletionResultDto {
+            items: hydrated,
+            total_matches,
+            truncated,
+            exact_barcode_match,
+            common_prefix,
+            unique_product,
+        })
     })
 }
 
@@ -614,7 +994,7 @@ pub fn complete_products_headless(
     complete_products_with_stock_scope(state, &query, &mode, limit, true)
 }
 
-fn load_canonical_field_values(conn: &Connection, field: &str) -> Result<Vec<String>, String> {
+fn load_canonical_field_values(conn: &Connection, field: &str) -> Result<BTreeMap<String, String>, String> {
     let sql = match field {
         "color" => {
             "SELECT TRIM(color) AS val, MAX(is_active) AS has_active, COUNT(*) AS cnt
@@ -646,16 +1026,15 @@ fn load_canonical_field_values(conn: &Connection, field: &str) -> Result<Vec<Str
         .query_map([], |r| r.get::<_, String>(0))
         .map_err(|e| e.to_string())?;
 
-    let mut seen = HashSet::new();
-    let mut values = Vec::new();
+    // SQL puts the preferred spelling first. Keep it in normalized key order.
+    let mut values = BTreeMap::new();
     for row in rows {
         let val = row.map_err(|e| e.to_string())?;
         let norm = normalize_text(&val);
-        if !norm.is_empty() && seen.insert(norm) {
-            values.push(val);
+        if !norm.is_empty() {
+            values.entry(norm).or_insert(val);
         }
     }
-    values.sort_by(|a, b| normalize_text(a).cmp(&normalize_text(b)).then_with(|| a.cmp(b)));
     Ok(values)
 }
 
@@ -670,44 +1049,34 @@ pub fn complete_catalog_field_headless(
     let lim = limit.unwrap_or(25).clamp(1, 500) as usize;
     let norm_query = normalize_text(&query);
 
-    let mut scored: Vec<(u8, String)> = Vec::new();
-    for val in values {
-        if norm_query.is_empty() {
-            scored.push((0, val));
-            continue;
-        }
-        let norm_val = normalize_text(&val);
-        let rank = if norm_val == norm_query {
-            Some(0)
-        } else if norm_val.starts_with(&norm_query) {
-            Some(1)
-        } else if matches_word_boundary(&norm_val, &norm_query) {
-            Some(2)
-        } else if norm_val.contains(&norm_query) {
-            Some(3)
+    let mut scored = Vec::new();
+    for (norm, val) in values {
+        let rank = if norm_query.is_empty() || norm == norm_query {
+            0
+        } else if norm.starts_with(&norm_query) {
+            1
+        } else if matches_word_boundary(&norm, &norm_query) {
+            2
+        } else if norm.contains(&norm_query) {
+            3
         } else {
-            None
+            continue;
         };
-        if let Some(r) = rank {
-            scored.push((r, val));
-        }
+        scored.push((rank, norm, val));
     }
-
-    scored.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| normalize_text(&a.1).cmp(&normalize_text(&b.1)))
-            .then_with(|| a.1.cmp(&b.1))
-    });
-
-    let all_candidates: Vec<String> = scored.iter().map(|(_, v)| v.clone()).collect();
+    // Stable sort preserves normalized order within each rank.
+    scored.sort_by_key(|entry| entry.0);
     let common_prefix = if norm_query.is_empty() {
         None
     } else {
-        compute_common_prefix(&all_candidates, &norm_query)
+        let pairs = scored
+            .iter()
+            .map(|(_, norm, val)| (val.as_str(), norm.as_str()));
+        prefix_from_pairs(pairs, &norm_query)
     };
     let total_matches = scored.len();
     let truncated = total_matches > lim;
-    let items: Vec<String> = scored.into_iter().take(lim).map(|(_, v)| v).collect();
+    let items = scored.into_iter().take(lim).map(|(_, _, v)| v).collect();
 
     Ok(FieldCompletionResultDto {
         items,
@@ -719,8 +1088,8 @@ pub fn complete_catalog_field_headless(
 
 pub fn get_catalog_parse_vocab_headless(state: &AppState) -> Result<CatalogParseVocabDto, String> {
     let conn = state.conn()?;
-    let colors = load_canonical_field_values(&conn, "color")?;
-    let sizes = load_canonical_field_values(&conn, "size")?;
+    let colors: Vec<_> = load_canonical_field_values(&conn, "color")?.into_values().collect();
+    let sizes: Vec<_> = load_canonical_field_values(&conn, "size")?.into_values().collect();
 
     let mut color_tokens: HashSet<String> = HashSet::new();
     for color in &colors {
@@ -742,13 +1111,10 @@ pub fn get_catalog_parse_vocab_headless(state: &AppState) -> Result<CatalogParse
         let (group_name, base_desc) = row.map_err(|e| e.to_string())?;
         for text in [group_name, base_desc] {
             let tokens = tokenize_alnum(&text);
-            let valid: Vec<String> = tokens
+            let valid = tokens
                 .into_iter()
-                .filter(|t| !is_excluded_model_token(t, &color_tokens))
-                .collect();
-            for tok in valid {
-                models_set.insert(tok);
-            }
+                .filter(|t| !is_excluded_model_token(t, &color_tokens));
+            models_set.extend(valid);
         }
     }
 
@@ -1206,16 +1572,18 @@ pub async fn search_products(
 ) -> Result<Vec<ProductStockDto>, String> {
     let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
     let _lock = crate::cashier::authorize(&state, nonce, "products_read").await?;
-    let conn = state.conn()?;
-    let account = crate::cashier::current(&conn)?.ok_or(DENIED)?.account;
     // A catalog-only reader has no stock scope. Never join its rows to inventory.
-    let scope = if account.allows("stock_local") {
-        active_store_id(&conn)?
-    } else {
-        String::new()
+    let scope = {
+        let conn = state.conn()?;
+        let account = crate::cashier::current(&conn)?.ok_or(DENIED)?.account;
+        if account.allows("stock_local") {
+            active_store_id(&conn)?
+        } else {
+            String::new()
+        }
     };
-    query_product_stock(
-        &conn,
+    query_product_stock_from_state(
+        &state,
         &scope,
         &query,
         limit.unwrap_or(50).clamp(1, 500),
@@ -1391,6 +1759,162 @@ pub fn print_product_label_headless(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductDeleteInfoDto {
+    pub last_transaction_at: Option<String>,
+    pub open_layaway_count: i64,
+}
+
+pub fn get_product_delete_info_headless(
+    state: &AppState,
+    product_id: String,
+) -> Result<ProductDeleteInfoDto, String> {
+    let conn = state.conn()?;
+    let pid = product_id.trim();
+    if pid.is_empty() {
+        return Err("product_id is required".to_string());
+    }
+    let last_transaction_at: Option<String> = conn
+        .query_row(
+            "SELECT MAX(ts) FROM (
+                SELECT st.sold_at AS ts
+                  FROM sales_ticket_items sti
+                  JOIN sales_tickets st ON st.id = sti.ticket_id
+                 WHERE sti.product_id = ?1
+                UNION ALL
+                SELECT COALESCE(l.closed_at, l.paid_at, l.opened_at) AS ts
+                  FROM layaway_items li
+                  JOIN layaways l ON l.id = li.layaway_id
+                 WHERE li.product_id = ?1
+                UNION ALL
+                SELECT lp.paid_at AS ts
+                  FROM layaway_items li
+                  JOIN layaway_payments lp ON lp.layaway_id = li.layaway_id
+                 WHERE li.product_id = ?1
+                UNION ALL
+                SELECT e.created_at AS ts
+                  FROM exchange_returned_items eri
+                  JOIN exchanges e ON e.id = eri.exchange_id
+                 WHERE eri.product_id = ?1
+                UNION ALL
+                SELECT im.created_at AS ts
+                  FROM inventory_movements im
+                 WHERE im.product_id = ?1
+            )",
+            params![pid],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let open_layaway_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT l.id)
+               FROM layaways l
+               JOIN layaway_items li ON li.layaway_id = l.id
+              WHERE li.product_id = ?1
+                AND l.status = 'open'",
+            params![pid],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(ProductDeleteInfoDto {
+        last_transaction_at,
+        open_layaway_count,
+    })
+}
+
+pub fn soft_delete_product_headless(
+    state: &AppState,
+    product_id: String,
+) -> Result<(), String> {
+    let pid = product_id.trim().to_string();
+    if pid.is_empty() {
+        return Err("product_id is required".to_string());
+    }
+    let mut conn = state.conn()?;
+    let store_id = active_store_id(&conn)?;
+    let now = Utc::now().to_rfc3339();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT is_active FROM products WHERE id = ?1",
+            params![pid],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if exists.is_none() {
+        return Err("Producto no encontrado.".to_string());
+    }
+    let open_layaway_count: i64 = tx
+        .query_row(
+            "SELECT COUNT(DISTINCT l.id)
+               FROM layaways l
+               JOIN layaway_items li ON li.layaway_id = l.id
+              WHERE li.product_id = ?1
+                AND l.status = 'open'",
+            params![pid],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if open_layaway_count > 0 {
+        return Err(format!(
+            "No se puede eliminar: el producto tiene {open_layaway_count} apartado(s) abierto(s)."
+        ));
+    }
+    tx.execute(
+        "UPDATE products SET is_active = 0, updated_at = ?1 WHERE id = ?2",
+        params![now, pid],
+    )
+    .map_err(|e| e.to_string())?;
+    let payload = serde_json::json!({
+        "id": pid,
+        "active": false,
+        "updatedAt": now,
+    });
+    enqueue_outbox(&tx, &store_id, "product", &pid, "upsert", &payload)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    drop(conn);
+    if let Ok(mut guard) = state.search_cache.lock() {
+        *guard = None;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_product_delete_info(
+    state: tauri::State<'_, AppState>,
+    product_id: String,
+    cashier_nonce: Option<String>,
+) -> Result<ProductDeleteInfoDto, String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "catalog").await?;
+    get_product_delete_info_headless(&state, product_id)
+}
+
+#[tauri::command]
+pub async fn soft_delete_product(
+    state: tauri::State<'_, AppState>,
+    product_id: String,
+    cashier_nonce: Option<String>,
+) -> Result<(), String> {
+    let nonce = cashier_nonce.as_deref().ok_or(DENIED)?;
+    let _lock = crate::cashier::authorize(&state, nonce, "catalog").await?;
+    let offline = {
+        let conn = state.conn()?;
+        conn.query_row("SELECT offline FROM current_actor", [], |r| {
+            r.get::<_, bool>(0)
+        })
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false)
+    };
+    if offline {
+        return Err("Se requiere conexión para eliminar productos.".to_string());
+    }
+    soft_delete_product_headless(&state, product_id)
+}
+
 #[tauri::command]
 pub async fn generate_product_barcode(
     state: tauri::State<'_, AppState>,
@@ -1416,6 +1940,20 @@ pub async fn print_product_label(
 
 #[cfg(test)]
 mod tests {
+    /// Run against disposable exports with POS_SAMPLE_DB and POS_SAMPLE_CODES.
+    #[test]
+    #[ignore = "requires an exported sample and a newline-delimited barcode file"]
+    fn audit_sample_scans() {
+        let db = std::env::var("POS_SAMPLE_DB").unwrap();
+        let codes = std::fs::read_to_string(std::env::var("POS_SAMPLE_CODES").unwrap()).unwrap();
+        let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let store: String = conn.query_row("SELECT store_id FROM store_inventory LIMIT 1", [], |row| row.get(0)).unwrap();
+        for code in codes.lines() {
+            let product = find_product_by_barcode(&conn, &store, code).unwrap();
+            println!("SCAN {code} {}", product.map(|p|p.barcode).unwrap_or_default());
+        }
+    }
+
     use super::*;
     use crate::db::{ProductUpsertInput, DEFAULT_STORE_ID};
     use tempfile::tempdir;
@@ -1438,22 +1976,6 @@ mod tests {
             },
         )
         .expect("upsert_product_headless")
-    }
-
-    #[test]
-    fn barcode_helpers_handle_numeric_and_alphanumeric_codes() {
-        assert_eq!(strip_leading_zeros_if_numeric("00350325"), Some("350325"));
-        assert_eq!(strip_leading_zeros_if_numeric("01000407"), Some("1000407"));
-        assert_eq!(strip_leading_zeros_if_numeric("10000405"), None);
-        assert_eq!(strip_leading_zeros_if_numeric("AM40338"), None);
-        assert_eq!(strip_leading_zeros_if_numeric("0000"), None);
-        assert_eq!(strip_leading_zeros_if_numeric(""), None);
-
-        assert_eq!(numeric_canonical_barcode("00350325"), Some("350325"));
-        assert_eq!(numeric_canonical_barcode("350325"), Some("350325"));
-        assert_eq!(numeric_canonical_barcode("10000405"), Some("10000405"));
-        assert_eq!(numeric_canonical_barcode("AM40338"), None);
-        assert_eq!(numeric_canonical_barcode("000"), None);
     }
 
     #[test]

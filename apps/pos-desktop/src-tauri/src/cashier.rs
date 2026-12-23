@@ -52,6 +52,7 @@ pub struct Status {
     pub(crate) offline: bool,
     pub(crate) expires_at: Option<DateTime<Utc>>,
     pub(crate) account: Option<Account>,
+    pub(crate) is_admin: bool,
     pub(crate) conflicts: i64,
     pub(crate) nonce: Option<String>,
 }
@@ -138,12 +139,14 @@ pub(crate) fn status(c: &Connection) -> Result<Status> {
             .map_err(err)?;
         let unchanged = !d.local() || bootstrap || local_list(c)?.iter().any(|a| *a == s.account);
         if id == d.id && unchanged && s.account.enabled && s.expires_at > Utc::now() {
+            let is_admin = s.account.is_admin();
             return Ok(Status {
                 setup_stage: crate::commands::setup::stage(c)?,
                 bootstrap,
                 offline,
                 expires_at: (!d.local()).then_some(s.expires_at),
                 account: Some(s.account),
+                is_admin,
                 conflicts,
                 nonce: Some(nonce),
             });
@@ -156,6 +159,7 @@ pub(crate) fn status(c: &Connection) -> Result<Status> {
         offline: false,
         expires_at: None,
         account: None,
+        is_admin: false,
         conflicts,
         nonce: None,
     })

@@ -1,0 +1,1094 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>POS Desktop UI/UX Fixes — Pre-Implementation Layout Preview</title>
+  <style>
+    :root {
+      --bg-app: #e7e5e4;
+      --bg-surface: #efeeec;
+      --bg-panel: #f5f5f4;
+      --bg-input: #fafaf9;
+      --bg-header: #292524;
+      --bg-header-sub: #44403c;
+      --bg-header-border: #1c1917;
+      --text-primary: #1c1917;
+      --text-muted: #57534e;
+      --text-on-dark: #fafaf9;
+      --text-on-dark-muted: #d6d3d1;
+      --border: #c7c2be;
+      --border-strong: #a8a29e;
+      --accent-blue: #1d4ed8;
+      --accent-blue-hover: #1e40af;
+      --accent-green: #15803d;
+      --accent-amber: #b45309;
+      --accent-red: #b91c1c;
+      --bg-row-selected: #dbe7fb;
+      --bg-warning: #f6ebd1;
+      --border-warning: #b45309;
+      --text-warning: #78350f;
+      --bg-success: #d9f0e1;
+      --border-success: #15803d;
+      --text-success: #14532d;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      font-size: 13px;
+      color: var(--text-primary);
+      background: #d6d3d1;
+      line-height: 1.4;
+    }
+
+    /* Preview Shell */
+    .preview-banner {
+      background: #1c1917;
+      color: var(--text-on-dark);
+      padding: 12px 20px;
+      border-bottom: 2px solid var(--accent-blue);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      position: sticky;
+      top: 0;
+      z-index: 50;
+    }
+    .preview-banner h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+    }
+    .preview-banner p {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--text-on-dark-muted);
+    }
+    .preview-nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .preview-nav a {
+      color: var(--text-on-dark);
+      text-decoration: none;
+      background: var(--bg-header-sub);
+      border: 1px solid #57534e;
+      border-radius: 3px;
+      padding: 4px 9px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .preview-nav a:hover {
+      background: var(--accent-blue);
+      border-color: var(--accent-blue);
+    }
+
+    .preview-container {
+      max-width: 1200px;
+      margin: 18px auto 48px;
+      padding: 0 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .section-card {
+      background: var(--bg-app);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      overflow: hidden;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+    }
+    .section-head {
+      background: #fff;
+      border-bottom: 1px solid var(--border);
+      padding: 10px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 14px;
+      color: var(--text-primary);
+    }
+    .section-tag {
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--bg-row-selected);
+      color: var(--accent-blue);
+      border: 1px solid #93c5fd;
+      border-radius: 999px;
+      padding: 2px 8px;
+    }
+    .section-notes {
+      background: #fafaf9;
+      border-bottom: 1px solid var(--border);
+      padding: 8px 14px;
+      font-size: 12px;
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+    .section-notes strong { color: var(--text-primary); }
+    .section-body {
+      padding: 12px;
+    }
+
+    /* Real POS App Styles (mirrored from apps/pos-desktop/src/styles.css) */
+    .pos-topbar {
+      background: var(--bg-header);
+      color: var(--text-on-dark);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 12px;
+      gap: 12px;
+      border-bottom: 1px solid var(--bg-header-border);
+    }
+    .pos-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 14px;
+    }
+    .role-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 3px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .role-badge.satellite {
+      background: #0369a1;
+      color: #fff;
+    }
+    .pos-status-strip {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--text-on-dark-muted);
+    }
+    .pos-nav {
+      background: var(--bg-header-sub);
+      border-bottom: 1px solid var(--bg-header-border);
+      padding: 4px 8px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-items: center;
+    }
+    .nav-btn {
+      background: transparent;
+      color: var(--text-on-dark);
+      border: 1px solid transparent;
+      border-radius: 3px;
+      padding: 5px 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .nav-btn:hover { background: rgba(255, 255, 255, 0.1); }
+    .nav-btn.active {
+      background: var(--accent-blue);
+      border-color: #1e40af;
+      color: #fff;
+    }
+    .nav-btn.cobrar {
+      margin-left: auto;
+      background: var(--accent-green);
+      color: #fff;
+    }
+    .kbd {
+      font-size: 11px;
+      opacity: 0.85;
+      margin-right: 4px;
+      font-family: Consolas, monospace;
+    }
+
+    .panel {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .panel-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .panel-title {
+      font-weight: 700;
+      font-size: 14px;
+      margin: 0;
+    }
+    .muted {
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      border-radius: 3px;
+      padding: 5px 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:hover { background: #e2e0dd; }
+    .btn-primary {
+      background: var(--accent-blue);
+      border-color: var(--accent-blue-hover);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--accent-blue-hover); }
+    .btn-danger-ghost {
+      background: transparent;
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+    .btn-dark {
+      background: var(--bg-header-sub);
+      border-color: #57534e;
+      color: var(--text-on-dark);
+      padding: 3px 8px;
+      font-size: 12px;
+    }
+
+    label.field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+      min-width: 0;
+    }
+    input[type="text"],
+    input[type="date"],
+    input[type="number"],
+    select {
+      background: var(--bg-input);
+      border: 1px solid var(--border-strong);
+      border-radius: 3px;
+      padding: 5px 8px;
+      font-size: 13px;
+      color: var(--text-primary);
+      font-family: inherit;
+    }
+    .focus-ring {
+      outline: 2px solid var(--accent-blue);
+      outline-offset: 1px;
+      border-color: var(--accent-blue) !important;
+      box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.18);
+    }
+
+    /* Table Styles — Fixed th.num Specificity (#1) */
+    .pos-table-wrap {
+      overflow: auto;
+      border: 1px solid var(--border);
+      background: var(--bg-panel);
+      border-radius: 3px;
+    }
+    table.pos-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-variant-numeric: tabular-nums;
+    }
+    table.pos-table th {
+      position: sticky;
+      top: 0;
+      background: var(--bg-surface);
+      text-align: left;
+      padding: 6px 8px;
+      font-size: 12px;
+      font-weight: 700;
+      border-bottom: 1px solid var(--border-strong);
+      white-space: nowrap;
+    }
+    table.pos-table td {
+      padding: 5px 8px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    /* FIX #1: explicit specificity for th.num and td.num */
+    table.pos-table th.num,
+    table.pos-table td.num,
+    .num {
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* FIX #1: Tight Existencias por Sucursal columns */
+    table.pos-table.store-stock-table th.col-role,
+    table.pos-table.store-stock-table td.col-role {
+      width: 110px;
+    }
+    table.pos-table.store-stock-table th.col-qty,
+    table.pos-table.store-stock-table td.col-qty {
+      width: 110px;
+    }
+    table.pos-table.store-stock-table th.col-adjust,
+    table.pos-table.store-stock-table td.col-adjust {
+      width: 180px;
+      text-align: right;
+    }
+    .adjust-cell {
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+    }
+    .adjust-cell input {
+      width: 72px;
+      text-align: right;
+      padding: 4px 6px;
+    }
+
+    /* Subtabs */
+    .subtabs-bar {
+      display: flex;
+      gap: 4px;
+      border-bottom: 1px solid var(--border-strong);
+      margin-bottom: 10px;
+    }
+    .subtab-btn {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-bottom: none;
+      border-radius: 4px 4px 0 0;
+      padding: 6px 12px;
+      font-weight: 600;
+      font-size: 12.5px;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+    .subtab-btn.active {
+      background: var(--bg-panel);
+      color: var(--accent-blue);
+      border-color: var(--border-strong);
+      position: relative;
+      top: 1px;
+    }
+
+    /* FIX #4: Compact Report Offline Notice (NO flex: 1 1 420px gap, NO Inventario CSV card) */
+    .report-offline-notice {
+      background: var(--bg-warning);
+      border: 1px solid var(--border-warning);
+      border-left: 4px solid var(--border-warning);
+      border-radius: 4px;
+      padding: 8px 12px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex: 0 0 auto;
+    }
+    .offline-cap-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #fef3c7;
+      border: 1px solid var(--border-warning);
+      color: var(--text-warning);
+    }
+
+    /* KPI Strip */
+    .kpi-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+      gap: 10px;
+    }
+    .kpi-card {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px 10px;
+    }
+    .kpi-label {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .kpi-value {
+      font-size: 18px;
+      font-weight: 700;
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* FIX #8: Inline Inventory Adjustment Row */
+    tr.inv-row-editing {
+      background: var(--bg-row-selected);
+    }
+    tr.inventory-inline-adjust-row > td {
+      background: #eef4ff;
+      border-bottom: 2px solid var(--accent-blue);
+      padding: 10px 12px;
+    }
+    .inline-adjust-form {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      gap: 10px;
+    }
+    .inline-adjust-meta {
+      flex: 1 1 180px;
+      min-width: 160px;
+    }
+    .inline-adjust-meta strong {
+      display: block;
+      font-size: 12.5px;
+      color: var(--accent-blue);
+    }
+    .inline-adjust-actions {
+      display: flex;
+      gap: 6px;
+      margin-left: auto;
+    }
+
+    /* FIX #9: Cleaned Conteo/Resumen Filter Grid */
+    .inventory-summary-filters {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 14em), 1fr));
+      gap: 0.75em;
+    }
+    .inventory-summary-filters select,
+    .inventory-summary-filters input {
+      width: 100%;
+      min-width: 0;
+    }
+
+    /* Focus-map pill row */
+    .focus-map {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .focus-chip {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent-blue);
+      border-radius: 3px;
+      padding: 6px 8px;
+      font-size: 12px;
+    }
+    .focus-chip code {
+      display: block;
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--accent-blue);
+    }
+
+    /* Catalog form preview (#6) */
+    .catalog-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    .catalog-money-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      background: var(--bg-success);
+      border: 1px dashed var(--border-success);
+      border-radius: 4px;
+      padding: 8px;
+    }
+
+    /* History preview (#7) */
+    .history-grid {
+      display: grid;
+      grid-template-columns: 1.2fr 1fr;
+      gap: 10px;
+    }
+    tr.selected {
+      background: var(--bg-row-selected);
+      font-weight: 600;
+    }
+    .history-list-wrap:focus {
+      outline: 2px solid var(--accent-blue);
+      outline-offset: 1px;
+    }
+
+    @media (max-width: 780px) {
+      .catalog-grid, .history-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="preview-banner">
+    <div>
+      <h1>POS Desktop UI/UX Fixes — Standalone Layout Preview</h1>
+      <p>Anchor: <code>specs/pos-desktop-ui-ux-fixes-gscv.md</code> · Interactive pre-implementation gate (no app code modified)</p>
+    </div>
+    <nav class="preview-nav">
+      <a href="#top-chrome">1. Top Chrome &amp; Focus</a>
+      <a href="#f3-stock">2. F3 Existencias &amp; Form</a>
+      <a href="#f4-reports">3. F4 Ventas/Reportes</a>
+      <a href="#f4-inline">4. F4 Ajuste Inline</a>
+      <a href="#f4-summary">5. F4 Conteo/Resumen</a>
+      <a href="#f7-history">6. F7 Historial Flechas</a>
+    </nav>
+  </header>
+
+  <main class="preview-container">
+
+    <!-- 1. Cleaned Top Chrome & Direct Tab Focus (#2, #3) -->
+    <section class="section-card" id="top-chrome">
+      <div class="section-head">
+        <h2>1. Cleaned Top Chrome &amp; Direct Primary-Control Focus</h2>
+        <span class="section-tag">Fixes #2 &amp; #3 · App.tsx + styles.css</span>
+      </div>
+      <div class="section-notes">
+        <span><strong>Removed:</strong> <code>Sin conexión · Solo local</code> pill, <code>Por enviar: N</code>, secondary offline cap text, <code>Local disponible / Requiere servidor</code> banner, and <code>.view-focus-bar</code> (heading + <code>Ir al control principal</code>).</span>
+        <span><strong>Behavior:</strong> Switching F1–F6 immediately focuses the primary actionable control (blue ring below).</span>
+      </div>
+      <div class="section-body" style="padding: 0;">
+        <div class="pos-topbar">
+          <div class="pos-brand">
+            <span>FerSal POS</span>
+            <span class="role-badge satellite">Sucursal · Blanco</span>
+          </div>
+          <div class="pos-status-strip">
+            <span>Cajero: <strong>María López</strong></span>
+            <button class="btn btn-dark" type="button">Cambiar cajero</button>
+          </div>
+        </div>
+        <div class="pos-nav" role="tablist" aria-label="Navegación principal">
+          <button class="nav-btn active" type="button"><span class="kbd">F1</span>Ventas</button>
+          <button class="nav-btn" type="button"><span class="kbd">F2</span>Clientes</button>
+          <button class="nav-btn" type="button"><span class="kbd">F3</span>Productos</button>
+          <button class="nav-btn" type="button"><span class="kbd">F4</span>Inventario</button>
+          <button class="nav-btn" type="button"><span class="kbd">F5</span>Corte</button>
+          <button class="nav-btn" type="button"><span class="kbd">F6</span>Configuración</button>
+          <button class="nav-btn" type="button"><span class="kbd">F7</span>Historial</button>
+          <button class="nav-btn cobrar" type="button"><span class="kbd">F12</span>Cobrar</button>
+        </div>
+        <div style="padding: 12px;">
+          <div class="panel">
+            <div class="row">
+              <label class="field" style="flex: 1 1 320px;">
+                <span>Escanear código de barras o buscar prenda (F1 — foco inmediato al entrar)</span>
+                <input type="text" class="focus-ring" value="" placeholder="Escanea código o escribe prenda, talla, color..." />
+              </label>
+            </div>
+            <div class="focus-map">
+              <div class="focus-chip"><strong>F1 Ventas</strong><code>#sales-barcode-input</code></div>
+              <div class="focus-chip"><strong>F2 Clientes</strong><code>#client-search-input</code></div>
+              <div class="focus-chip"><strong>F3 Productos</strong><code>#prod-barcode</code></div>
+              <div class="focus-chip"><strong>F4 Inventario</strong><code>#inv-scan-barcode</code></div>
+              <div class="focus-chip"><strong>F5 Corte</strong><code>Fecha del corte / #corte-counted</code></div>
+              <div class="focus-chip"><strong>F6 Config</strong><code>#cfg-text-scale</code></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. F3 Productos: Existencias por Sucursal Alignment & Unobstructed Price/Cost (#1, #6) -->
+    <section class="section-card" id="f3-stock">
+      <div class="section-head">
+        <h2>2. F3 Productos — Existencias por Sucursal Alignment &amp; Unobstructed Price/Cost</h2>
+        <span class="section-tag">Fixes #1 &amp; #6 · styles.css + CatalogView.tsx + useTabCompletion.ts</span>
+      </div>
+      <div class="section-notes">
+        <span><strong>Fix #1:</strong> <code>table.pos-table th.num</code> explicitly right-aligned; fixed column widths on <code>Rol</code>, <code>Existencia</code>, <code>Apartados</code>, and right-aligned <code>Ajuste</code>.</span>
+        <span><strong>Fix #6:</strong> Loading a product via Enter fills <code>Talla</code>/<code>Color</code> programmatically while unfocused, so suggestion popovers stay closed and never cover <code>Precio</code>/<code>Costo</code>.</span>
+      </div>
+      <div class="section-body" style="display: flex; flex-direction: column; gap: 12px;">
+        <div class="panel">
+          <div class="panel-header">
+            <h3 class="panel-title">Editar producto cargado con Enter (popovers de Talla/Color cerrados)</h3>
+            <span class="muted">SKU: 7501234500112 · Pantalón Gabardina</span>
+          </div>
+          <div class="catalog-grid">
+            <label class="field">
+              <span>Talla (programática — sin foco, popover suprimido)</span>
+              <input type="text" value="32" />
+            </label>
+            <label class="field">
+              <span>Color (programático — sin foco, popover suprimido)</span>
+              <input type="text" value="Azul Marino" />
+            </label>
+          </div>
+          <div class="catalog-money-row">
+            <label class="field">
+              <span>Precio público ($) — siempre visible y clickeable</span>
+              <input type="text" class="num" value="480.00" />
+            </label>
+            <label class="field">
+              <span>Costo ($) — siempre visible y clickeable</span>
+              <input type="text" class="num" value="265.00" />
+            </label>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h3 class="panel-title">Existencias por Sucursal</h3>
+            <span class="muted">Encabezados numéricos alineados a la derecha con sus cifras</span>
+          </div>
+          <div class="pos-table-wrap">
+            <table class="pos-table store-stock-table">
+              <thead>
+                <tr>
+                  <th>Sucursal</th>
+                  <th class="col-role">Rol</th>
+                  <th class="num col-qty">Existencia</th>
+                  <th class="num col-qty">Apartados</th>
+                  <th class="col-adjust">Ajuste</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Blanco</strong> (Sucursal actual)</td>
+                  <td class="col-role">Satélite</td>
+                  <td class="num col-qty">14</td>
+                  <td class="num col-qty">2</td>
+                  <td class="col-adjust">
+                    <div class="adjust-cell">
+                      <input type="text" value="+1" aria-label="Delta Blanco" />
+                      <button class="btn btn-primary" type="button">Ajustar</button>
+                    </div>
+                  </td>
+                </tr>
+                <tr>
+                  <td>Centro</td>
+                  <td class="col-role">Maestra</td>
+                  <td class="num col-qty">9</td>
+                  <td class="num col-qty">0</td>
+                  <td class="col-adjust">
+                    <div class="adjust-cell">
+                      <input type="text" value="0" aria-label="Delta Centro" />
+                      <button class="btn btn-primary" type="button">Ajustar</button>
+                    </div>
+                  </td>
+                </tr>
+                <tr>
+                  <td>Norte</td>
+                  <td class="col-role">Satélite</td>
+                  <td class="num col-qty">3</td>
+                  <td class="num col-qty">1</td>
+                  <td class="col-adjust">
+                    <div class="adjust-cell">
+                      <input type="text" value="0" aria-label="Delta Norte" />
+                      <button class="btn btn-primary" type="button">Ajustar</button>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. F4 Ventas / Reportes — Zero Vertical Gap & No Inventario CSV Card (#4) -->
+    <section class="section-card" id="f4-reports">
+      <div class="section-head">
+        <h2>3. F4 Ventas / Reportes — Compact Offline Notice &amp; Zero Vertical Gap</h2>
+        <span class="section-tag">Fix #4 · SalesReportPanel.tsx + styles.css</span>
+      </div>
+      <div class="section-notes">
+        <span><strong>Removed:</strong> Redundant <code>Inventario CSV / Ir a Conteo / Resumen</code> card and the broken <code>flex: 1 1 420px</code> rule that created ~420px of blank space above controls.</span>
+        <span><strong>Result:</strong> Compact single-bar offline notice sits tightly above <code>Ventas / Reportes</code> controls and KPI cards.</span>
+      </div>
+      <div class="section-body">
+        <div class="subtabs-bar">
+          <button class="subtab-btn" type="button">Existencias</button>
+          <button class="subtab-btn" type="button">Conteo / Resumen</button>
+          <button class="subtab-btn active" type="button">Ventas / Reportes</button>
+        </div>
+        <div class="panel">
+          <div class="report-offline-notice" data-testid="report-offline-capabilities">
+            <div>
+              <strong>Reportes consolidados / Ventas CSV:</strong>
+              <span class="muted"> Mostrando datos locales de esta sucursal; los consolidados multi-sucursal requieren conexión con Master.</span>
+            </div>
+            <span class="offline-cap-badge">Solo local</span>
+          </div>
+
+          <div class="panel-header">
+            <h3 class="panel-title">Ventas / Reportes</h3>
+            <div class="row">
+              <button class="btn" type="button">Vista completa</button>
+              <button class="btn" type="button">Actualizar</button>
+              <button class="btn btn-primary" type="button">Exportar CSV</button>
+            </div>
+          </div>
+
+          <div class="row">
+            <label class="field">
+              <span>Sucursal</span>
+              <select><option>Blanco (Local)</option><option>Todas las sucursales</option></select>
+            </label>
+            <label class="field">
+              <span>Periodo</span>
+              <div class="row" style="gap: 4px;">
+                <button class="btn btn-primary" type="button">Día</button>
+                <button class="btn" type="button">Semana</button>
+                <button class="btn" type="button">Mes</button>
+                <button class="btn" type="button">Año</button>
+              </div>
+            </label>
+            <label class="field">
+              <span>Fecha</span>
+              <input type="date" value="2026-12-22" />
+            </label>
+            <label class="field">
+              <span>Agrupar por</span>
+              <select><option>Producto / SKU</option><option>Categoría</option><option>Método de pago</option></select>
+            </label>
+          </div>
+
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <div class="kpi-label">Piezas netas vendidas</div>
+              <div class="kpi-value">42</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Venta neta</div>
+              <div class="kpi-value">$18,450.00</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Periodo y sucursal</div>
+              <div class="kpi-value" style="font-size: 14px; padding-top: 4px;">2026-12-22 · Blanco</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. F4 Inventario — Interactive Inline Row Adjustment (#8) -->
+    <section class="section-card" id="f4-inline">
+      <div class="section-head">
+        <h2>4. F4 Inventario — Inline Row "Ajustar" Expansion (Interactive Demo)</h2>
+        <span class="section-tag">Fix #8 · InventoryView.tsx + styles.css</span>
+      </div>
+      <div class="section-notes">
+        <span><strong>Try it:</strong> Click <code>Ajustar</code> on any row below to expand the inline editor directly beneath that row (auto-focuses <code>#inv-delta</code>). Press <code>Escape</code>, click <code>Cancelar</code>, or re-click <code>Ajustar</code> to collapse.</span>
+      </div>
+      <div class="section-body">
+        <div class="panel">
+          <div class="pos-table-wrap">
+            <table class="pos-table" id="demo-inv-table">
+              <thead>
+                <tr>
+                  <th>Código / SKU</th>
+                  <th>Prenda</th>
+                  <th>Talla / Color</th>
+                  <th class="num">Precio</th>
+                  <th class="num">Existencia y Apartados</th>
+                  <th class="num">Ajuste</th>
+                </tr>
+              </thead>
+              <tbody id="demo-inv-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. F4 Conteo / Resumen — Cleaned Selectable Filter Bar (#9) -->
+    <section class="section-card" id="f4-summary">
+      <div class="section-head">
+        <h2>5. F4 Conteo / Resumen — Selectable Estilo, Talla &amp; Categoría Filters</h2>
+        <span class="section-tag">Fix #9 · InventorySummaryPanel.tsx + inventory.rs + ipc.ts</span>
+      </div>
+      <div class="section-notes">
+        <span><strong>Removed:</strong> <code>Color tela</code> and <code>Color</code> input boxes.</span>
+        <span><strong>Added:</strong> Selectable dropdowns for <code>Estilo</code>, <code>Talla</code>, and <code>Categoría</code> backed by distinct local catalog values (independent of active filter narrowing), alongside <code>Buscar SKU, código o prenda</code>.</span>
+      </div>
+      <div class="section-body">
+        <div class="subtabs-bar">
+          <button class="subtab-btn" type="button">Existencias</button>
+          <button class="subtab-btn active" type="button">Conteo / Resumen</button>
+          <button class="subtab-btn" type="button">Ventas / Reportes</button>
+        </div>
+        <div class="panel">
+          <div class="inventory-summary-filters">
+            <label class="field">
+              <span>Sucursal</span>
+              <select>
+                <option value="">Blanco (Actual)</option>
+                <option value="all">Todas las sucursales</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Agrupar por</span>
+              <select>
+                <option>Estilo + Color + Talla</option>
+                <option>Estilo</option>
+                <option>Color</option>
+                <option>Detalle SKU</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Estilo</span>
+              <select>
+                <option value="">Todos los estilos</option>
+                <option>Blusa Manga Larga</option>
+                <option>Camisa Escolar</option>
+                <option>Pantalón Gabardina</option>
+                <option>Suéter Niño</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Talla</span>
+              <select>
+                <option value="">Todas las tallas</option>
+                <option>CH</option>
+                <option>M</option>
+                <option>G</option>
+                <option>30</option>
+                <option>32</option>
+                <option>34</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Categoría</span>
+              <select>
+                <option value="">Todas las categorías</option>
+                <option>Caballero &gt; Pantalones</option>
+                <option>Dama &gt; Blusas</option>
+                <option>Niños &gt; Uniformes</option>
+                <option>Accesorios</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Existencias</span>
+              <select>
+                <option>Todas</option>
+                <option>Con existencia (&gt; 0)</option>
+                <option>Sin existencia (0)</option>
+                <option>Existencia baja</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Buscar SKU, código o prenda</span>
+              <input type="text" placeholder="Ej. niño, peña, 750123..." />
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. F7 Historial Arrow Navigation (#7) -->
+    <section class="section-card" id="f7-history">
+      <div class="section-head">
+        <h2>6. F7 Historial — ArrowUp / ArrowDown Navigation (Interactive Demo)</h2>
+        <span class="section-tag">Fix #7 · HistoryView.tsx</span>
+      </div>
+      <div class="section-notes">
+        <span><strong>Try it:</strong> Click the sales table below and press <code>ArrowDown</code> / <code>ArrowUp</code> — selection moves cleanly and updates the right detail pane live. Focusing the date picker keeps native date editing intact.</span>
+      </div>
+      <div class="section-body">
+        <div class="panel">
+          <div class="panel-header">
+            <div class="row">
+              <strong class="panel-title">Historial de Ventas</strong>
+              <input type="date" value="2026-12-22" aria-label="Fecha del historial" />
+              <button class="btn" type="button">Actualizar</button>
+            </div>
+            <button class="btn" type="button">Cerrar (Esc)</button>
+          </div>
+          <div class="history-grid">
+            <div class="pos-table-wrap history-list-wrap" tabindex="0" id="demo-history-list" style="max-height: 220px;">
+              <table class="pos-table">
+                <thead>
+                  <tr>
+                    <th>Folio</th>
+                    <th>Hora</th>
+                    <th>Cajero</th>
+                    <th class="num">Total</th>
+                  </tr>
+                </thead>
+                <tbody id="demo-history-tbody"></tbody>
+              </table>
+            </div>
+            <div class="panel" id="demo-history-detail" style="background: #fff;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <script>
+    // Interactive demo for #8: Inline Inventario row adjustment
+    const invItems = [
+      { id: '1', sku: '7501234500112', name: 'Pantalón Gabardina Niño', meta: '32 / Azul Marino', price: '$480.00', stock: '14 (2 apt.)' },
+      { id: '2', sku: '7501234500280', name: 'Blusa Manga Larga Peña', meta: 'M / Blanco', price: '$320.00', stock: '7 (0 apt.)' },
+      { id: '3', sku: '7501234500399', name: 'Camisa Escolar', meta: '12 / Blanco', price: '$210.00', stock: '19 (1 apt.)' },
+    ];
+    let editingId = '2'; // pre-expanded on row 2 for immediate visual inspection
+
+    function renderInv() {
+      const tbody = document.getElementById('demo-inv-tbody');
+      tbody.innerHTML = '';
+      invItems.forEach((item) => {
+        const isEditing = editingId === item.id;
+        const tr = document.createElement('tr');
+        if (isEditing) tr.className = 'inv-row-editing';
+        tr.innerHTML = `
+          <td><code>${item.sku}</code></td>
+          <td>${item.name}</td>
+          <td>${item.meta}</td>
+          <td class="num">${item.price}</td>
+          <td class="num">${item.stock}</td>
+          <td class="num">
+            <button type="button" class="btn ${isEditing ? '' : 'btn-primary'}" aria-expanded="${isEditing}" data-toggle="${item.id}">
+              ${isEditing ? 'Cerrar' : 'Ajustar'}
+            </button>
+          </td>
+        `;
+        tbody.appendChild(tr);
+
+        if (isEditing) {
+          const editTr = document.createElement('tr');
+          editTr.className = 'inventory-inline-adjust-row';
+          editTr.innerHTML = `
+            <td colspan="6">
+              <form class="inline-adjust-form" id="demo-inline-form">
+                <div class="inline-adjust-meta">
+                  <strong>Ajustar existencia: ${item.name}</strong>
+                  <span class="muted">SKU ${item.sku} · Actual: ${item.stock}</span>
+                </div>
+                <label class="field" style="width: 110px;">
+                  <span>Delta (+/-)</span>
+                  <input id="demo-inv-delta" type="text" class="num focus-ring" value="1" />
+                </label>
+                <label class="field" style="flex: 1 1 220px;">
+                  <span>Motivo</span>
+                  <input id="demo-inv-reason" type="text" value="Ajuste de inventario" />
+                </label>
+                <div class="inline-adjust-actions">
+                  <button type="submit" class="btn btn-primary">Aplicar Ajuste</button>
+                  <button type="button" class="btn" id="demo-inv-cancel">Cancelar (Esc)</button>
+                </div>
+              </form>
+            </td>
+          `;
+          tbody.appendChild(editTr);
+
+          const form = editTr.querySelector('#demo-inline-form');
+          const deltaInput = editTr.querySelector('#demo-inv-delta');
+          editTr.querySelector('#demo-inv-cancel').addEventListener('click', () => {
+            editingId = null;
+            renderInv();
+          });
+          form.addEventListener('submit', (e) => {
+            e.preventDefault();
+            editingId = null;
+            renderInv();
+          });
+          form.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              editingId = null;
+              renderInv();
+            }
+          });
+          setTimeout(() => {
+            if (document.activeElement && document.activeElement.dataset && document.activeElement.dataset.toggle) {
+              deltaInput.focus();
+              deltaInput.select();
+            }
+          }, 0);
+        }
+      });
+
+      tbody.querySelectorAll('[data-toggle]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = btn.dataset.toggle;
+          editingId = editingId === id ? null : id;
+          renderInv();
+          if (editingId) {
+            const delta = document.getElementById('demo-inv-delta');
+            if (delta) { delta.focus(); delta.select(); }
+          }
+        });
+      });
+    }
+    renderInv();
+
+    // Interactive demo for #7: F7 History ArrowUp / ArrowDown
+    const demoSales = [
+      { id: 'T-1042', time: '10:14', cashier: 'María López', total: '$800.00', items: ['1x Pantalón Gabardina (32) — $480.00', '1x Blusa Manga Larga (M) — $320.00'] },
+      { id: 'T-1043', time: '11:05', cashier: 'María López', total: '$210.00', items: ['1x Camisa Escolar (12) — $210.00'] },
+      { id: 'T-1044', time: '12:41', cashier: 'José Peña', total: '$960.00', items: ['2x Pantalón Gabardina (32) — $960.00'] },
+      { id: 'T-1045', time: '14:22', cashier: 'José Peña', total: '$640.00', items: ['2x Blusa Manga Larga (M) — $640.00'] },
+    ];
+    let selectedHistoryIdx = 0;
+
+    function renderHistory() {
+      const tbody = document.getElementById('demo-history-tbody');
+      const detail = document.getElementById('demo-history-detail');
+      tbody.innerHTML = '';
+      demoSales.forEach((s, idx) => {
+        const tr = document.createElement('tr');
+        if (idx === selectedHistoryIdx) tr.className = 'selected';
+        tr.style.cursor = 'pointer';
+        tr.innerHTML = `<td>${s.id}</td><td>${s.time}</td><td>${s.cashier}</td><td class="num">${s.total}</td>`;
+        tr.addEventListener('click', () => {
+          selectedHistoryIdx = idx;
+          renderHistory();
+        });
+        tbody.appendChild(tr);
+      });
+      const sel = demoSales[selectedHistoryIdx];
+      detail.innerHTML = `
+        <div class="panel-header">
+          <h3 class="panel-title">Ticket ${sel.id}</h3>
+          <strong>${sel.total}</strong>
+        </div>
+        <div class="muted">Hora: ${sel.time} · Cajero: ${sel.cashier}</div>
+        <ul style="margin: 6px 0 0 18px; padding: 0;">
+          ${sel.items.map((it) => `<li>${it}</li>`).join('')}
+        </ul>
+      `;
+    }
+    document.getElementById('demo-history-list').addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        selectedHistoryIdx = Math.min(selectedHistoryIdx + 1, demoSales.length - 1);
+        renderHistory();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        selectedHistoryIdx = Math.max(selectedHistoryIdx - 1, 0);
+        renderHistory();
+      }
+    });
+    renderHistory();
+  </script>
+</body>
+</html>

@@ -10,6 +10,7 @@ import type {
   CorteSummaryDto,
   CreateSaleInput,
   CsvExportResultDto,
+  DiscountPinVerifyDto,
   ExchangePinVerifyDto,
   ExchangePreviewDto,
   ExchangePreviewInput,
@@ -26,6 +27,7 @@ import type {
   PrintLabelResultDto,
   ProductCompletionMode,
   ProductCompletionResultDto,
+  ProductDeleteInfo,
   ProductStockDto,
   ProductStoreStockDto,
   ProductUpsertInput,
@@ -35,6 +37,7 @@ import type {
   RestockQueueResponseDto,
   SaleDetailDto,
   SaleReceiptDto,
+  InventoryFilterOptionsDto,
   InventorySummaryDto,
   InventorySummaryQuery,
   SalesGroupBy,
@@ -166,6 +169,16 @@ export function quickAddZeroStock(args: {
   return invoke<ProductStockDto>('quick_add_zero_stock', args);
 }
 
+export function getProductDeleteInfo(
+  productId: string,
+): Promise<ProductDeleteInfo> {
+  return invoke<ProductDeleteInfo>('get_product_delete_info', { productId });
+}
+
+export function softDeleteProduct(productId: string): Promise<void> {
+  return invoke<void>('soft_delete_product', { productId });
+}
+
 // 3. Sales
 export function createSale(args: {
   input: CreateSaleInput;
@@ -194,6 +207,12 @@ export function reprintLastReceipt(): Promise<{
   return invoke<{ reprinted: boolean; ticketId: string | null }>(
     'reprint_last_receipt',
   );
+}
+
+export function verifyDiscountPin(
+  pin: string,
+): Promise<DiscountPinVerifyDto> {
+  return invoke<DiscountPinVerifyDto>('verify_discount_pin', { pin });
 }
 
 // 4. Exchanges (F9 Cambio)
@@ -289,8 +308,17 @@ export function cancelLayaway(args: {
 // 6. Corte de Caja
 export function getCorteSummary(args: {
   dateIso?: string | null;
+  storeId?: string | null;
 } = {}): Promise<CorteSummaryDto> {
   return invoke<CorteSummaryDto>('get_corte_summary', args);
+}
+
+export function recordNextShiftFloat(args: {
+  sourceCorteId: string;
+  sourceCorteDate: string;
+  openingCashCents: number;
+}): Promise<void> {
+  return invoke<void>('record_next_shift_float', args);
 }
 
 export function closeCorte(args: {
@@ -303,6 +331,10 @@ export function closeCorte(args: {
 }
 
 // 7. Reports & Restock Queue
+export function getInventoryFilterOptions(): Promise<InventoryFilterOptionsDto> {
+  return invoke<InventoryFilterOptionsDto>('get_inventory_filter_options');
+}
+
 export function getInventorySummary(query: InventorySummaryQuery) {
   return invoke<InventorySummaryDto>('get_inventory_summary', { query });
 }

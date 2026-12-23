@@ -96,6 +96,24 @@ fn sale_snapshot(conn: &rusqlite::Connection, id: &str) -> Result<serde_json::Va
         "SELECT payment_method,amount_cents,tendered_cents,change_cents,reference FROM sales_mixed_payments WHERE ticket_id=?1 ORDER BY id",
         id
     )?);
+    if data
+        .get("discount_cents")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        > 0
+    {
+        let auth_by = crate::cashier::current(conn)?
+            .filter(|s| s.account.is_admin())
+            .map(|s| s.account.username)
+            .or_else(|| {
+                get_setting(conn, "supervisor_name")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| "admin-pin".to_string());
+        data["discount_authorized_by"] = serde_json::json!(auth_by);
+    }
     Ok(data)
 }
 
@@ -108,7 +126,18 @@ pub(crate) fn snapshot_event(
 ) -> Result<pos_core::sync::protocol::SyncEvent, String> {
     use serde_json::json;
     let (kind, data) = match (entity, operation) {
-        ("sale", _) => ("sale_completed", sale_snapshot(conn, id)?),
+        ("sale", _) => {
+            let mut data = sale_snapshot(conn, id)?;
+            if let Some(auth_by) = payload
+                .get("discountAuthorizedBy")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                data["discount_authorized_by"] = json!(auth_by);
+            }
+            ("sale_completed", data)
+        }
         ("product", "price_update") => {
             let mut data = snapshot(
                 conn,
@@ -276,6 +305,45 @@ pub(crate) fn snapshot_event(
                 .unwrap_or(json!([]));
             data["replacement_sale"] = replacement.unwrap_or(serde_json::Value::Null);
             ("exchange_completed", data)
+        }
+        ("store_float", _) => {
+            let store_id_str = payload
+                .get("storeId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing storeId in store_float payload".to_string())?;
+            let source_corte_id_str = payload
+                .get("sourceCorteId")
+                .and_then(|v| v.as_str())
+                .unwrap_or(id);
+            let source_corte_date = payload
+                .get("sourceCorteDate")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing sourceCorteDate in store_float payload".to_string())?;
+            let opening_cash_cents = payload
+                .get("openingCashCents")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| "Missing openingCashCents in store_float payload".to_string())?;
+            let recorded_at = payload
+                .get("recordedAt")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing recordedAt in store_float payload".to_string())?;
+            let recorded_by = payload
+                .get("recordedBy")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(wire_id)
+                .transpose()?;
+            (
+                "next_shift_float_recorded",
+                json!({
+                    "store_id": wire_id(store_id_str)?,
+                    "source_corte_id": wire_id(source_corte_id_str)?,
+                    "source_corte_date": source_corte_date,
+                    "opening_cash_cents": opening_cash_cents,
+                    "recorded_at": recorded_at,
+                    "recorded_by": recorded_by,
+                }),
+            )
         }
         _ => {
             return Err(format!(
@@ -908,6 +976,47 @@ fn apply_typed_pull(
                     params![marker_key, layaway_wire, now],
                 )
                 .map_err(|e| e.to_string())?;
+            }
+        }
+        SyncEvent::NextShiftFloatRecorded(p) => {
+            if p.store_id.to_string() == active_store {
+                let incoming_ts = p.recorded_at;
+                let incoming_id = p.source_corte_id.to_string();
+                let should_apply = match get_setting(conn, "next_shift_opening_cash")? {
+                    None => true,
+                    Some(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                        Ok(existing) => {
+                            let existing_ts = existing
+                                .get("recordedAt")
+                                .and_then(|v| v.as_str())
+                                .and_then(|s| s.parse::<chrono::DateTime<Utc>>().ok());
+                            let existing_id = existing
+                                .get("sourceCorteId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            match existing_ts {
+                                Some(ts) => {
+                                    incoming_ts > ts
+                                        || (incoming_ts == ts
+                                            && incoming_id.as_str() >= existing_id)
+                                }
+                                None => true,
+                            }
+                        }
+                        Err(_) => true,
+                    },
+                };
+                if should_apply {
+                    let value = serde_json::json!({
+                        "storeId": p.store_id.to_string(),
+                        "sourceCorteId": incoming_id,
+                        "sourceCorteDate": p.source_corte_date,
+                        "openingCashCents": p.opening_cash_cents.0,
+                        "recordedAt": p.recorded_at.to_rfc3339(),
+                        "recordedBy": p.recorded_by.map(|id| id.to_string()),
+                    });
+                    set_setting(conn, "next_shift_opening_cash", &value.to_string())?;
+                }
             }
         }
         _ => {}

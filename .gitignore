@@ -1,6 +1,7 @@
 # Build outputs
 target/
 node_modules/
+.pnpm-store/
 dist/
 apps/pos-desktop/src-tauri/target/
 apps/pos-desktop/src-tauri/gen/
@@ -27,3 +28,11 @@ tmp/
 *.tmp
 *.bak
 .DS_Store
+
+# Linux offline POS sessions (private plans, labels, SQLite and WebKit state)
+/.linux-pos-test/
+*.[Ff][Dd][Bb]
+*.[Ff][Bb][Kk]
+/FerSal_Bases_de_Datos_3_Sucursales.zip
+/etiquetas.zip
+/codigos.zip

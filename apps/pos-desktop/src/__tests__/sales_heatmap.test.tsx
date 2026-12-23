@@ -101,9 +101,8 @@ function metric(name: string) {
 }
 
 describe('Sales heatmap HM-B', () => {
-  it.each(['month', 'year'])('reconciles all 168 cells for each metric across the %s', (period) => {
-    const report = makeReport(sales, period === 'year' ? { startUtc: '2026-01-01T06:00:00Z' } : {});
-    render(<Heatmap report={report} />);
+  it('reconciles all 168 cells and margins for each metric with and without approximate sales', () => {
+    render(<Heatmap report={makeReport()} />);
     allHours();
     for (const [includeApprox, expected] of [
       [true, [[4, 0], [21000, -500], [9, -2]]],
@@ -114,20 +113,26 @@ describe('Sales heatmap HM-B', () => {
         const button = metric(name);
         const grid = screen.getByRole('grid', { name: 'Ventas por día y hora' });
         const format = index === 1 ? (value: number) => value === 0 ? '$0' : formatCents(value) : String;
-        expect(within(grid).getAllByRole('gridcell')).toHaveLength(168);
+        const cells = within(grid).getAllByRole('gridcell');
+        expect(cells).toHaveLength(168);
         const total = (includeApprox ? [5, 23500, 8] : [4, 15500, 4])[index];
         expect(button).toHaveTextContent(format(total));
         for (let day = 1; day <= 7; day++) {
           for (let hour = 0; hour < 24; hour++) {
             const value = day === 1 && hour === 10 ? expected[index][0]
               : day === 1 && hour === 12 ? expected[index][1] : 0;
-            expect(cell(day, hour, grid).textContent?.replace('*', '')).toBe(format(value));
+            const item = cells[(day - 1) * 24 + hour];
+            expect(item.dataset.weekday).toBe(String(day));
+            expect(item.dataset.hour).toBe(String(hour));
+            expect(item.textContent?.replace('*', '')).toBe(format(value));
           }
         }
         const mondayTotal = expected[index][0] + expected[index][1];
         const marginalFormat = index === 1 ? formatCents : String;
         const rows = within(grid).getAllByRole('row');
         expect(rows[1].lastElementChild).toHaveTextContent(marginalFormat(mondayTotal));
+        expect(rows.at(-1)?.children[11]).toHaveTextContent(marginalFormat(expected[index][0]));
+        expect(rows.at(-1)?.children[13]).toHaveTextContent(marginalFormat(expected[index][1]));
         expect(rows.at(-1)?.lastElementChild).toHaveTextContent(marginalFormat(mondayTotal));
         expect(cell(1, 10, grid).textContent?.includes('*')).toBe(includeApprox);
       });

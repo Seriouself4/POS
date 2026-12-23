@@ -121,7 +121,7 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
   stores,
   onNotify,
   isOffline,
-  onOpenInventorySummary,
+  onOpenInventorySummary: _onOpenInventorySummary,
 }) => {
   const can = useCan();
   const multiStore = can('reports');
@@ -158,6 +158,7 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
         ? numericErrorMessage(yearParsed.reason, 'Año', '2000–2100')
         : null;
 
+  const [showHeatmap, setShowHeatmap] = useState(false);
   const [includeApprox, setIncludeApprox] = useState(true);
   const [metric, setMetric] = useState<'salesCount' | 'revenueCents' | 'unitsSold'>('salesCount');
   const [compactView, setCompactView] = useState(false);
@@ -279,34 +280,18 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
 
       {showOfflineCapabilities && (
         <div
-          className="offline-cap-grid"
+          className="report-offline-notice"
           data-testid="report-offline-capabilities"
         >
-          <div className="offline-cap-card">
-            <div className="offline-cap-head">
-              <strong>Inventario CSV</strong>
-              <span className="offline-cap-badge is-local">
-                Disponible local
-              </span>
-            </div>
-            {onOpenInventorySummary && (
-              <button
-                type="button"
-                className="btn"
-                onClick={onOpenInventorySummary}
-              >
-                Ir a Conteo / Resumen
-              </button>
-            )}
+          <div>
+            <strong>Reportes consolidados / Ventas CSV:</strong>{' '}
+            <span>
+              Mostrando datos locales de esta sucursal; los consolidados multi-sucursal requieren conexión con Master.
+            </span>
           </div>
-          <div className="offline-cap-card">
-            <div className="offline-cap-head">
-              <strong>Reportes consolidados / Ventas CSV</strong>
-              <span className={`offline-cap-badge ${consolidatedStatus.tone}`}>
-                {consolidatedStatus.label}
-              </span>
-            </div>
-          </div>
+          <span className={`offline-cap-badge ${consolidatedStatus.tone}`}>
+            {consolidatedStatus.label}
+          </span>
         </div>
       )}
 
@@ -497,14 +482,33 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
           </div>
         </div>
 
-        <SalesHeatmap
-          report={report}
-          includeApprox={includeApprox}
-          onIncludeApproxChange={setIncludeApprox}
-          metric={metric}
-          onMetricChange={setMetric}
-          compactMode={compactView}
-        />
+        <div className="row report-preview-header">
+          <h3>Vista previa para Excel (CSV)</h3>
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={showHeatmap}
+            aria-controls="sales-heatmap"
+            onClick={() => setShowHeatmap(open => !open)}
+          >
+            {showHeatmap ? 'Ocultar mapa de calor' : 'Mostrar mapa de calor'}
+          </button>
+        </div>
+        <div id="sales-heatmap" hidden={!showHeatmap}>
+          {showHeatmap && <SalesHeatmap
+            report={report}
+            includeApprox={includeApprox}
+            onIncludeApproxChange={setIncludeApprox}
+            metric={metric}
+            onMetricChange={setMetric}
+            compactMode={compactView}
+          />}
+        </div>
+        {!showHeatmap && !includeApprox && (
+          <p>Se excluyen los registros históricos con hora aproximada.{' '}
+            <button type="button" className="btn" onClick={() => setIncludeApprox(true)}>Incluir históricos</button>
+          </p>
+        )}
         <div className={compactView ? 'report-breakdown is-compact' : 'report-breakdown'}>
         {activeGroupBy === 'by_sale' ? <IndividualSales report={report} /> :
         <>
@@ -516,16 +520,16 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
                 {activeGroupBy === 'product_color' && (
                   <>
                     <th>Producto</th>
-                    <th>Categoría</th>
                     <th>Color</th>
+                    <th>Categoría</th>
                   </>
                 )}
                 {activeGroupBy === 'product_color_size' && (
                   <>
                     <th>Producto</th>
-                    <th>Categoría</th>
                     <th>Color</th>
                     <th>Talla</th>
+                    <th>Categoría</th>
                   </>
                 )}
                 {activeGroupBy === 'sku_detail' && (
@@ -533,9 +537,9 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
                     <th>Código</th>
                     <th>SKU</th>
                     <th>Producto</th>
-                    <th>Categoría</th>
                     <th>Color</th>
                     <th>Talla</th>
+                    <th>Categoría</th>
                   </>
                 )}
                 <th className="num">Piezas netas</th>
@@ -577,8 +581,8 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
                         <td style={{ fontWeight: 600 }}>
                           {row.productName || row.label}
                         </td>
-                        <td>{row.category || '-'}</td>
                         <td>{row.color || '-'}</td>
+                        <td>{row.category || '-'}</td>
                       </>
                     )}
                     {activeGroupBy === 'product_color_size' && (
@@ -586,9 +590,9 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
                         <td style={{ fontWeight: 600 }}>
                           {row.productName || row.label}
                         </td>
-                        <td>{row.category || '-'}</td>
                         <td>{row.color || '-'}</td>
                         <td>{row.size || '-'}</td>
+                        <td>{row.category || '-'}</td>
                       </>
                     )}
                     {activeGroupBy === 'sku_detail' && (
@@ -598,9 +602,9 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
                         <td style={{ fontWeight: 600 }}>
                           {row.productName || row.label}
                         </td>
-                        <td>{row.category || '-'}</td>
                         <td>{row.color || '-'}</td>
                         <td>{row.size || '-'}</td>
+                        <td>{row.category || '-'}</td>
                       </>
                     )}
                     <td className="num">{row.netQty}</td>

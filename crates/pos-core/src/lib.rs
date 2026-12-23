@@ -12,6 +12,7 @@ pub mod inventory_report;
 pub mod money;
 pub mod profile;
 pub mod reports;
+pub mod search;
 pub mod sync;
 
 pub use money::Money;

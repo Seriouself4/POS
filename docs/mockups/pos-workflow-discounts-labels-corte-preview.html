@@ -1,0 +1,1711 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>POS Workflow, Descuentos, Etiquetas y Corte — Pre-Implementation Layout Preview</title>
+  <style>
+    :root {
+      --bg-app: #e7e5e4;
+      --bg-surface: #efeeec;
+      --bg-panel: #f5f5f4;
+      --bg-input: #fafaf9;
+      --bg-header: #292524;
+      --bg-header-sub: #44403c;
+      --bg-header-border: #1c1917;
+      --text-on-dark: #fafaf9;
+      --text-on-dark-muted: #d6d3d1;
+      --text-primary: #1c1917;
+      --text-muted: #57534e;
+      --border: #c7c2be;
+      --border-strong: #a8a29e;
+      --accent-blue: #1d4ed8;
+      --accent-blue-hover: #1e40af;
+      --accent-green: #15803d;
+      --accent-green-hover: #166534;
+      --accent-amber: #b45309;
+      --accent-red: #b91c1c;
+      --accent-red-hover: #991b1b;
+      --nav-action-bg: #1e40af;
+      --nav-action-border: #60a5fa;
+      --bg-btn: #efeeec;
+      --bg-btn-hover: #dfdcd9;
+      --badge-master: #15803d;
+      --badge-satellite: #1d4ed8;
+      --bg-row-alt: #efeeec;
+      --bg-row-selected: #dbe7fb;
+      --bg-cant: #d9f0e1;
+      --text-cant: #14532d;
+      --bg-warning: #f6ebd1;
+      --border-warning: #b45309;
+      --text-warning: #78350f;
+      --bg-danger: #f5dcdc;
+      --border-danger: #b91c1c;
+      --text-danger: #7f1d1d;
+      --bg-success: #d9f0e1;
+      --border-success: #15803d;
+      --text-success: #14532d;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      font-size: 13px;
+      color: var(--text-primary);
+      background: var(--bg-app);
+      line-height: 1.4;
+    }
+
+    /* Preview Shell */
+    .preview-banner {
+      background: var(--bg-header-border);
+      color: var(--text-on-dark);
+      padding: 12px 20px;
+      border-bottom: 2px solid var(--accent-blue);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      position: sticky;
+      top: 0;
+      z-index: 50;
+    }
+    .preview-banner h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+    }
+    .preview-banner p {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: var(--text-on-dark-muted);
+    }
+    .preview-nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .preview-nav a {
+      color: var(--text-on-dark);
+      text-decoration: none;
+      background: var(--bg-header-sub);
+      border: 1px solid var(--text-muted);
+      border-radius: 3px;
+      padding: 4px 9px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .preview-nav a:hover {
+      background: var(--accent-blue);
+      border-color: var(--accent-blue);
+    }
+
+    .preview-container {
+      max-width: 1200px;
+      margin: 18px auto 48px;
+      padding: 0 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .section-card {
+      background: var(--bg-app);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      overflow: hidden;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+      scroll-margin-top: 72px;
+    }
+    .section-head {
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 14px;
+      color: var(--text-primary);
+    }
+    .section-tag {
+      font-size: 11px;
+      font-weight: 700;
+      background: var(--bg-row-selected);
+      color: var(--accent-blue-hover);
+      border: 1px solid var(--accent-blue);
+      border-radius: 999px;
+      padding: 2px 8px;
+    }
+    .section-notes {
+      background: var(--bg-input);
+      border-bottom: 1px solid var(--border);
+      padding: 8px 14px;
+      font-size: 12px;
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+    .section-notes strong { color: var(--text-primary); }
+    .section-body {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Real POS App Styles */
+    .pos-window {
+      border: 1px solid var(--border-strong);
+      border-radius: 5px;
+      overflow: hidden;
+      background: var(--bg-app);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+    }
+    .pos-topbar {
+      background: var(--bg-header);
+      color: var(--text-on-dark);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 12px;
+      gap: 12px;
+      border-bottom: 1px solid var(--bg-header-border);
+      flex-wrap: wrap;
+    }
+    .pos-brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 14px;
+    }
+    .role-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 3px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .role-badge.master { background: var(--badge-master); color: var(--text-on-dark); }
+    .role-badge.satellite { background: var(--badge-satellite); color: var(--text-on-dark); }
+    .role-badge.admin { background: var(--accent-amber); color: var(--text-on-dark); border: 1px solid var(--border-warning); }
+    .role-badge.cajero { background: var(--bg-header-sub); color: var(--text-on-dark); border: 1px solid var(--border-strong); }
+    .pos-status-strip {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--text-on-dark-muted);
+      flex-wrap: wrap;
+    }
+    .status-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent-green);
+      box-shadow: 0 0 0 1px var(--bg-success);
+      margin-right: 4px;
+    }
+
+    .pos-nav {
+      background: var(--bg-header-sub);
+      border-bottom: 2px solid var(--bg-header-border);
+      padding: 4px 8px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-items: center;
+    }
+    .nav-btn {
+      background: rgba(250, 250, 249, 0.08);
+      color: var(--text-on-dark);
+      border: 1px solid rgba(250, 250, 249, 0.25);
+      border-radius: 3px;
+      padding: 5px 9px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .nav-btn:hover { background: rgba(250, 250, 249, 0.18); }
+    .nav-btn.active {
+      background: var(--bg-panel);
+      border-color: var(--bg-panel);
+      color: var(--bg-header);
+    }
+    .kbd {
+      font-size: 10.5px;
+      opacity: 0.9;
+      margin-right: 4px;
+      font-family: Consolas, 'Courier New', monospace;
+      background: rgba(0, 0, 0, 0.22);
+      padding: 1px 4px;
+      border-radius: 2px;
+    }
+    .nav-btn.active .kbd {
+      background: rgba(28, 25, 23, 0.1);
+      color: inherit;
+    }
+    .btn .kbd {
+      background: rgba(28, 25, 23, 0.1);
+      color: inherit;
+    }
+    .btn-primary .kbd,
+    .btn-success .kbd,
+    .btn-danger .kbd {
+      background: rgba(250, 250, 249, 0.2);
+    }
+
+    .pos-content {
+      padding: 10px 12px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .panel {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .panel-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .panel-title {
+      font-weight: 700;
+      font-size: 14px;
+      margin: 0;
+      color: var(--bg-header);
+    }
+    .muted {
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .row-between {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    /* Buttons & Inputs */
+    .btn {
+      border: 1px solid var(--border-strong);
+      background: var(--bg-btn);
+      color: var(--text-primary);
+      border-radius: 3px;
+      padding: 5px 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+      font-family: inherit;
+    }
+    .btn:hover:not(:disabled) { background: var(--bg-btn-hover); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-sm { padding: 4px 8px; font-size: 12px; }
+    .btn-lg { padding: 8px 14px; font-size: 13.5px; }
+    .btn-primary {
+      background: var(--accent-blue);
+      border-color: var(--accent-blue-hover);
+      color: var(--text-on-dark);
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-blue-hover); }
+    .btn-success {
+      background: var(--accent-green);
+      border-color: var(--accent-green-hover);
+      color: var(--text-on-dark);
+    }
+    .btn-success:hover:not(:disabled) { background: var(--accent-green-hover); }
+    .btn-danger {
+      background: var(--accent-red);
+      border-color: var(--accent-red-hover);
+      color: var(--text-on-dark);
+    }
+    .btn-danger:hover:not(:disabled) { background: var(--accent-red-hover); }
+    .btn-danger-soft {
+      background: var(--bg-danger);
+      border-color: var(--border-danger);
+      color: var(--text-danger);
+    }
+    .btn-danger-soft:hover:not(:disabled) {
+      background: var(--accent-red);
+      border-color: var(--accent-red-hover);
+      color: var(--text-on-dark);
+    }
+    .btn-amber {
+      background: var(--bg-warning);
+      border-color: var(--border-warning);
+      color: var(--text-warning);
+    }
+    .btn-amber:hover:not(:disabled) {
+      background: var(--bg-btn-hover);
+      border-color: var(--border-warning);
+    }
+
+    .input, .select {
+      background: var(--bg-input);
+      border: 1px solid var(--border-strong);
+      border-radius: 3px;
+      padding: 5px 8px;
+      font-size: 13px;
+      color: var(--text-primary);
+      font-family: inherit;
+    }
+    .input:focus, .select:focus {
+      outline: 2px solid var(--accent-blue);
+      outline-offset: -1px;
+      border-color: var(--accent-blue);
+    }
+    .input-lg { padding: 7px 10px; font-size: 15px; font-weight: 700; }
+
+    /* Segmented Preview Toggle Controls */
+    .preview-toggle-bar {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 7px 10px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .toggle-group {
+      display: inline-flex;
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      overflow: hidden;
+      background: var(--bg-btn);
+    }
+    .toggle-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-primary);
+      padding: 5px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .toggle-btn + .toggle-btn { border-left: 1px solid var(--border); }
+    .toggle-btn:hover:not(.active) { background: var(--bg-btn-hover); }
+    .toggle-btn.active {
+      background: var(--accent-blue);
+      color: var(--text-on-dark);
+    }
+
+    /* Tables */
+    .table-wrap {
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      overflow-x: auto;
+      background: var(--bg-panel);
+    }
+    table.pos-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    table.pos-table th {
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-strong);
+      text-align: left;
+      padding: 7px 9px;
+      font-weight: 700;
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+    table.pos-table td {
+      padding: 7px 9px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    table.pos-table tbody tr:nth-child(even) {
+      background: var(--bg-row-alt);
+    }
+    table.pos-table tr.selected td {
+      background: var(--bg-row-selected);
+      font-weight: 600;
+    }
+    .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .mono { font-family: Consolas, 'Courier New', monospace; font-size: 12px; }
+
+    .discount-pill {
+      display: inline-block;
+      background: var(--bg-warning);
+      border: 1px solid var(--border-warning);
+      color: var(--text-warning);
+      border-radius: 3px;
+      padding: 1px 5px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .strike-price {
+      text-decoration: line-through;
+      color: var(--text-muted);
+      font-size: 11px;
+      margin-right: 4px;
+    }
+
+    /* Section A: Rebuilt Ventas Footer & Bottom Sheet-Style Tabs */
+    .ventas-toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px 10px;
+    }
+    .ventas-search-combo {
+      min-width: 240px;
+      flex: 1 1 240px;
+    }
+
+    .ventas-footer {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      padding: 10px 12px;
+      display: grid;
+      grid-template-columns: minmax(290px, 1fr) minmax(320px, auto);
+      gap: 16px;
+      align-items: end;
+    }
+    @media (max-width: 820px) {
+      .ventas-footer { grid-template-columns: 1fr; }
+    }
+    .footer-left-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .item-count-block {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+    }
+    .item-count-big {
+      font-size: 30px;
+      font-weight: 800;
+      color: var(--accent-blue);
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+    }
+    .item-count-copy {
+      display: flex;
+      flex-direction: column;
+    }
+    .item-count-copy strong {
+      font-size: 13px;
+      color: var(--text-primary);
+    }
+    .item-count-copy span {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .prev-ticket-grid {
+      display: inline-grid;
+      grid-template-columns: repeat(3, minmax(60px, auto));
+      gap: 4px 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 3px;
+      padding: 4px 8px;
+      width: fit-content;
+    }
+    .prev-metric {
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+      line-height: 1.2;
+    }
+    .prev-metric-label {
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+    .prev-metric-val {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--accent-blue);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .footer-right-group {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 10px;
+    }
+    .totals-summary {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 18px;
+      background: var(--bg-input);
+      border: 2px solid var(--bg-header);
+      border-radius: 4px;
+      padding: 9px 14px;
+      min-width: 270px;
+    }
+    .total-pay-label {
+      font-size: 12px;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+    .total-pay-amount {
+      font-size: 30px;
+      font-weight: 800;
+      color: var(--accent-blue);
+      line-height: 1.05;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Cart-Integrated Bottom-Edge Pending Ticket Sheet Tabs */
+    .cart-panel-group {
+      display: flex;
+      flex-direction: column;
+    }
+    .cart-panel-group .table-wrap {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-strong);
+      border-radius: 4px 4px 4px 0;
+      min-height: 185px;
+      position: relative;
+      z-index: 1;
+    }
+    .cart-tabs-bar {
+      display: flex;
+      align-items: flex-start;
+      flex-wrap: nowrap;
+      gap: 3px;
+      overflow-x: auto;
+      scrollbar-width: thin;
+      padding: 0 0 2px;
+      margin-top: -1px;
+      position: relative;
+      z-index: 2;
+    }
+    .ticket-tab {
+      border: 1px solid var(--border);
+      border-top: 1px solid var(--border-strong);
+      background: var(--bg-btn-hover);
+      color: var(--text-muted);
+      border-radius: 0 0 5px 5px;
+      padding: 4px 12px 5px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+      font-family: inherit;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .ticket-tab:hover {
+      background: var(--bg-surface);
+      color: var(--text-primary);
+    }
+    .ticket-tab.active {
+      background: var(--bg-panel);
+      border-top: none;
+      border-left: 1px solid var(--accent-blue);
+      border-right: 1px solid var(--accent-blue);
+      border-bottom: 2px solid var(--accent-blue);
+      color: var(--accent-blue);
+      font-weight: 700;
+      padding-top: 5px;
+      position: relative;
+      z-index: 3;
+    }
+    .ticket-tab .tab-count {
+      font-size: 11px;
+      font-weight: 700;
+      opacity: 0.85;
+    }
+
+    /* Modal Mockup Cards */
+    .modal-stage {
+      background: rgba(28, 25, 23, 0.12);
+      border: 1px dashed var(--border-strong);
+      border-radius: 5px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .modal-card {
+      background: var(--bg-panel);
+      border: 2px solid var(--bg-header);
+      border-radius: 5px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+      overflow: hidden;
+      width: 100%;
+    }
+    .modal-header {
+      background: var(--bg-header);
+      color: var(--text-on-dark);
+      padding: 9px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .modal-header.danger { background: var(--text-danger); }
+    .modal-header h3 { margin: 0; font-size: 14px; }
+    .modal-body {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .modal-footer {
+      background: var(--bg-surface);
+      border-top: 1px solid var(--border);
+      padding: 10px 14px;
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .delete-product-summary {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 9px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .delete-last-tx {
+      margin-top: 5px;
+      padding-top: 6px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12.5px;
+      color: var(--text-primary);
+    }
+
+    /* Alerts & Callouts */
+    .alert {
+      border-radius: 4px;
+      padding: 8px 11px;
+      font-size: 12.5px;
+      border: 1px solid;
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .alert-warning {
+      background: var(--bg-warning);
+      border-color: var(--border-warning);
+      color: var(--text-warning);
+    }
+    .alert-danger {
+      background: var(--bg-danger);
+      border-color: var(--border-danger);
+      color: var(--text-danger);
+    }
+    .alert-info {
+      background: var(--bg-row-selected);
+      border-color: var(--accent-blue);
+      color: var(--accent-blue-hover);
+    }
+    .alert-success {
+      background: var(--bg-success);
+      border-color: var(--border-success);
+      color: var(--text-success);
+    }
+
+    /* Grid Helpers */
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      align-items: start;
+    }
+    @media (max-width: 860px) {
+      .two-col { grid-template-columns: 1fr; }
+    }
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 560px) {
+      .form-grid { grid-template-columns: 1fr; }
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .field.full { grid-column: 1 / -1; }
+    .field label {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    /* KPI Cards (Corte) */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 900px) {
+      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .kpi-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .kpi-card.highlight {
+      border-color: var(--accent-blue);
+      background: var(--bg-row-selected);
+    }
+    .kpi-card.float-card {
+      border-color: var(--border-warning);
+      background: var(--bg-warning);
+    }
+    .kpi-label {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.02em;
+    }
+    .kpi-value {
+      font-size: 21px;
+      font-weight: 800;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+    .kpi-card.highlight .kpi-value { color: var(--accent-blue-hover); }
+    .kpi-card.float-card .kpi-value { color: var(--text-warning); }
+    .kpi-sub {
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .calc-box {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12.5px;
+    }
+    .calc-line {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .calc-line.total {
+      border-top: 1px solid var(--border-strong);
+      padding-top: 5px;
+      margin-top: 2px;
+      font-weight: 800;
+      font-size: 14px;
+      color: var(--accent-blue);
+    }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="preview-banner">
+    <div>
+      <h1>POS Desktop — Flujo de Ventas, Descuentos F11, Soft-Delete F3 y Corte Multi-Sucursal</h1>
+      <p>Vista previa interactiva previa a implementación · Spec: <code>specs/pos-workflow-discounts-labels-corte-gscv.md</code></p>
+    </div>
+    <nav class="preview-nav" aria-label="Secciones de vista previa">
+      <a href="#ventas-footer">A. F1 Ventas + F11 Descuento</a>
+      <a href="#productos-delete">B. F3 Eliminar Prenda</a>
+      <a href="#corte-multistore">C. F5 Corte Multi-Sucursal</a>
+      <a href="#fondo-caja">D. Fondo de Caja + Cierre</a>
+    </nav>
+  </header>
+
+  <main class="preview-container">
+
+    <!-- ============================================================ -->
+    <!-- SECTION A: F1 VENTAS + REBUILT FOOTER + TABS + F11 DESCUENTO -->
+    <!-- ============================================================ -->
+    <section id="ventas-footer" class="section-card">
+      <div class="section-head">
+        <h2>A. F1 Ventas — Barra Consecutiva, Footer Reconstruido, Pestañas de Pendientes y Modal F11 Descuento</h2>
+        <span class="section-tag">#ventas-footer</span>
+      </div>
+      <div class="section-notes">
+        <span><strong>Barra superior consecutiva:</strong> Solo F1 Venta a F7 Historial (F8 Pendiente en footer; F9 Cambio, F10 Reimprimir, F11 Descuento y F12 Cobrar en Ventas).</span>
+        <span><strong>Pestañas integradas al carrito:</strong> Tickets pendientes tipo hoja en el borde inferior de la tabla de prendas escaneadas.</span>
+        <span><strong>Interactivo:</strong> Haz clic en las pestañas del carrito, edita <code>$</code> o <code>%</code> en F11 Descuento y alterna Admin/Cajero.</span>
+      </div>
+
+      <div class="section-body">
+        <div class="pos-window">
+          <div class="pos-topbar">
+            <div class="pos-brand">
+              <span>FerSal POS</span>
+              <span class="role-badge master">SUCURSAL BLANCO · MASTER</span>
+              <span class="role-badge cajero">CAJERO: MARÍA G.</span>
+            </div>
+            <div class="pos-status-strip">
+              <span><span class="status-dot"></span>En línea · Tailscale OK</span>
+              <span>Turno: 22/12/2026</span>
+            </div>
+          </div>
+
+          <div class="pos-nav" role="navigation" aria-label="Navegación principal POS">
+            <button type="button" class="nav-btn active"><span class="kbd">F1</span>Venta</button>
+            <button type="button" class="nav-btn"><span class="kbd">F2</span>Clientes</button>
+            <button type="button" class="nav-btn"><span class="kbd">F3</span>Productos</button>
+            <button type="button" class="nav-btn"><span class="kbd">F4</span>Inventario</button>
+            <button type="button" class="nav-btn"><span class="kbd">F5</span>Corte</button>
+            <button type="button" class="nav-btn"><span class="kbd">F6</span>Configuración</button>
+            <button type="button" class="nav-btn"><span class="kbd">F7</span>Historial</button>
+          </div>
+
+          <div class="pos-content">
+            <!-- Ventas Top Toolbar -->
+            <div class="ventas-toolbar">
+              <div class="row" style="flex: 1 1 540px;">
+                <input
+                  type="text"
+                  class="input ventas-search-combo"
+                  value=""
+                  placeholder="Escanear código de barras o buscar prenda por nombre..."
+                  aria-label="Buscar prenda"
+                />
+                <button type="button" class="btn btn-primary btn-sm">Buscar / Agregar</button>
+                <button type="button" class="btn btn-sm">Agregar prenda</button>
+                <button type="button" class="btn btn-sm">+1 prenda</button>
+                <button type="button" class="btn btn-sm"><span class="kbd">DEL</span>Quitar</button>
+              </div>
+              <div class="row">
+                <button type="button" class="btn btn-amber btn-sm" id="btnFocusDiscount">
+                  <span class="kbd">F11</span>Descuento
+                </button>
+                <button type="button" class="btn btn-sm">
+                  <span class="kbd">F10</span>Reimprimir
+                </button>
+              </div>
+            </div>
+
+            <!-- Cart Table + Bottom-Edge Pending-Ticket Sheet Tab Bar -->
+            <div class="cart-panel-group">
+              <div class="table-wrap">
+                <table class="pos-table" aria-label="Carrito de venta actual">
+                  <thead>
+                    <tr>
+                      <th>Código</th>
+                      <th>Prenda</th>
+                      <th>Talla / Color</th>
+                      <th class="num">Cant.</th>
+                      <th class="num">Precio Unit.</th>
+                      <th class="num">Descuento</th>
+                      <th class="num">Importe</th>
+                    </tr>
+                  </thead>
+                  <tbody id="ventasCartBody">
+                    <!-- Populated by script for active ticket tab -->
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="cart-tabs-bar" role="tablist" aria-label="Tickets en espera">
+                <button type="button" class="ticket-tab active" role="tab" aria-selected="true" data-ticket="1">
+                  Ticket #1 <span class="tab-count">(3)</span>
+                </button>
+                <button type="button" class="ticket-tab" role="tab" aria-selected="false" data-ticket="2">
+                  Ticket #2 <span class="tab-count">(1)</span>
+                </button>
+                <button type="button" class="ticket-tab" role="tab" aria-selected="false" data-ticket="3">
+                  Ticket #3 <span class="tab-count">(2)</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Rebuilt Ventas Footer -->
+            <div class="ventas-footer">
+              <!-- Bottom-Left Stack -->
+              <div class="footer-left-stack">
+                <div class="item-count-block">
+                  <span class="item-count-big" id="footerItemCount">3</span>
+                  <div class="item-count-copy">
+                    <strong>Productos en la venta actual.</strong>
+                    <span>Total de artículos</span>
+                  </div>
+                </div>
+
+                <div class="row">
+                  <button type="button" class="btn btn-sm">Cambiar</button>
+                  <button type="button" class="btn btn-sm"><kbd class="kbd">F8</kbd>Pendiente</button>
+                  <button type="button" class="btn btn-sm btn-danger-soft">Eliminar</button>
+                </div>
+
+                <div class="prev-ticket-grid" aria-label="Último ticket cobrado">
+                  <div class="prev-metric">
+                    <span class="prev-metric-label">Total:</span>
+                    <span class="prev-metric-val">$840.00</span>
+                  </div>
+                  <div class="prev-metric">
+                    <span class="prev-metric-label">Pagó Con:</span>
+                    <span class="prev-metric-val">$1,000.00</span>
+                  </div>
+                  <div class="prev-metric">
+                    <span class="prev-metric-label">Cambio:</span>
+                    <span class="prev-metric-val">$160.00</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Bottom-Right Group -->
+              <div class="footer-right-group">
+                <div class="totals-summary">
+                  <span class="total-pay-label">TOTAL A PAGAR</span>
+                  <span class="total-pay-amount" id="footerTotalVal">$940.00</span>
+                </div>
+
+                <div class="row">
+                  <button type="button" class="btn btn-lg"><span class="kbd">F9</span>Cambio</button>
+                  <button type="button" class="btn btn-lg"><span class="kbd">F7</span>Historial</button>
+                  <button type="button" class="btn btn-success btn-lg"><span class="kbd">F12</span>Cobrar</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- F11 Descuento Modal Interactive Preview -->
+        <div class="modal-stage" id="discountModalStage">
+          <div class="preview-toggle-bar">
+            <div class="row">
+              <strong>Vista previa del modal <code>F11 Descuento</code></strong>
+              <span class="muted">Aplica sobre la línea seleccionada: <strong>Stone Vaquero 32</strong> (Cant. 1 · $540.00)</span>
+            </div>
+            <div class="row">
+              <span class="muted">Rol actual:</span>
+              <div class="toggle-group" role="group" aria-label="Rol para modal F11 Descuento">
+                <button type="button" class="toggle-btn active" id="discRoleAdmin">Admin (sin PIN)</button>
+                <button type="button" class="toggle-btn" id="discRoleCashier">Cajero (requiere PIN admin)</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="two-col">
+            <div class="modal-card">
+              <div class="modal-header">
+                <h3>Aplicar descuento — F11</h3>
+                <span class="role-badge admin" id="discRoleBadge">ADMIN</span>
+              </div>
+              <div class="modal-body">
+                <div class="row-between" style="background: var(--bg-surface); padding: 7px 10px; border-radius: 4px; border: 1px solid var(--border);">
+                  <div>
+                    <div style="font-weight: 700;">Stone Vaquero 32</div>
+                    <div class="muted mono">750100203201 · Cant. 1 × $540.00</div>
+                  </div>
+                  <div style="text-align: right;">
+                    <div class="muted">Subtotal línea</div>
+                    <strong>$540.00</strong>
+                  </div>
+                </div>
+
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="discPesosInput">Descuento ($)</label>
+                    <input
+                      id="discPesosInput"
+                      type="number"
+                      class="input input-lg"
+                      value="50.00"
+                      min="0"
+                      max="540"
+                      step="0.01"
+                    />
+                    <span class="muted">Rango: $0.00 a $540.00</span>
+                  </div>
+                  <div class="field">
+                    <label for="discPercentInput">Descuento (%)</label>
+                    <input
+                      id="discPercentInput"
+                      type="number"
+                      class="input input-lg"
+                      value="9.26"
+                      min="0"
+                      max="100"
+                      step="0.01"
+                    />
+                    <span class="muted">Rango: 0% a 100%</span>
+                  </div>
+                  <div class="field full">
+                    <label for="discReasonInput">Motivo (opcional)</label>
+                    <input
+                      id="discReasonInput"
+                      type="text"
+                      class="input"
+                      value="Cliente frecuente / promoción mostrador"
+                    />
+                  </div>
+                </div>
+
+                <!-- Cashier-only Admin PIN field -->
+                <div class="field hidden" id="discPinField">
+                  <label for="discPinInput">PIN de administrador <span style="color: var(--accent-red);">*</span></label>
+                  <input
+                    id="discPinInput"
+                    type="password"
+                    class="input"
+                    value="1234"
+                    placeholder="Ingresa PIN de administrador para autorizar"
+                  />
+                  <span class="muted">Verificado contra <code>cashiers</code> con rol administrador activo antes de aplicar el descuento.</span>
+                </div>
+
+                <div class="calc-box">
+                  <div class="calc-line total" style="border-top: none; padding-top: 0; margin-top: 0;">
+                    <span>Nuevo importe</span>
+                    <span class="num" id="discCalcFinal">$490.00</span>
+                  </div>
+                </div>
+              </div>
+              <div class="modal-footer">
+                <button type="button" class="btn" id="discClearBtn">Quitar descuento</button>
+                <button type="button" class="btn">Cancelar (Esc)</button>
+                <button type="button" class="btn btn-primary" id="discSubmitBtn">Aplicar descuento</button>
+              </div>
+            </div>
+
+            <div class="panel">
+              <h3 class="panel-title">Reglas de autorización y cálculo enlazado</h3>
+              <ul style="margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px;">
+                <li><strong>Admin:</strong> aplica directamente sin pedir PIN (<code>admin_pin</code> omitido).</li>
+                <li><strong>Cajero (no admin):</strong> exige <code>PIN de administrador</code>; si falta o es inválido, bloquea el descuento con error inline.</li>
+                <li><strong>Campos enlazados:</strong> editar <code>Descuento ($)</code> actualiza automáticamente <code>Descuento (%)</code> (acotado a <code>[0, subtotal]</code>); editar <code>%</code> actualiza <code>$</code> (acotado a <code>[0, 100]</code> con redondeo half-up a centavos).</li>
+                <li><strong>Prueba rápida:</strong> escribe <code>10</code> en <code>Descuento (%)</code> o <code>999</code> en <code>Descuento ($)</code> para ver el enlace y acotado en vivo.</li>
+              </ul>
+              <div class="alert alert-info" id="discClampNotice" style="margin-top: 4px;">
+                <span>ℹ️</span>
+                <span id="discClampNoticeText">Valor dentro de rango: nuevo importe <strong>$490.00</strong> sobre $540.00.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SECTION B: F3 PRODUCTOS SOFT-DELETE PLACEMENT & CONFIRMATION -->
+    <!-- ============================================================ -->
+    <section id="productos-delete" class="section-card">
+      <div class="section-head">
+        <h2>B. F3 Productos — Botón de Eliminación Lógica (Soft-Delete) y Diálogo de Confirmación</h2>
+        <span class="section-tag">#productos-delete</span>
+      </div>
+      <div class="section-notes">
+        <span><strong>Ubicación exacta:</strong> Misma fila horizontal (<code>justify-content: space-between</code>) con <em>Actualizar Prenda</em> a la izquierda y <em>Eliminar</em> rojo a la derecha.</span>
+        <span><strong>Confirmación explícita:</strong> Muestra el nombre exacto de la prenda en el título y botón de confirmación.</span>
+        <span><strong>Bloqueo de apartados:</strong> Rechaza con mensaje claro si existen apartados abiertos.</span>
+      </div>
+
+      <div class="section-body">
+        <div class="two-col">
+          <!-- Left: Edit Product Card -->
+          <div class="panel">
+            <div class="panel-header">
+              <h3 class="panel-title">Actualizar Prenda / Modificar producto</h3>
+              <span class="section-tag">F3 Productos</span>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label for="prodBarcode">Código de barras</label>
+                <input id="prodBarcode" type="text" class="input mono" value="750100203201" />
+              </div>
+              <div class="field">
+                <label for="prodPrice">Precio venta ($ MXN)</label>
+                <input id="prodPrice" type="number" class="input" value="540.00" step="0.01" />
+              </div>
+              <div class="field full">
+                <label for="prodName">Nombre de la prenda</label>
+                <input id="prodName" type="text" class="input" value="Stone Vaquero 32" />
+              </div>
+              <div class="field full">
+                <label for="prodLabelText">Texto etiqueta térmica (<code>label_text</code>)</label>
+                <input id="prodLabelText" type="text" class="input" value="STONE VAQUERO 32" />
+                <span class="muted">Texto corto impreso en etiqueta 2×1" / 50×25 mm.</span>
+              </div>
+              <div class="field">
+                <label for="prodSize">Talla</label>
+                <input id="prodSize" type="text" class="input" value="32" />
+              </div>
+              <div class="field">
+                <label for="prodColor">Color / Estilo</label>
+                <input id="prodColor" type="text" class="input" value="Mezclilla Azul Stone" />
+              </div>
+              <div class="field full">
+                <label style="display: flex; align-items: center; gap: 7px; font-weight: 600; cursor: pointer;">
+                  <input type="checkbox" checked />
+                  Prenda activa para venta
+                </label>
+              </div>
+            </div>
+
+            <!-- Action Row: justify-content: space-between -->
+            <div class="row-between" style="padding-top: 8px; border-top: 1px solid var(--border); margin-top: 4px;">
+              <button type="button" class="btn btn-primary">Actualizar Prenda</button>
+              <button type="button" class="btn btn-danger">Eliminar</button>
+            </div>
+
+            <!-- Open-layaway rejection callout -->
+            <div class="alert alert-danger" role="alert">
+              <span>⛔</span>
+              <div>
+                <strong>Rechazo por apartados abiertos:</strong><br />
+                No se puede eliminar esta prenda porque tiene apartados abiertos.
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Confirmation Modal Preview -->
+          <div class="modal-stage">
+            <div class="muted" style="font-weight: 700;">Diálogo de confirmación al pulsar <code>Eliminar</code></div>
+            <div class="modal-card">
+              <div class="modal-header danger">
+                <h3>¿Eliminar Stone Vaquero 32?</h3>
+              </div>
+              <div class="modal-body">
+                <div class="delete-product-summary">
+                  <div style="font-weight: 700; font-size: 13.5px;">Stone Vaquero 32</div>
+                  <div class="muted mono">Código: 750100203201</div>
+                  <div class="delete-last-tx">
+                    <span class="muted">Última transacción:</span>
+                    <strong>18/12/2026</strong>
+                  </div>
+                </div>
+              </div>
+              <div class="modal-footer">
+                <button type="button" class="btn">Cancelar</button>
+                <button type="button" class="btn btn-danger">Eliminar Stone Vaquero 32</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SECTION C: F5 CORTE DE CAJA ADMIN MULTI-STORE VIEW           -->
+    <!-- ============================================================ -->
+    <section id="corte-multistore" class="section-card">
+      <div class="section-head">
+        <h2>C. F5 Corte de Caja — Vista Multi-Sucursal para Administrador (Local Editable vs Remota Solo Lectura)</h2>
+        <span class="section-tag">#corte-multistore</span>
+      </div>
+      <div class="section-notes">
+        <span><strong>Selector de sucursal:</strong> Visible para administradores junto a <em>Fecha del corte</em> y <em>Actualizar</em>.</span>
+        <span><strong>Fondo de caja inicial:</strong> Alimenta <em>Efectivo esperado en caja</em> sin alterar <em>Ventas del día</em> ni <em>Ingresos combinados</em>.</span>
+        <span><strong>Sucursal remota:</strong> Mantiene controles y KPIs limpios y simplemente oculta la tarjeta <em>Cerrar Corte del Día</em>.</span>
+      </div>
+
+      <div class="section-body">
+        <div class="preview-toggle-bar">
+          <span class="muted"><strong>Cambiar sucursal en vista previa</strong> (sincronizado con el selector del encabezado):</span>
+          <div class="toggle-group" role="group" aria-label="Modo de sucursal en Corte">
+            <button type="button" class="toggle-btn active" id="corteBtnLocal">Sucursal local (Blanco)</button>
+            <button type="button" class="toggle-btn" id="corteBtnRemote">Sucursal remota (Gómez)</button>
+          </div>
+        </div>
+
+        <div class="pos-window">
+          <div class="pos-topbar">
+            <div class="pos-brand">
+              <span>FerSal POS · F5 Corte de Caja</span>
+              <span class="role-badge admin">ADMIN: CARLOS R.</span>
+              <span class="role-badge master">EQUIPO LOCAL: BLANCO</span>
+            </div>
+            <div class="pos-status-strip">
+              <span><span class="status-dot"></span>Master sincronizado</span>
+            </div>
+          </div>
+
+          <div class="pos-content">
+            <!-- Corte Header Bar -->
+            <div class="panel">
+              <div class="row-between">
+                <div class="row">
+                  <div class="field">
+                    <label for="corteStoreSelect">Sucursal</label>
+                    <select id="corteStoreSelect" class="select" style="min-width: 220px;">
+                      <option value="local">Blanco (Local)</option>
+                      <option value="remote">Gómez</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="corteDateInput">Fecha del corte</label>
+                    <input id="corteDateInput" type="date" class="input" value="2026-12-22" />
+                  </div>
+                  <div class="field">
+                    <label>&nbsp;</label>
+                    <button type="button" class="btn btn-primary" id="corteRefreshBtn">Actualizar</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Corte KPIs -->
+            <div class="kpi-grid">
+              <div class="kpi-card float-card">
+                <span class="kpi-label">Fondo de caja inicial</span>
+                <span class="kpi-value" id="kpiFloatVal">$500.00</span>
+                <span class="kpi-sub">Efectivo base de apertura (no suma a ventas)</span>
+              </div>
+              <div class="kpi-card highlight">
+                <span class="kpi-label">Efectivo esperado en caja</span>
+                <span class="kpi-value" id="kpiExpectedCashVal">$4,620.00</span>
+                <span class="kpi-sub" id="kpiExpectedFormula">$500.00 fondo + $3,420.00 ventas efvo. + $700.00 abonos</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Ventas del día</span>
+                <span class="kpi-value" id="kpiSalesVal">$5,280.00</span>
+                <span class="kpi-sub" id="kpiSalesSub">Efvo. $3,420.00 · Tarjeta $1,860.00 (sin fondo)</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Ingresos combinados</span>
+                <span class="kpi-value" id="kpiCombinedVal">$5,980.00</span>
+                <span class="kpi-sub" id="kpiCombinedSub">Ventas $5,280.00 + Abonos $700.00 (sin fondo)</span>
+              </div>
+            </div>
+
+            <!-- Local Editable Close Corte Form (hidden in remote store mode) -->
+            <div class="panel" id="corteCloseCard">
+              <div class="panel-header">
+                <h3 class="panel-title">Cerrar Corte del Día — Sucursal Blanco</h3>
+                <span class="muted">Efectivo esperado: <strong>$4,620.00</strong></span>
+              </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="corteCountedInput">Efectivo contado en caja ($ MXN)</label>
+                  <input id="corteCountedInput" type="number" class="input input-lg" value="4620.00" step="0.01" />
+                </div>
+                <div class="field">
+                  <label for="corteNotesInput">Observaciones del cierre</label>
+                  <input id="corteNotesInput" type="text" class="input" value="Cuadre exacto turno completo" />
+                </div>
+              </div>
+              <div class="row-between">
+                <span class="muted">Diferencia calculada: <strong style="color: var(--accent-green);">$0.00 (Cuadrado)</strong></span>
+                <button type="button" class="btn btn-success btn-lg">Cerrar Corte del Día</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================================================ -->
+    <!-- SECTION D: POST-CLOSE FONDO DE CAJA MODAL & APP-CLOSE GUARD  -->
+    <!-- ============================================================ -->
+    <section id="fondo-caja" class="section-card">
+      <div class="section-head">
+        <h2>D. Modal Post-Cierre “Fondo de caja” y Guardia de Cierre de Aplicación</h2>
+        <span class="section-tag">#fondo-caja</span>
+      </div>
+      <div class="section-notes">
+        <span><strong>Disparador:</strong> Aparece inmediatamente después de confirmar <em>Cerrar Corte del Día</em> para registrar el fondo del día siguiente.</span>
+        <span><strong>Cajero (no admin):</strong> Obligatorio (acepta <code>$0.00</code>), sin botón de omitir; Tauri <code>onCloseRequested</code> impide cerrar la app hasta guardar.</span>
+        <span><strong>Administrador:</strong> Mismo modal con botón <em>Omitir por ahora</em>; cerrar la app nunca se bloquea.</span>
+      </div>
+
+      <div class="section-body">
+        <div class="two-col">
+          <!-- Cashier (Non-Admin) -->
+          <div class="modal-stage">
+            <div class="row-between">
+              <strong>Cajero (no administrador)</strong>
+              <span class="role-badge cajero">OBLIGATORIO · BLOQUEA CIERRE APP</span>
+            </div>
+
+            <div class="modal-card">
+              <div class="modal-header">
+                <h3>Fondo de caja</h3>
+                <span class="mono" style="font-size: 11px;">POST-CORTE · BLANCO</span>
+              </div>
+              <div class="modal-body">
+                <p style="margin: 0;">
+                  El corte de caja se cerró correctamente. Registra el efectivo que quedará como <strong>Fondo de caja</strong> para la próxima apertura (se permite <code>$0.00</code>).
+                </p>
+
+                <div class="field">
+                  <label for="cashierFloatInput">Fondo de caja para mañana ($ MXN)</label>
+                  <div class="row">
+                    <input
+                      id="cashierFloatInput"
+                      type="number"
+                      class="input input-lg"
+                      style="flex: 1;"
+                      value="500.00"
+                      min="0"
+                      step="1"
+                    />
+                    <button type="button" class="btn btn-sm" id="btnSetZeroFloat">Usar $0.00</button>
+                  </div>
+                  <span class="muted" id="cashierFloatStatus">Valor válido: se registrará $500.00 como fondo inicial del siguiente corte.</span>
+                </div>
+
+                <!-- Tauri onCloseRequested Guard Callout -->
+                <div class="alert alert-warning" role="alert">
+                  <span>⚠️</span>
+                  <div>
+                    <strong>Guardia de cierre de ventana (<code>onCloseRequested</code>):</strong><br />
+                    Debes registrar el Fondo de caja antes de cerrar la aplicación.
+                  </div>
+                </div>
+              </div>
+              <div class="modal-footer">
+                <button type="button" class="btn btn-primary btn-lg">Guardar fondo de caja</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Administrator -->
+          <div class="modal-stage">
+            <div class="row-between">
+              <strong>Administrador</strong>
+              <span class="role-badge admin">OPCIONAL · NUNCA BLOQUEA CIERRE</span>
+            </div>
+
+            <div class="modal-card">
+              <div class="modal-header">
+                <h3>Fondo de caja</h3>
+                <span class="mono" style="font-size: 11px;">POST-CORTE · ADMIN</span>
+              </div>
+              <div class="modal-body">
+                <p style="margin: 0;">
+                  El corte de caja se cerró correctamente. Puedes capturar el <strong>Fondo de caja</strong> para la próxima apertura o continuar y registrarlo más tarde.
+                </p>
+
+                <div class="field">
+                  <label for="adminFloatInput">Fondo de caja para mañana ($ MXN)</label>
+                  <input
+                    id="adminFloatInput"
+                    type="number"
+                    class="input input-lg"
+                    value="500.00"
+                    min="0"
+                    step="1"
+                  />
+                  <span class="muted">Se permite <code>$0.00</code> o cualquier monto mayor o igual a cero.</span>
+                </div>
+
+                <div class="alert alert-success">
+                  <span>✅</span>
+                  <div>
+                    <strong>Permiso de administrador:</strong><br />
+                    El cierre de la aplicación nunca se bloquea para cuentas con rol administrador y el modal incluye la opción explícita <em>Omitir por ahora</em>.
+                  </div>
+                </div>
+              </div>
+              <div class="modal-footer">
+                <button type="button" class="btn">Omitir por ahora</button>
+                <button type="button" class="btn btn-primary btn-lg">Guardar fondo de caja</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <script>
+    (function () {
+      const fmt = (n) => '$' + n.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+      // -----------------------------------------------------------
+      // Section A: Pending Ticket Tabs + Cart Renderer
+      // -----------------------------------------------------------
+      const tickets = {
+        '1': {
+          items: [
+            { code: '750100203201', name: 'Stone Vaquero 32', meta: 'Talla 32 · Azul Stone', qty: 1, unit: 540, discount: 50, selected: true },
+            { code: '750100301105', name: 'Camisa Vaquera Blanca M', meta: 'Talla M · Blanca', qty: 1, unit: 320, discount: 0, selected: false },
+            { code: '750100509912', name: 'Cinturón Piel Café 34', meta: 'Talla 34 · Café', qty: 1, unit: 130, discount: 0, selected: false }
+          ]
+        },
+        '2': {
+          items: [
+            { code: '750100408821', name: 'Bota Vaquera Piel Miel 27', meta: 'Talla 27 · Miel', qty: 1, unit: 1290, discount: 0, selected: true }
+          ]
+        },
+        '3': {
+          items: [
+            { code: '750100301105', name: 'Camisa Vaquera Blanca M', meta: 'Talla M · Blanca', qty: 2, unit: 320, discount: 40, selected: true }
+          ]
+        }
+      };
+
+      const cartBody = document.getElementById('ventasCartBody');
+      const footerItemCount = document.getElementById('footerItemCount');
+      const footerTotalVal = document.getElementById('footerTotalVal');
+      const tabButtons = document.querySelectorAll('.ticket-tab');
+
+      function renderTicket(ticketId) {
+        const data = tickets[ticketId] || tickets['1'];
+        let totalQty = 0;
+        let subtotal = 0;
+        let totalDiscount = 0;
+
+        cartBody.innerHTML = data.items.map((item) => {
+          const lineSub = item.qty * item.unit;
+          const lineFinal = Math.max(0, lineSub - item.discount);
+          totalQty += item.qty;
+          subtotal += lineSub;
+          totalDiscount += item.discount;
+
+          const discCell = item.discount > 0
+            ? `<span class="discount-pill">-${fmt(item.discount)}</span>`
+            : '<span class="muted">—</span>';
+
+          const finalCell = item.discount > 0
+            ? `<span class="strike-price">${fmt(lineSub)}</span><strong>${fmt(lineFinal)}</strong>`
+            : `<strong>${fmt(lineFinal)}</strong>`;
+
+          return `
+            <tr class="${item.selected ? 'selected' : ''}">
+              <td class="mono">${item.code}</td>
+              <td>${item.name}</td>
+              <td class="muted">${item.meta}</td>
+              <td class="num">${item.qty}</td>
+              <td class="num">${fmt(item.unit)}</td>
+              <td class="num">${discCell}</td>
+              <td class="num">${finalCell}</td>
+            </tr>
+          `;
+        }).join('');
+
+        footerItemCount.textContent = String(totalQty);
+        footerTotalVal.textContent = fmt(Math.max(0, subtotal - totalDiscount));
+
+        tabButtons.forEach((btn) => {
+          const id = btn.getAttribute('data-ticket');
+          const isActive = id === ticketId;
+          btn.classList.toggle('active', isActive);
+          btn.setAttribute('aria-selected', String(isActive));
+          const count = tickets[id].items.reduce((acc, it) => acc + it.qty, 0);
+          btn.innerHTML = `Ticket #${id} <span class="tab-count">(${count})</span>`;
+        });
+      }
+
+      tabButtons.forEach((btn) => {
+        btn.addEventListener('click', () => renderTicket(btn.getAttribute('data-ticket')));
+      });
+      renderTicket('1');
+
+      document.getElementById('btnFocusDiscount').addEventListener('click', () => {
+        document.getElementById('discountModalStage').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+
+      // -----------------------------------------------------------
+      // Section A: F11 Descuento Modal Linked $ / % Controls
+      // -----------------------------------------------------------
+      const LINE_SUBTOTAL = 540;
+      const LINE_SUBTOTAL_CENTAVOS = Math.round(LINE_SUBTOTAL * 100);
+
+      const discRoleAdmin = document.getElementById('discRoleAdmin');
+      const discRoleCashier = document.getElementById('discRoleCashier');
+      const discRoleBadge = document.getElementById('discRoleBadge');
+      const discPinField = document.getElementById('discPinField');
+      const discSubmitBtn = document.getElementById('discSubmitBtn');
+
+      const discPesosInput = document.getElementById('discPesosInput');
+      const discPercentInput = document.getElementById('discPercentInput');
+      const discClearBtn = document.getElementById('discClearBtn');
+      const discCalcFinal = document.getElementById('discCalcFinal');
+      const discClampNoticeText = document.getElementById('discClampNoticeText');
+
+      function setDiscRole(isAdmin) {
+        discRoleAdmin.classList.toggle('active', isAdmin);
+        discRoleCashier.classList.toggle('active', !isAdmin);
+        discPinField.classList.toggle('hidden', isAdmin);
+        discRoleBadge.textContent = isAdmin ? 'ADMIN' : 'CAJERO';
+        discRoleBadge.className = 'role-badge ' + (isAdmin ? 'admin' : 'cajero');
+        discSubmitBtn.textContent = isAdmin ? 'Aplicar descuento' : 'Autorizar y aplicar';
+      }
+
+      function renderDiscountOutput(discountCentavos, clamped) {
+        const finalCentavos = Math.max(0, LINE_SUBTOTAL_CENTAVOS - discountCentavos);
+        const finalPesos = finalCentavos / 100;
+        discCalcFinal.textContent = fmt(finalPesos);
+
+        if (clamped) {
+          discClampNoticeText.innerHTML = `Valor acotado automáticamente al rango permitido: nuevo importe <strong>${fmt(finalPesos)}</strong>.`;
+        } else {
+          discClampNoticeText.innerHTML = `Valor dentro de rango: nuevo importe <strong>${fmt(finalPesos)}</strong> sobre ${fmt(LINE_SUBTOTAL)}.`;
+        }
+      }
+
+      function syncFromPesos() {
+        const raw = Number(discPesosInput.value);
+        const safeRaw = Number.isFinite(raw) ? raw : 0;
+        const clamped = safeRaw < 0 || safeRaw > LINE_SUBTOTAL;
+        const clampedPesos = Math.min(LINE_SUBTOTAL, Math.max(0, safeRaw));
+        const discCentavos = Math.min(
+          LINE_SUBTOTAL_CENTAVOS,
+          Math.max(0, Math.floor(clampedPesos * 100 + 0.5 + 1e-9))
+        );
+        const pct = LINE_SUBTOTAL_CENTAVOS > 0
+          ? Math.round((discCentavos / LINE_SUBTOTAL_CENTAVOS) * 10000) / 100
+          : 0;
+        discPercentInput.value = pct.toFixed(2);
+        renderDiscountOutput(discCentavos, clamped);
+      }
+
+      function syncFromPercent() {
+        const raw = Number(discPercentInput.value);
+        const safeRaw = Number.isFinite(raw) ? raw : 0;
+        const clamped = safeRaw < 0 || safeRaw > 100;
+        const clampedPct = Math.min(100, Math.max(0, safeRaw));
+        // Half-up rounding to integer centavos
+        const discCentavos = Math.min(
+          LINE_SUBTOTAL_CENTAVOS,
+          Math.max(0, Math.floor((LINE_SUBTOTAL_CENTAVOS * clampedPct) / 100 + 0.5 + 1e-9))
+        );
+        discPesosInput.value = (discCentavos / 100).toFixed(2);
+        renderDiscountOutput(discCentavos, clamped);
+      }
+
+      discRoleAdmin.addEventListener('click', () => setDiscRole(true));
+      discRoleCashier.addEventListener('click', () => setDiscRole(false));
+      discPesosInput.addEventListener('input', syncFromPesos);
+      discPercentInput.addEventListener('input', syncFromPercent);
+      discClearBtn.addEventListener('click', () => {
+        discPesosInput.value = '0.00';
+        discPercentInput.value = '0.00';
+        renderDiscountOutput(0, false);
+      });
+      syncFromPesos();
+
+      // -----------------------------------------------------------
+      // Section C: F5 Corte Multi-Store Switcher
+      // -----------------------------------------------------------
+      const corteData = {
+        local: {
+          floatVal: '$500.00',
+          expectedCash: '$4,620.00',
+          expectedFormula: '$500.00 fondo + $3,420.00 ventas efvo. + $700.00 abonos',
+          salesVal: '$5,280.00',
+          salesSub: 'Efvo. $3,420.00 · Tarjeta $1,860.00 (sin fondo)',
+          combinedVal: '$5,980.00',
+          combinedSub: 'Ventas $5,280.00 + Abonos $700.00 (sin fondo)'
+        },
+        remote: {
+          floatVal: '$600.00',
+          expectedCash: '$3,940.00',
+          expectedFormula: '$600.00 fondo + $2,840.00 ventas efvo. + $500.00 abonos',
+          salesVal: '$4,190.00',
+          salesSub: 'Efvo. $2,840.00 · Tarjeta $1,350.00 (sin fondo)',
+          combinedVal: '$4,690.00',
+          combinedSub: 'Ventas $4,190.00 + Abonos $500.00 (sin fondo)'
+        }
+      };
+
+      const corteStoreSelect = document.getElementById('corteStoreSelect');
+      const corteBtnLocal = document.getElementById('corteBtnLocal');
+      const corteBtnRemote = document.getElementById('corteBtnRemote');
+      const corteCloseCard = document.getElementById('corteCloseCard');
+
+      function setCorteStore(mode) {
+        const isLocal = mode === 'local';
+        const d = corteData[mode];
+
+        corteStoreSelect.value = mode;
+        corteBtnLocal.classList.toggle('active', isLocal);
+        corteBtnRemote.classList.toggle('active', !isLocal);
+        corteCloseCard.classList.toggle('hidden', !isLocal);
+
+        document.getElementById('kpiFloatVal').textContent = d.floatVal;
+        document.getElementById('kpiExpectedCashVal').textContent = d.expectedCash;
+        document.getElementById('kpiExpectedFormula').textContent = d.expectedFormula;
+        document.getElementById('kpiSalesVal').textContent = d.salesVal;
+        document.getElementById('kpiSalesSub').textContent = d.salesSub;
+        document.getElementById('kpiCombinedVal').textContent = d.combinedVal;
+        document.getElementById('kpiCombinedSub').textContent = d.combinedSub;
+      }
+
+      corteStoreSelect.addEventListener('change', (e) => setCorteStore(e.target.value));
+      corteBtnLocal.addEventListener('click', () => setCorteStore('local'));
+      corteBtnRemote.addEventListener('click', () => setCorteStore('remote'));
+
+      // -----------------------------------------------------------
+      // Section D: Cashier $0.00 quick button feedback
+      // -----------------------------------------------------------
+      const cashierFloatInput = document.getElementById('cashierFloatInput');
+      const cashierFloatStatus = document.getElementById('cashierFloatStatus');
+      const btnSetZeroFloat = document.getElementById('btnSetZeroFloat');
+
+      function updateCashierFloatStatus() {
+        const v = Number(cashierFloatInput.value);
+        if (!Number.isFinite(v) || v < 0) {
+          cashierFloatStatus.textContent = 'Ingresa un monto válido mayor o igual a $0.00.';
+        } else {
+          cashierFloatStatus.textContent = `Valor válido: se registrará ${fmt(v)} como fondo inicial del siguiente corte.`;
+        }
+      }
+
+      btnSetZeroFloat.addEventListener('click', () => {
+        cashierFloatInput.value = '0.00';
+        updateCashierFloatStatus();
+      });
+      cashierFloatInput.addEventListener('input', updateCashierFloatStatus);
+    })();
+  </script>
+</body>
+</html>

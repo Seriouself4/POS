@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Datelike, FixedOffset, SecondsFormat, Timelike, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, SecondsFormat, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -169,6 +169,22 @@ impl ReportTimezone {
         }
     }
 
+    // Firebird VENDIDO_EN is a wall clock value stored by the importer with a UTC tag.
+    // Only archived tickets have this convention. Migrated payoff times are real instants.
+    fn ticket_instant(self, stored: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let clock = stored.naive_utc();
+        match self {
+            Self::Named(tz) => tz
+                .from_local_datetime(&clock)
+                .earliest()
+                .map(|t| t.to_utc()),
+            Self::Fixed(offset) => offset
+                .from_local_datetime(&clock)
+                .single()
+                .map(|t| t.to_utc()),
+        }
+    }
+
     fn name(self) -> String {
         match self {
             Self::Named(tz) => tz.to_string(),
@@ -289,6 +305,28 @@ impl SalesReportResponseDto {
         if !include_approx {
             lines.retain(|line| !line.is_readonly_archive);
         }
+        // Ticket queries allow a day on either side for legacy local timestamps.
+        // Apply the exact half-open period after recovering the instant.
+        lines.retain_mut(|line| {
+            if line.source_type != SaleSourceType::ArchiveSale {
+                return true;
+            }
+            let Some(stored) = line
+                .occurred_at_utc
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            else {
+                return true;
+            };
+            let Some(instant) = timezone.ticket_instant(stored.to_utc()) else {
+                // A skipped DST hour has no corresponding instant.
+                line.occurred_at_utc = None;
+                return (timezone.local(start).naive_local()..timezone.local(end).naive_local())
+                    .contains(&stored.naive_utc());
+            };
+            line.occurred_at_utc = Some(instant.to_rfc3339());
+            (start..end).contains(&instant)
+        });
         self.individual_sales = individual_sales(&lines, timezone);
         self.total_net_qty = lines.iter().map(|l| l.qty).sum();
         self.total_net_revenue_cents = lines.iter().map(|l| l.revenue_cents).sum();

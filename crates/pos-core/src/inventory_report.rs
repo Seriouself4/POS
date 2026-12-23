@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fabric_color::{classify_fabric_color, normalize_color};
 use crate::reports::split_legacy_name_and_size;
+use crate::search::{matches_inventory_item_search, InventorySearchFields, ParsedQuery};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +50,8 @@ pub struct InventoryItem {
     pub product_id: String,
     pub sku: Option<String>,
     pub barcode: String,
+    #[serde(default)]
+    pub legacy_barcodes: Vec<String>,
     pub name: String,
     pub estilo: String,
     pub category: String,
@@ -102,10 +105,15 @@ pub struct InventorySummaryResponse {
     pub rows: Vec<InventoryGroup>,
 }
 
-fn matches_filter(value: &str, filter: &Option<String>) -> bool {
+fn normalize_opt_filter(filter: &Option<String>) -> Option<String> {
     filter
         .as_ref()
-        .is_none_or(|f| f.trim().is_empty() || normalize_color(value) == normalize_color(f))
+        .map(|f| normalize_color(f))
+        .filter(|f| !f.is_empty())
+}
+
+fn matches_norm_filter(value: &str, norm_filter: Option<&str>) -> bool {
+    norm_filter.is_none_or(|f| normalize_color(value) == f)
 }
 
 pub fn aggregate_inventory(
@@ -117,6 +125,16 @@ pub fn aggregate_inventory(
 ) -> InventorySummaryResponse {
     let mut groups = BTreeMap::<Vec<String>, InventoryGroup>::new();
     let mut totals = InventoryTotals::default();
+    let norm_color_tela = normalize_opt_filter(&query.color_tela);
+    let norm_color = normalize_opt_filter(&query.color);
+    let norm_estilo = normalize_opt_filter(&query.estilo);
+    let norm_size = normalize_opt_filter(&query.size);
+    let norm_category = normalize_opt_filter(&query.category);
+    let parsed_search = query
+        .search
+        .as_deref()
+        .map(ParsedQuery::parse)
+        .filter(|q| !q.norm_query.is_empty());
     items.sort_by(|a, b| a.product_id.cmp(&b.product_id));
     for mut item in items {
         if item.store_id != store_id {
@@ -145,27 +163,33 @@ pub fn aggregate_inventory(
             StockFilter::LowStock => item.stock_qty <= item.min_stock,
         };
         if !stock_matches
-            || !matches_filter(&item.color_tela, &query.color_tela)
-            || !matches_filter(&item.color, &query.color)
-            || !matches_filter(&item.estilo, &query.estilo)
-            || !matches_filter(&item.size, &query.size)
-            || !matches_filter(&item.category, &query.category)
+            || !matches_norm_filter(&item.color_tela, norm_color_tela.as_deref())
+            || !matches_norm_filter(&item.color, norm_color.as_deref())
+            || !matches_norm_filter(&item.estilo, norm_estilo.as_deref())
+            || !matches_norm_filter(&item.size, norm_size.as_deref())
+            || (!matches_norm_filter(&item.category, norm_category.as_deref())
+                && !matches_norm_filter(
+                    item.category.split(" > ").next().unwrap_or_default(),
+                    norm_category.as_deref(),
+                ))
         {
             continue;
         }
-        if let Some(search) = &query.search {
-            let haystack = [
-                &item.barcode,
-                item.sku.as_deref().unwrap_or(""),
-                &item.name,
-                &item.estilo,
-                &item.category,
-                &item.color,
-                &item.color_tela,
-                &item.size,
-            ]
-            .join(" ");
-            if !normalize_color(&haystack).contains(&normalize_color(search)) {
+        if let Some(ref parsed_q) = parsed_search {
+            if !matches_inventory_item_search(
+                InventorySearchFields {
+                    barcode: &item.barcode,
+                    sku: item.sku.as_deref().unwrap_or(""),
+                    name: &item.name,
+                    estilo: &item.estilo,
+                    category: &item.category,
+                    color: &item.color,
+                    color_tela: &item.color_tela,
+                    size: &item.size,
+                    legacy_barcodes: &item.legacy_barcodes,
+                },
+                parsed_q,
+            ) {
                 continue;
             }
         }

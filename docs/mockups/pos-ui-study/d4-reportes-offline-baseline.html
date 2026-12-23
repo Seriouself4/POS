@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>D4 · BASE · F4 Reportes offline</title>
+  <link rel="stylesheet" href="heatmap.css">
+  <link rel="stylesheet" href="hub.css">
+  <link rel="stylesheet" href="study.css">
+</head>
+<body>
+  <header>
+    <strong>POS · F4 Reportes · Estado sin conexión</strong>
+    <div class="study-header-links">
+      <span class="variant-tag is-base">BASE · Actual</span>
+      <a href="index.html" data-keep-params>← Volver a decisiones</a>
+    </div>
+  </header>
+  <nav class="variant-bar" aria-label="Variantes de D4">
+    <div class="variant-pills">
+      <span>D4 · Reportes offline:</span>
+      <a class="variant-pill is-base" href="d4-reportes-offline-baseline.html" aria-current="page" data-keep-params>BASE · Actual</a>
+      <a class="variant-pill" href="d4-reportes-offline-opcion-a.html" data-keep-params>Opción A · Conservadora</a>
+      <a class="variant-pill" href="d4-reportes-offline-opcion-b.html" data-keep-params>Opción B · Moderna</a>
+    </div>
+    <span class="subtle">Simulación local · datos ficticios</span>
+  </nav>
+  <div class="controls">
+    <label>Resolución <select id="viewport"></select></label>
+    <label>Tamaño de texto <select id="scale"></select></label>
+    <button id="reset" type="button">Restablecer</button>
+  </div>
+
+  <main class="shell">
+    <div class="heading">
+      <div>
+        <p class="eyebrow">Decisión D4 · Línea base (Actual)</p>
+        <h1>Reportes de ventas e inventario</h1>
+        <p class="subtle">Muestra solo la marca de última sincronización y desplaza el mapa de calor en un contenedor interno. Al intentar exportar ventas sin conexión aparece un aviso genérico sin explicar qué sí funciona en local.</p>
+      </div>
+      <span id="headerState" class="status-pill status-returned">Sin conexión</span>
+    </div>
+
+    <div id="overflowStatus" class="overflow-ok" role="status"></div>
+
+    <section class="panel">
+      <div class="net-bar">
+        <div role="group" aria-label="Simular estado de red" style="display:flex;gap:.4rem;flex-wrap:wrap;align-items:center">
+          <strong>Conexión simulada:</strong>
+          <button id="btnOnline" type="button" aria-pressed="false">En línea</button>
+          <button id="btnOffline" type="button" aria-pressed="true">Sin conexión</button>
+        </div>
+        <span class="subtle" id="syncStamp">Última sincronización: 21/12/2026 14:10</span>
+      </div>
+
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+      <div class="actions" style="margin:.65rem 0">
+        <button id="btnSalesCsv" type="button" class="primary">Ventas CSV</button>
+        <button id="btnInventoryCsv" type="button">Inventario CSV</button>
+      </div>
+      <p class="helper-note">En esta línea base ambos botones lucen activos sin indicar cuál depende del servidor central y cuál usa SQLite local.</p>
+    </section>
+
+    <section class="panel">
+      <div class="heading" style="margin-bottom:.5rem">
+        <div>
+          <p class="eyebrow">Mapa de calor semanal</p>
+          <h2>Diciembre 2026</h2>
+        </div>
+        <span class="badge">7 ventas · $1,900.00 · 9 pzas</span>
+      </div>
+
+      <div class="mini-hm-wrap is-base-scroll" data-overflow-watch data-overflow-status="#overflowStatus">
+        <div class="mini-hm" id="miniHeatmap" role="grid" aria-label="Mapa de calor de ventas de diciembre 2026"></div>
+      </div>
+
+      <p class="note"><strong>Nota 2025-W01:</strong> 2 ventas · $300.00 · 2 pzas (cruza fin de año: lun 30 dic 2024 y jue 2 ene 2025).</p>
+    </section>
+  </main>
+
+  <script src="viewport.js"></script>
+  <script src="study.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      var online = false;
+      var slots = ['09-11', '11-13', '13-15', '15-17', '17-19', '19-21'];
+      var days = [
+        { label: 'Lun 14', cells: [null, { v: 1, m: 250, p: 1, lvl: 1 }, null, null, null, null] },
+        { label: 'Mar 15', cells: [null, null, null, null, null, null] },
+        { label: 'Mié 16', cells: [null, { v: 1, m: 220, p: 1, lvl: 1 }, null, null, { v: 1, m: 300, p: 1, lvl: 2 }, null] },
+        { label: 'Jue 17', cells: [null, null, { v: 1, m: 180, p: 1, lvl: 1 }, null, null, null] },
+        { label: 'Vie 18', cells: [null, null, null, { v: 1, m: 350, p: 2, lvl: 3 }, { v: 1, m: 300, p: 1, lvl: 2 }, null] },
+        { label: 'Sáb 19', cells: [null, null, { v: 1, m: 300, p: 2, lvl: 2 }, null, null, null] }
+      ];
+
+      var salesCsv = [
+        'fecha,hora,folio,tienda,piezas,total_mxn,semana_iso',
+        '2026-12-14,11:42,VT-4101,Centro,1,250.00,2026-W51',
+        '2026-12-16,12:08,VT-4102,Centro,1,220.00,2026-W51',
+        '2026-12-16,17:35,VT-4103,Centro,1,300.00,2026-W51',
+        '2026-12-17,13:51,VT-4104,Centro,1,180.00,2026-W51',
+        '2026-12-18,15:20,VT-4105,Centro,2,350.00,2026-W51',
+        '2026-12-18,18:10,VT-4106,Centro,1,300.00,2026-W51',
+        '2026-12-19,14:04,VT-4107,Centro,2,300.00,2026-W51'
+      ].join('\n');
+
+      var inventoryCsv = [
+        'sku,producto,talla,existencia_local,precio_mxn,origen',
+        'CAM-104,Camisa lino azul,M,8,350.00,SQLite local',
+        'PAN-211,Pantalón gabardina arena,32,5,480.00,SQLite local',
+        'BLU-309,Blusa algodón blanca,CH,11,220.00,SQLite local',
+        'SUD-418,Sudadera felpa gris,G,4,300.00,SQLite local',
+        'GOR-502,Gorra gabardina oliva,UNI,14,180.00,SQLite local'
+      ].join('\n');
+
+      var hmEl = document.getElementById('miniHeatmap');
+      var toastEl = document.getElementById('toast');
+      var btnOnline = document.getElementById('btnOnline');
+      var btnOffline = document.getElementById('btnOffline');
+      var syncStamp = document.getElementById('syncStamp');
+      var headerState = document.getElementById('headerState');
+
+      function renderHeatmap() {
+        var html = '<div class="hm-head">Día</div>';
+        slots.forEach(function (slot) {
+          html += '<div class="hm-head">' + slot + '</div>';
+        });
+        days.forEach(function (day) {
+          html += '<div class="hm-day">' + day.label + '</div>';
+          day.cells.forEach(function (cell, idx) {
+            if (!cell) {
+              html += '<div class="hm-cell" role="gridcell" aria-label="' + day.label + ' ' + slots[idx] + ': 0 ventas">—</div>';
+            } else {
+              html += '<div class="hm-cell lvl-' + cell.lvl + '" role="gridcell" aria-label="' + day.label + ' ' + slots[idx] + ': ' + cell.v + ' venta, $' + cell.m + '.00, ' + cell.p + ' pzas">$' + cell.m + '<span>' + cell.v + 'v · ' + cell.p + 'p</span></div>';
+            }
+          });
+        });
+        hmEl.innerHTML = html;
+      }
+
+      function renderNet() {
+        btnOnline.setAttribute('aria-pressed', online ? 'true' : 'false');
+        btnOffline.setAttribute('aria-pressed', online ? 'false' : 'true');
+        if (online) {
+          syncStamp.textContent = 'Última sincronización: 21/12/2026 16:40';
+          headerState.className = 'status-pill status-active';
+          headerState.textContent = 'En línea';
+        } else {
+          syncStamp.textContent = 'Última sincronización: 21/12/2026 14:10';
+          headerState.className = 'status-pill status-returned';
+          headerState.textContent = 'Sin conexión';
+        }
+      }
+
+      btnOnline.addEventListener('click', function () {
+        online = true;
+        renderNet();
+        window.StudyUI.showToast(toastEl, 'Conexión restablecida con el servidor central.', 'ok');
+      });
+
+      btnOffline.addEventListener('click', function () {
+        online = false;
+        renderNet();
+        toastEl.hidden = true;
+      });
+
+      document.getElementById('btnSalesCsv').addEventListener('click', function () {
+        if (!online) {
+          window.StudyUI.showToast(toastEl, 'Esta acción requiere conexión con el servidor.', 'warn');
+          return;
+        }
+        window.StudyUI.downloadCSV('ventas-dic-2026.csv', salesCsv);
+        window.StudyUI.showToast(toastEl, 'Descarga iniciada: ventas-dic-2026.csv (7 ventas · $1,900.00 · 9 pzas).', 'ok');
+      });
+
+      document.getElementById('btnInventoryCsv').addEventListener('click', function () {
+        window.StudyUI.downloadCSV('inventario-local-dic-2026.csv', inventoryCsv);
+        window.StudyUI.showToast(toastEl, 'Descarga local iniciada: inventario-local-dic-2026.csv.', 'ok');
+      });
+
+      renderHeatmap();
+      renderNet();
+    })();
+  </script>
+</body>
+</html>

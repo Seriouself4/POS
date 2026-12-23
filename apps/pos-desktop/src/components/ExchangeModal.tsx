@@ -56,9 +56,39 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
   const [extraMethod, setExtraMethod] = useState<PaymentMethod>('cash');
   const [submitting, setSubmitting] = useState(false);
 
+  const prodSearchSeqRef = useRef(0);
+  const prodTimerRef = useRef<number | null>(null);
+
+  function clearProdTimer() {
+    if (prodTimerRef.current !== null) {
+      window.clearTimeout(prodTimerRef.current);
+      prodTimerRef.current = null;
+    }
+  }
+
+  function runProductSearch(q: string) {
+    const reqId = ++prodSearchSeqRef.current;
+    void searchProducts({ query: q.trim(), limit: 30 })
+      .then((list) => {
+        if (reqId === prodSearchSeqRef.current) setProducts(list);
+      })
+      .catch(() => {});
+  }
+
   useEffect(() => {
-    if (!open) return;
-    void searchProducts({ query: '', limit: 30 }).then(setProducts).catch(() => {});
+    return () => {
+      clearProdTimer();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      clearProdTimer();
+      prodSearchSeqRef.current += 1;
+      return;
+    }
+    clearProdTimer();
+    runProductSearch('');
   }, [open]);
 
   const revision = useRef(0);
@@ -83,12 +113,13 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
     fetchSuggestions: (q) => completeProducts(q, 'sale_search', 20),
     getCanonicalText: (p) => p.name,
     onFillText: (text) => {
+      clearProdTimer();
       setQuery(text);
-      void searchProducts({ query: text.trim(), limit: 30 })
-        .then(setProducts)
-        .catch(() => {});
+      runProductSearch(text);
     },
     onSelect: (p) => {
+      clearProdTimer();
+      prodSearchSeqRef.current += 1;
       setQuery(p.name);
       setProducts([p]);
     },
@@ -289,12 +320,22 @@ export const ExchangeModal: React.FC<ExchangeModalProps> = ({
                   }
                   value={query}
                   onChange={(e) => {
-                    setQuery(e.target.value);
-                    void searchProducts({ query: e.target.value.trim(), limit: 30 })
-                      .then(setProducts)
-                      .catch(() => {});
+                    const next = e.target.value;
+                    setQuery(next);
+                    clearProdTimer();
+                    prodTimerRef.current = window.setTimeout(() => {
+                      prodTimerRef.current = null;
+                      runProductSearch(next);
+                    }, 120);
                   }}
-                  onKeyDown={exchangeCompletion.onKeyDown}
+                  onFocus={exchangeCompletion.onFocus}
+                  onKeyDown={(e) => {
+                    exchangeCompletion.onKeyDown(e);
+                    if (e.key === 'Enter' && !e.defaultPrevented) {
+                      clearProdTimer();
+                      runProductSearch(query);
+                    }
+                  }}
                   onBlur={exchangeCompletion.onBlur}
                   placeholder="Nombre, código, talla o color..."
                   style={{ width: '100%' }}

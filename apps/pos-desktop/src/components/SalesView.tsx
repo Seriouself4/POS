@@ -1,7 +1,7 @@
 import { actions } from '../lib/actions';
 import { useCan } from '../lib/session';
 import React, { useEffect, useRef, useState } from 'react';
-import { completeProducts, createSale, quickAddZeroStock } from '../lib/ipc';
+import { completeProducts, createSale, quickAddZeroStock, verifyDiscountPin } from '../lib/ipc';
 import { formatCents, parseStrictPesosToCents, paymentMethodLabel } from '../lib/format';
 import {
   MAX_QTY,
@@ -11,10 +11,12 @@ import {
 import { PAYMENT_METHODS, PaymentMethodIcon } from '../lib/paymentMethods';
 import type {
   CartLine,
+  LastSaleSummary,
   PaymentInput,
   PaymentMethod,
   ProductStockDto,
   SaleReceiptDto,
+  VentaTicket,
 } from '../types/pos';
 import { useTabCompletion } from '../hooks/useTabCompletion';
 import { CompletionList, completionOptionId } from './CompletionList';
@@ -59,6 +61,19 @@ export interface SalesViewProps {
   onIncrementSelected: () => void;
   onRemoveSelected: () => void;
   onClearCart: () => void;
+  tickets?: VentaTicket[];
+  activeTicketId?: string;
+  discountAuthPin?: string;
+  lastSaleSummary?: LastSaleSummary | null;
+  isAdmin?: boolean;
+  discountOpen?: boolean;
+  onOpenDiscount?: () => void;
+  onCloseDiscount?: () => void;
+  onSelectTicket?: (id: string) => void;
+  onSwitchNextTicket?: () => void;
+  onParkOrCycleTicket?: () => void;
+  onDiscardActiveTicket?: () => void;
+  onApplyLineDiscount?: (idx: number, discountCents: number, authPin?: string) => void;
   checkoutOpen: boolean;
   onOpenCheckout: () => void;
   onCloseCheckout: () => void;
@@ -68,7 +83,7 @@ export interface SalesViewProps {
   onSetHistoryOpen: (open: boolean) => void;
   cashierName: string;
   onNotify: (msg: string, isError?: boolean) => void;
-  onSaleCompleted: (receipt: SaleReceiptDto) => void;
+  onSaleCompleted: (receipt: SaleReceiptDto, summary?: LastSaleSummary) => void;
 }
 
 export const SalesView: React.FC<SalesViewProps> = ({
@@ -80,6 +95,19 @@ export const SalesView: React.FC<SalesViewProps> = ({
   onIncrementSelected,
   onRemoveSelected,
   onClearCart,
+  tickets,
+  activeTicketId,
+  discountAuthPin,
+  lastSaleSummary,
+  isAdmin,
+  discountOpen: discountOpenProp,
+  onOpenDiscount,
+  onCloseDiscount,
+  onSelectTicket,
+  onSwitchNextTicket,
+  onParkOrCycleTicket,
+  onDiscardActiveTicket,
+  onApplyLineDiscount,
   checkoutOpen,
   onOpenCheckout,
   onCloseCheckout,
@@ -92,10 +120,40 @@ export const SalesView: React.FC<SalesViewProps> = ({
   onSaleCompleted,
 }) => {
   const can = useCan();
+  const isSessionAdmin = isAdmin ?? can('admin');
   const [query, setQuery] = useState('');
   const queryRef = useRef(query);
   queryRef.current = query;
   const [loading, setLoading] = useState(false);
+
+  // Discount modal state (F11)
+  const [localDiscountOpen, setLocalDiscountOpen] = useState(false);
+  const discountModalOpen = discountOpenProp ?? localDiscountOpen;
+  const [discountPesosInput, setDiscountPesosInput] = useState('0.00');
+  const [discountPctInput, setDiscountPctInput] = useState('0.00');
+  const [discountPinInput, setDiscountPinInput] = useState('');
+  const [discountSubmitting, setDiscountSubmitting] = useState(false);
+  const [discountError, setDiscountError] = useState<string | null>(null);
+  const discountPesosRef = useRef<HTMLInputElement | null>(null);
+
+  const visibleTickets: VentaTicket[] =
+    tickets && tickets.length > 0
+      ? tickets
+      : [{ id: 'ticket-1', number: 1, items: cart, selectedIdx: selectedCartIdx }];
+  const currentTicketId = activeTicketId ?? visibleTickets[0].id;
+  const openDiscountModal = () => {
+    if (cart.length === 0) {
+      onNotify('Agrega al menos una prenda al ticket para aplicar descuento.', true);
+      return;
+    }
+    if (onOpenDiscount) onOpenDiscount();
+    else setLocalDiscountOpen(true);
+  };
+  const closeDiscountModal = () => {
+    setDiscountError(null);
+    if (onCloseDiscount) onCloseDiscount();
+    else setLocalDiscountOpen(false);
+  };
 
   // Checkout modal state
   const [payMethod, setPayMethod] = useState<PaymentMethod>('cash');
@@ -129,9 +187,48 @@ export const SalesView: React.FC<SalesViewProps> = ({
     return () => window.removeEventListener('keydown', close);
   }, [zeroStockProduct, zeroStockSubmitting, searchInputRef]);
 
+  const safeSelectedIdx =
+    cart.length > 0 ? Math.min(Math.max(0, selectedCartIdx), cart.length - 1) : 0;
+  const selectedLine = cart.length > 0 ? cart[safeSelectedIdx] : null;
+  const selectedLineSubtotalCents = selectedLine
+    ? selectedLine.qty * selectedLine.unitPriceCents
+    : 0;
+
+  useEffect(() => {
+    if (!discountModalOpen || !selectedLine) return;
+    const initial = Math.max(
+      0,
+      Math.min(selectedLine.discountCents ?? 0, selectedLineSubtotalCents),
+    );
+    setDiscountPesosInput((initial / 100).toFixed(2));
+    setDiscountPctInput(
+      selectedLineSubtotalCents > 0
+        ? ((initial * 100) / selectedLineSubtotalCents).toFixed(2)
+        : '0.00',
+    );
+    setDiscountPinInput('');
+    setDiscountError(null);
+    setTimeout(() => {
+      discountPesosRef.current?.focus();
+      discountPesosRef.current?.select();
+    }, 0);
+  }, [discountModalOpen, safeSelectedIdx, selectedLineSubtotalCents]);
+
+  useEffect(() => {
+    if (!discountModalOpen || onCloseDiscount) return;
+    const close = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !discountSubmitting) {
+        setLocalDiscountOpen(false);
+      }
+    };
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, [discountModalOpen, discountSubmitting, onCloseDiscount]);
+
   const totalItemQty = cart.reduce((sum, line) => sum + line.qty, 0);
   const totalCents = cart.reduce(
-    (sum, line) => sum + line.qty * line.unitPriceCents,
+    (sum, line) =>
+      sum + Math.max(0, line.qty * line.unitPriceCents - (line.discountCents ?? 0)),
     0,
   );
   const legsSum = paymentLegs.reduce((sum, leg) => sum + leg.amountCents, 0);
@@ -219,7 +316,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
       handleSelectCompletionProduct(p, isExact);
     },
     isBarcodeField: true,
-    enabled: can('products_read') && !checkoutOpen && !zeroStockProduct,
+    enabled: can('products_read') && !checkoutOpen && !discountModalOpen && !zeroStockProduct,
   });
 
   async function handleZeroStockSubmit(e: React.FormEvent) {
@@ -513,19 +610,31 @@ export const SalesView: React.FC<SalesViewProps> = ({
     submittingRef.current = true;
     setSubmitting(true);
     try {
+      const hasDiscount = cart.some((line) => (line.discountCents ?? 0) > 0);
       const receipt = await createSale({
         input: {
           items: cart.map((line) => ({
             productId: line.product.id,
             qty: line.qty,
             unitPriceCents: line.unitPriceCents,
+            discountCents: line.discountCents ?? 0,
           })),
           payments,
           cashierName,
           printReceipt,
+          discountAuthPin: hasDiscount ? (discountAuthPin ?? null) : null,
         },
       });
-      onSaleCompleted(receipt);
+      const tenderedTotalCents = payments.reduce(
+        (sum, leg) => sum + (leg.tenderedCents ?? leg.amountCents),
+        0,
+      );
+      const summary: LastSaleSummary = {
+        totalCents: receipt.totalCents,
+        paidCents: tenderedTotalCents,
+        changeCents: Math.max(0, tenderedTotalCents - receipt.totalCents),
+      };
+      onSaleCompleted(receipt, summary);
       onClearCart();
       onCloseCheckout();
       onNotify(
@@ -540,6 +649,94 @@ export const SalesView: React.FC<SalesViewProps> = ({
       submittingRef.current = false;
       setSubmitting(false);
     }
+  }
+
+  const parsedDiscountPesos = parseStrictPesosToCents(discountPesosInput);
+  const previewDiscountCents =
+    parsedDiscountPesos === null
+      ? 0
+      : Math.max(0, Math.min(parsedDiscountPesos, selectedLineSubtotalCents));
+  const previewNewLineTotalCents = Math.max(
+    0,
+    selectedLineSubtotalCents - previewDiscountCents,
+  );
+
+  function handleDiscountPesosChange(raw: string) {
+    setDiscountPesosInput(raw);
+    setDiscountError(null);
+    const parsed = parseStrictPesosToCents(raw);
+    if (parsed === null) return;
+    const clamped = Math.max(0, Math.min(parsed, selectedLineSubtotalCents));
+    setDiscountPctInput(
+      selectedLineSubtotalCents > 0
+        ? ((clamped * 100) / selectedLineSubtotalCents).toFixed(2)
+        : '0.00',
+    );
+  }
+
+  function handleDiscountPctChange(raw: string) {
+    setDiscountPctInput(raw);
+    setDiscountError(null);
+    const parsedPct = Number(raw);
+    if (!Number.isFinite(parsedPct)) return;
+    const clampedPct = Math.max(0, Math.min(parsedPct, 100));
+    const pctBps = Math.round(clampedPct * 100);
+    const cents = Math.max(
+      0,
+      Math.min(
+        Math.round((selectedLineSubtotalCents * pctBps) / 10000),
+        selectedLineSubtotalCents,
+      ),
+    );
+    setDiscountPesosInput((cents / 100).toFixed(2));
+  }
+
+  async function handleConfirmDiscount(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedLine || discountSubmitting) return;
+    if (parsedDiscountPesos === null || parsedDiscountPesos < 0) {
+      setDiscountError('Ingresa un descuento válido en pesos.');
+      return;
+    }
+    const clamped = Math.min(parsedDiscountPesos, selectedLineSubtotalCents);
+    let authPinToCache = discountAuthPin;
+    if (clamped > 0 && !isSessionAdmin) {
+      const pinToVerify = discountPinInput.trim() || discountAuthPin || '';
+      if (!pinToVerify) {
+        setDiscountError('Ingresa el PIN de administrador para autorizar el descuento.');
+        return;
+      }
+      setDiscountSubmitting(true);
+      try {
+        const res = await verifyDiscountPin(pinToVerify);
+        if (!res.valid) {
+          setDiscountError('PIN de administrador inválido.');
+          return;
+        }
+        authPinToCache = pinToVerify;
+      } catch (err) {
+        setDiscountError(
+          err instanceof Error ? err.message : 'Error validando PIN de administrador.',
+        );
+        return;
+      } finally {
+        setDiscountSubmitting(false);
+      }
+    }
+    onApplyLineDiscount?.(safeSelectedIdx, clamped, authPinToCache);
+    closeDiscountModal();
+    onNotify(
+      clamped > 0
+        ? `Descuento aplicado (${formatCents(clamped)}) a ${selectedLine.product.name}.`
+        : `Descuento quitado de ${selectedLine.product.name}.`,
+    );
+  }
+
+  function handleRemoveDiscount() {
+    if (!selectedLine) return;
+    onApplyLineDiscount?.(safeSelectedIdx, 0);
+    closeDiscountModal();
+    onNotify(`Descuento quitado de ${selectedLine.product.name}.`);
   }
 
   return (
@@ -567,6 +764,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={salesCompletion.onKeyDown}
+                onFocus={salesCompletion.onFocus}
                 onBlur={salesCompletion.onBlur}
                 aria-label="Código de barras, SKU o prenda (Enter para buscar/agregar)"
                 placeholder="Escanear código de barras o escribir nombre/talla/color..."
@@ -627,11 +825,11 @@ export const SalesView: React.FC<SalesViewProps> = ({
             <button
               type="button"
               className="btn"
-              disabled={!can('exchanges')}
-              onClick={onOpenExchange}
-              title={actions.F9}
+              disabled={!can('checkout') || cart.length === 0}
+              onClick={openDiscountModal}
+              title={actions.F11}
             >
-              {actions.F9}
+              {actions.F11}
             </button>
             <button
               type="button"
@@ -648,113 +846,334 @@ export const SalesView: React.FC<SalesViewProps> = ({
 
       <div className="sales-grid">
         {/* Cart / Ticket Actual */}
-        <div
-          className="panel"
-          style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}
-        >
-          <div className="panel-header">
-            <h2>Ticket de Venta Actual</h2>
-            <span style={{ color: 'var(--text-muted)', fontSize: 'calc(12px * var(--pos-text-scale, 1))' }}>
-              Artículos: {cart.reduce((sum, l) => sum + l.qty, 0)}
-            </span>
-          </div>
-          <div className="pos-table-wrap" style={{ flex: 1 }}>
-            <table className="pos-table">
-              <thead>
-                <tr>
-                  <th>Código</th>
-                  <th>Descripción</th>
-                  <th>Talla / Color</th>
-                  <th style={{ textAlign: 'center' }}>Cant.</th>
-                  <th className="num">Precio</th>
-                  <th className="num">Importe</th>
-                  <th>Existencia / Apartados</th>
-                </tr>
-              </thead>
-              <tbody>
-                {cart.length === 0 ? (
+        <div className="cart-panel-group">
+          <div
+            className="panel"
+            style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}
+          >
+            <div className="panel-header">
+              <h2>Ticket de Venta Actual</h2>
+              <span style={{ color: 'var(--text-muted)', fontSize: 'calc(12px * var(--pos-text-scale, 1))' }}>
+                Artículos: {totalItemQty}
+              </span>
+            </div>
+            <div className="pos-table-wrap" style={{ flex: 1 }}>
+              <table className="pos-table">
+                <thead>
                   <tr>
-                    <td
-                      colSpan={7}
-                      style={{
-                        textAlign: 'center',
-                        color: 'var(--text-muted)',
-                        padding: 20,
-                      }}
-                    >
-                      Escanea una prenda o busca por nombre para comenzar.
-                    </td>
+                    <th>Código</th>
+                    <th>Descripción</th>
+                    <th>Talla / Color</th>
+                    <th style={{ textAlign: 'center' }}>Cant.</th>
+                    <th className="num">Precio</th>
+                    <th className="num">Importe</th>
+                    <th>Existencia / Apartados</th>
                   </tr>
-                ) : (
-                  cart.map((line, idx) => (
-                    <tr
-                      key={line.product.id}
-                      className={idx === selectedCartIdx ? 'selected' : ''}
-                      onClick={() => onSelectCartIdx(idx)}
-                    >
-                      <td>{line.product.barcode}</td>
-                      <td>{line.product.name}</td>
-                      <td>
-                        {line.product.size} / {line.product.color}
-                      </td>
-                      <td className="cant-col">{line.qty}</td>
-                      <td className="num">{formatCents(line.unitPriceCents)}</td>
-                      <td className="num">
-                        {formatCents(line.qty * line.unitPriceCents)}
-                      </td>
-                      <td>
-                        <StockReadout
-                          stockKnown={line.product.stockKnown}
-                          stockQty={line.product.stockQty}
-                          apartadosQty={line.product.apartadosQty}
-                          reservedUnDeductedQty={line.product.reservedUnDeductedQty}
-                          availableQty={line.product.availableQty}
-                        />
+                </thead>
+                <tbody>
+                  {cart.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={7}
+                        style={{
+                          textAlign: 'center',
+                          color: 'var(--text-muted)',
+                          padding: 20,
+                        }}
+                      >
+                        Escanea una prenda o busca por nombre para comenzar.
                       </td>
                     </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+                  ) : (
+                    cart.map((line, idx) => {
+                      const lineDiscount = line.discountCents ?? 0;
+                      const lineNet = Math.max(
+                        0,
+                        line.qty * line.unitPriceCents - lineDiscount,
+                      );
+                      return (
+                        <tr
+                          key={line.product.id}
+                          className={idx === selectedCartIdx ? 'selected' : ''}
+                          onClick={() => onSelectCartIdx(idx)}
+                        >
+                          <td>{line.product.barcode}</td>
+                          <td>
+                            {line.product.name}
+                            {lineDiscount > 0 && (
+                              <span
+                                className="line-discount-tag"
+                                data-testid="line-discount-tag"
+                              >
+                                -{formatCents(lineDiscount)}
+                              </span>
+                            )}
+                          </td>
+                          <td>
+                            {line.product.size} / {line.product.color}
+                          </td>
+                          <td className="cant-col">{line.qty}</td>
+                          <td className="num">{formatCents(line.unitPriceCents)}</td>
+                          <td className="num">{formatCents(lineNet)}</td>
+                          <td>
+                            <StockReadout
+                              stockKnown={line.product.stockKnown}
+                              stockQty={line.product.stockQty}
+                              apartadosQty={line.product.apartadosQty}
+                              reservedUnDeductedQty={line.product.reservedUnDeductedQty}
+                              availableQty={line.product.availableQty}
+                            />
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div
+            className="ticket-tabs-bar"
+            role="tablist"
+            aria-label="Tickets de venta"
+          >
+            {visibleTickets.map((ticket) => {
+              const count = ticket.items.reduce((s, l) => s + l.qty, 0);
+              const isActive = ticket.id === currentTicketId;
+              return (
+                <button
+                  key={ticket.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  className={`ticket-tab ${isActive ? 'active' : ''}`}
+                  onClick={() => onSelectTicket?.(ticket.id)}
+                >
+                  Ticket #{ticket.number} ({count})
+                </button>
+              );
+            })}
           </div>
         </div>
       </div>
 
-      {/* Total & Checkout Bar */}
-      <div className="sales-total-box">
-        <div>
-          <div
-            style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)', fontWeight: 600 }}
-          >
-            TOTAL A PAGAR{' '}
-            <span data-testid="sales-total-qty">
-              ({totalItemQty} {totalItemQty === 1 ? 'artículo' : 'artículos'})
+      {/* Rebuilt Ventas Footer */}
+      <div className="sales-footer">
+        <div className="sales-footer-left">
+          <div className="sales-footer-qty">
+            <span className="sales-footer-qty-big" data-testid="sales-total-qty">
+              {totalItemQty}
             </span>
+            <div className="sales-footer-qty-copy">
+              <strong>
+                {totalItemQty === 1 ? 'Artículo en la venta' : 'Artículos en la venta'}
+              </strong>
+              <span>{cart.length} {cart.length === 1 ? 'línea' : 'líneas'}</span>
+            </div>
           </div>
-          <div className="sales-total-amount pos-total-due-amount" data-testid="sales-total">
-            {formatCents(totalCents)}
+          <div className="sales-footer-actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={!onSwitchNextTicket || visibleTickets.length <= 1}
+              onClick={onSwitchNextTicket}
+            >
+              Cambiar
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={!can('checkout') || !onParkOrCycleTicket}
+              onClick={onParkOrCycleTicket}
+              title={actions.F8}
+            >
+              {actions.F8}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={!onDiscardActiveTicket || (cart.length === 0 && visibleTickets.length <= 1)}
+              onClick={onDiscardActiveTicket}
+            >
+              Eliminar
+            </button>
+          </div>
+          <div className="sales-prev-summary" aria-label="Resumen del ticket anterior">
+            <div className="sales-prev-metric">
+              <span className="sales-prev-label">Total:</span>
+              <span className="sales-prev-val" data-testid="prev-sale-total">
+                {formatCents(lastSaleSummary?.totalCents ?? 0)}
+              </span>
+            </div>
+            <div className="sales-prev-metric">
+              <span className="sales-prev-label">Pagó Con:</span>
+              <span className="sales-prev-val" data-testid="prev-sale-paid">
+                {formatCents(lastSaleSummary?.paidCents ?? 0)}
+              </span>
+            </div>
+            <div className="sales-prev-metric">
+              <span className="sales-prev-label">Cambio:</span>
+              <span className="sales-prev-val" data-testid="prev-sale-change">
+                {formatCents(lastSaleSummary?.changeCents ?? 0)}
+              </span>
+            </div>
           </div>
         </div>
-        <div className="row">
-          <button
-            type="button"
-            className="btn"
-            onClick={() => onSetHistoryOpen(true)}
-            disabled={!can("history")}
-          >
-            {actions.F7}
-          </button>
-          <button
-            type="button"
-            className="btn btn-success"
-            style={{ fontSize: 'calc(15px * var(--pos-text-scale, 1))', padding: '10px 20px' }}
-            disabled={!can("checkout") || cart.length === 0}
-            onClick={onOpenCheckout}
-          >
-            {actions.F12}
-          </button>
+
+        <div className="sales-footer-right">
+          <div className="sales-footer-total-box">
+            <span className="sales-footer-total-label">TOTAL A PAGAR</span>
+            <div className="sales-total-amount pos-total-due-amount" data-testid="sales-total">
+              {formatCents(totalCents)}
+            </div>
+          </div>
+          <div className="sales-footer-right-actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={!can('exchanges')}
+              onClick={onOpenExchange}
+              title={actions.F9}
+            >
+              {actions.F9}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => onSetHistoryOpen(true)}
+              disabled={!can("history")}
+            >
+              {actions.F7}
+            </button>
+            <button
+              type="button"
+              className="btn btn-success"
+              style={{ fontSize: 'calc(15px * var(--pos-text-scale, 1))', padding: '10px 20px' }}
+              disabled={!can("checkout") || cart.length === 0}
+              onClick={onOpenCheckout}
+            >
+              {actions.F12}
+            </button>
+          </div>
         </div>
       </div>
+
+      {/* F11 Descuento Modal */}
+      {discountModalOpen && selectedLine && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Aplicar Descuento"
+        >
+          <div className="modal-card narrow">
+            <div className="panel-header">
+              <h2>Aplicar Descuento ({actions.F11})</h2>
+              <button
+                type="button"
+                className="btn"
+                onClick={closeDiscountModal}
+                disabled={discountSubmitting}
+              >
+                ESC Cancelar
+              </button>
+            </div>
+            <form onSubmit={handleConfirmDiscount} className="discount-modal-body">
+              <div className="discount-modal-item">
+                <strong>{selectedLine.product.name}</strong>
+                <span style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
+                  {selectedLine.qty} × {formatCents(selectedLine.unitPriceCents)} ={' '}
+                  {formatCents(selectedLineSubtotalCents)}
+                </span>
+              </div>
+
+              <div className="discount-modal-grid">
+                <div className="field">
+                  <label htmlFor="discount-pesos">Descuento ($)</label>
+                  <NumericInput
+                    id="discount-pesos"
+                    ref={discountPesosRef}
+                    kind="money"
+                    value={discountPesosInput}
+                    onValueChange={handleDiscountPesosChange}
+                  />
+                </div>
+                <div className="field">
+                  <label htmlFor="discount-pct">Descuento (%)</label>
+                  <NumericInput
+                    id="discount-pct"
+                    kind="money"
+                    value={discountPctInput}
+                    onValueChange={handleDiscountPctChange}
+                  />
+                </div>
+              </div>
+
+              <div className="discount-modal-result">
+                <span>Nuevo importe</span>
+                <span data-testid="discount-new-total">
+                  {formatCents(previewNewLineTotalCents)}
+                </span>
+              </div>
+
+              {!isSessionAdmin && (
+                <div className="field">
+                  <label htmlFor="discount-admin-pin">PIN de administrador</label>
+                  <input
+                    id="discount-admin-pin"
+                    type="password"
+                    value={discountPinInput}
+                    onChange={(e) => {
+                      setDiscountPinInput(e.target.value);
+                      setDiscountError(null);
+                    }}
+                    placeholder={
+                      discountAuthPin
+                        ? 'PIN autorizado en este ticket (dejar vacío para reusar)'
+                        : 'Ingresa PIN de administrador...'
+                    }
+                  />
+                </div>
+              )}
+
+              {discountError && (
+                <div className="notice-banner notice-error" role="alert">
+                  <span>{discountError}</span>
+                </div>
+              )}
+
+              <div className="discount-modal-footer">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={handleRemoveDiscount}
+                  disabled={discountSubmitting}
+                >
+                  Quitar descuento
+                </button>
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={closeDiscountModal}
+                    disabled={discountSubmitting}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={discountSubmitting}
+                  >
+                    {discountSubmitting ? 'Validando...' : 'Aplicar descuento'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Checkout Modal */}
       {checkoutOpen && (

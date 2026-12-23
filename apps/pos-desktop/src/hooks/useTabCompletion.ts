@@ -17,6 +17,7 @@ export interface UseTabCompletionOptions<T> {
   getCanonicalText: (item: T) => string;
   onFillText: (text: string) => void;
   onSelect: (item: T) => void;
+  onEnterNoMatch?: (query: string) => void;
   isBarcodeField?: boolean;
   enabled?: boolean;
   debounceMs?: number;
@@ -37,6 +38,7 @@ export interface UseTabCompletionState<T> {
   selectItem: (item: T) => void;
   close: () => void;
   onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => void;
+  onFocus: () => void;
   onBlur: () => void;
   flush: () => Promise<CompletionFetchResult<T> | null>;
 }
@@ -50,36 +52,13 @@ const EMPTY_RESULT = {
   uniqueProduct: false,
 };
 
-function prefixStrictlyExtends(
-  commonPrefix: string | null,
-  currentQuery: string,
-): boolean {
-  if (!commonPrefix) return false;
-  const normPrefix = normalizeText(commonPrefix);
-  const normQuery = normalizeText(currentQuery);
-  return normPrefix.length > normQuery.length && normPrefix.startsWith(normQuery);
-}
-
-function focusNextFocusable(el: HTMLInputElement | null): void {
-  if (!el || typeof document === 'undefined') return;
-  const root = el.form ?? document;
-  const candidates = Array.from(
-    root.querySelectorAll<HTMLElement>(
-      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-    ),
-  ).filter((node) => node.tabIndex !== -1 && node.offsetParent !== null);
-  const idx = candidates.indexOf(el);
-  if (idx >= 0 && idx + 1 < candidates.length) {
-    candidates[idx + 1].focus();
-  }
-}
-
 export function useTabCompletion<T>({
   query,
   fetchSuggestions,
   getCanonicalText,
-  onFillText,
+  onFillText: _onFillText,
   onSelect,
+  onEnterNoMatch,
   isBarcodeField = false,
   enabled = true,
   debounceMs = 60,
@@ -106,7 +85,7 @@ export function useTabCompletion<T>({
   const latestResultRef = useRef<CompletionFetchResult<T>>(EMPTY_RESULT);
   const isOpenRef = useRef(false);
   const highlightedIdxRef = useRef(-1);
-  const secondTabArmedRef = useRef(false);
+  const isFocusedRef = useRef(false);
   const lastBarcodeSelectRef = useRef<{ key: string; at: number } | null>(null);
   const mountedRef = useRef(true);
 
@@ -114,10 +93,10 @@ export function useTabCompletion<T>({
   fetchRef.current = fetchSuggestions;
   const getCanonicalRef = useRef(getCanonicalText);
   getCanonicalRef.current = getCanonicalText;
-  const onFillRef = useRef(onFillText);
-  onFillRef.current = onFillText;
   const onSelectRef = useRef(onSelect);
   onSelectRef.current = onSelect;
+  const onEnterNoMatchRef = useRef(onEnterNoMatch);
+  onEnterNoMatchRef.current = onEnterNoMatch;
   const queryRef = useRef(query);
   queryRef.current = query;
 
@@ -153,13 +132,11 @@ export function useTabCompletion<T>({
     setOpenBoth(false);
     setHighlightedBoth(-1);
     setLoading(false);
-    secondTabArmedRef.current = false;
   }, [setHighlightedBoth, setOpenBoth]);
 
   const close = useCallback(() => {
     setOpenBoth(false);
     setHighlightedBoth(-1);
-    secondTabArmedRef.current = false;
   }, [setHighlightedBoth, setOpenBoth]);
 
   const selectItem = useCallback(
@@ -183,6 +160,11 @@ export function useTabCompletion<T>({
         .current(targetQuery)
         .then((res) => {
           if (!mountedRef.current || seq !== requestSeqRef.current) {
+            return null;
+          }
+          if (!isFocusedRef.current) {
+            inFlightRef.current = null;
+            setLoading(false);
             return null;
           }
           const normalizedRes: CompletionFetchResult<T> = {
@@ -224,15 +206,20 @@ export function useTabCompletion<T>({
   );
 
   useEffect(() => {
-    if (!enabled) {
+    if (!enabled || !isFocusedRef.current) {
       if (debounceTimerRef.current !== null) {
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
-      requestSeqRef.current++;
-      inFlightRef.current = null;
-      lastFetchedQueryRef.current = null;
-      clearState();
+      if (!enabled) {
+        requestSeqRef.current++;
+        inFlightRef.current = null;
+        lastFetchedQueryRef.current = null;
+        clearState();
+      } else {
+        close();
+        setLoading(false);
+      }
       return;
     }
 
@@ -247,8 +234,6 @@ export function useTabCompletion<T>({
       clearState();
       return;
     }
-
-    secondTabArmedRef.current = false;
 
     if (debounceTimerRef.current !== null) {
       clearTimeout(debounceTimerRef.current);
@@ -272,7 +257,7 @@ export function useTabCompletion<T>({
         debounceTimerRef.current = null;
       }
     };
-  }, [query, enabled, debounceMs, executeFetch, clearState]);
+  }, [query, enabled, debounceMs, executeFetch, clearState, close]);
 
   const flush = useCallback(async (): Promise<CompletionFetchResult<T> | null> => {
     const current = queryRef.current;
@@ -301,52 +286,6 @@ export function useTabCompletion<T>({
     );
   }, [enabled]);
 
-  const applyTabDecision = useCallback(
-    (
-      result: CompletionFetchResult<T>,
-      currentQuery: string,
-    ): 'consumed' | 'advance' => {
-      if (result.totalMatches === 0 || result.items.length === 0) {
-        secondTabArmedRef.current = false;
-        close();
-        return 'advance';
-      }
-
-      if (result.totalMatches === 1) {
-        const canonical = getCanonicalRef.current(result.items[0]);
-        if (currentQuery !== canonical) {
-          secondTabArmedRef.current = false;
-          close();
-          onFillRef.current(canonical);
-          return 'consumed';
-        }
-        secondTabArmedRef.current = false;
-        close();
-        return 'advance';
-      }
-
-      // totalMatches > 1
-      if (prefixStrictlyExtends(result.commonPrefix, currentQuery)) {
-        secondTabArmedRef.current = false;
-        setOpenBoth(true);
-        setHighlightedBoth(-1);
-        onFillRef.current(result.commonPrefix!);
-        return 'consumed';
-      }
-
-      if (secondTabArmedRef.current) {
-        close();
-        return 'advance';
-      }
-
-      secondTabArmedRef.current = true;
-      setOpenBoth(true);
-      setHighlightedBoth(-1);
-      return 'consumed';
-    },
-    [close, setHighlightedBoth, setOpenBoth],
-  );
-
   const tryBarcodeSelect = useCallback(
     (result: CompletionFetchResult<T>, currentQuery: string): boolean => {
       const match = result.exactBarcodeMatch ?? null;
@@ -368,6 +307,7 @@ export function useTabCompletion<T>({
   const onKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLInputElement>) => {
       if (!enabled) return;
+      isFocusedRef.current = true;
 
       if (e.key === 'Escape') {
         if (isOpenRef.current || loading) {
@@ -382,7 +322,6 @@ export function useTabCompletion<T>({
         const list = latestResultRef.current.items;
         if (list.length === 0) return;
         e.preventDefault();
-        secondTabArmedRef.current = false;
         if (!isOpenRef.current) {
           setOpenBoth(true);
           setHighlightedBoth(0);
@@ -400,7 +339,6 @@ export function useTabCompletion<T>({
         const list = latestResultRef.current.items;
         if (list.length === 0) return;
         e.preventDefault();
-        secondTabArmedRef.current = false;
         if (!isOpenRef.current) {
           setOpenBoth(true);
           setHighlightedBoth(list.length - 1);
@@ -415,31 +353,26 @@ export function useTabCompletion<T>({
       }
 
       if (e.key === 'Tab') {
-        if (e.shiftKey) {
-          close();
-          return;
-        }
-        const currentQuery = queryRef.current;
-        if (normalizeText(currentQuery) === '') {
-          close();
-          return;
-        }
-        if (needsAsyncFlush()) {
+        const list = latestResultRef.current.items;
+        if (isOpenRef.current && list.length > 0) {
           e.preventDefault();
-          const inputEl = e.currentTarget;
-          void flush().then((fresh) => {
-            if (!fresh || !mountedRef.current) return;
-            if (queryRef.current !== currentQuery) return;
-            const action = applyTabDecision(fresh, currentQuery);
-            if (action === 'advance') {
-              focusNextFocusable(inputEl);
-            }
-          });
+          const prev = highlightedIdxRef.current;
+          const nextIdx = e.shiftKey
+            ? prev <= 0
+              ? list.length - 1
+              : prev - 1
+            : prev < 0 || prev >= list.length - 1
+              ? 0
+              : prev + 1;
+          setHighlightedBoth(nextIdx);
           return;
         }
-        const action = applyTabDecision(latestResultRef.current, currentQuery);
-        if (action === 'consumed') {
-          e.preventDefault();
+        if (debounceTimerRef.current !== null) {
+          clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+        }
+        if (isOpenRef.current) {
+          close();
         }
         return;
       }
@@ -447,11 +380,9 @@ export function useTabCompletion<T>({
       if (e.key === 'Enter') {
         const hi = highlightedIdxRef.current;
         const list = latestResultRef.current.items;
-        if (isOpenRef.current && hi >= 0 && hi < list.length) {
+        if (isOpenRef.current && hi >= 0 && list[hi]) {
           e.preventDefault();
-          const chosen = list[hi];
-          close();
-          onSelectRef.current(chosen);
+          selectItem(list[hi]);
           return;
         }
         if (isBarcodeField && hi === -1) {
@@ -460,34 +391,51 @@ export function useTabCompletion<T>({
           if (needsAsyncFlush()) {
             e.preventDefault();
             void flush().then((fresh) => {
-              if (!fresh || !mountedRef.current) return;
+              if (!fresh || !mountedRef.current || !isFocusedRef.current) return;
               if (queryRef.current !== currentQuery) return;
-              tryBarcodeSelect(fresh, currentQuery);
+              if (fresh.exactBarcodeMatch) {
+                tryBarcodeSelect(fresh, currentQuery);
+              } else {
+                onEnterNoMatchRef.current?.(currentQuery);
+              }
             });
             return;
           }
           if (latestResultRef.current.exactBarcodeMatch) {
             e.preventDefault();
             tryBarcodeSelect(latestResultRef.current, currentQuery);
+          } else if (onEnterNoMatchRef.current) {
+            e.preventDefault();
+            onEnterNoMatchRef.current(currentQuery);
           }
         }
       }
     },
     [
-      applyTabDecision,
       close,
       enabled,
       flush,
       isBarcodeField,
       loading,
       needsAsyncFlush,
+      selectItem,
       setHighlightedBoth,
       setOpenBoth,
       tryBarcodeSelect,
     ],
   );
 
+  const onFocus = useCallback(() => {
+    isFocusedRef.current = true;
+  }, []);
+
   const onBlur = useCallback(() => {
+    isFocusedRef.current = false;
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    setLoading(false);
     close();
   }, [close]);
 
@@ -505,6 +453,7 @@ export function useTabCompletion<T>({
     selectItem,
     close,
     onKeyDown,
+    onFocus,
     onBlur,
     flush,
   };

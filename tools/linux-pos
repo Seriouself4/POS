@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Run the native Linux POS against private, offline SQLite exports."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unicodedata
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = ROOT / ".linux-pos-test"
+DOWNLOADS = Path.home() / "Downloads"
+BACKUPS = DOWNLOADS / "FerSal_Bases_de_Datos_3_Sucursales.zip"
+WIN32 = "/data/VMs/pos-win-test/share/kits/POS-LocalTest/fbembed"
+STORES = ("blanco", "gomez", "carranza")
+BIN = ROOT / "target/debug"
+MIGRATOR = BIN / "fdb-migrator"
+
+
+def run(*args, cwd=ROOT, **env):
+    subprocess.run(args, cwd=cwd, env={**os.environ, **env}, check=True)
+
+
+def build(package):
+    args = ["cargo", "build", "--locked", "-p", package]
+    if package == "pos-desktop":
+        run("pnpm", "build", cwd=ROOT / "apps/pos-desktop")
+        args.append("--features=tauri/custom-protocol")
+    run(*args)
+
+
+def shop(entry):
+    folder = entry.filename.split("/")[0].casefold()
+    normalized = unicodedata.normalize("NFKD", folder).encode("ascii", "ignore").decode()
+    return "gomez" if re.fullmatch(r"g.?mez palacio", normalized) else normalized
+
+
+def inspect(plan, archive):
+    # Never extract paths supplied by the ZIP. gbak uppercases output names.
+    with tempfile.TemporaryDirectory(dir=plan.parent) as tmp:
+        work = Path(tmp)
+        fb = work / "fbembed"
+        runtime = BASE / ".runtime"
+        bundled = runtime / "win32"
+        shutil.copytree(os.environ.get("POS_FB_WIN32_DIR", bundled if bundled.exists() else WIN32), fb)
+        if (runtime / "linux").exists():
+            os.environ.setdefault("POS_FB_LINUX_DIR", str(runtime / "linux"))
+        env = dict(WINEPREFIX=str(work / "wine"), WINEDEBUG="-all",
+                   WINEDLLOVERRIDES="mscoree,mshtml=", TMPDIR=tmp)
+        args = []
+        with zipfile.ZipFile(archive) as z:
+            backups = [i for i in z.infolist() if i.filename.lower().endswith(".fbk")]
+            if len(backups) != 3:
+                sys.exit("Expected exactly three .fbk backups")
+            for code in STORES:
+                matches = [i for i in backups if shop(i) == code]
+                if len(matches) != 1:
+                    sys.exit(f"Missing or ambiguous backup for {code}")
+                src, dst = code + ".fbk", code.upper() + ".FDB"
+                with z.open(matches[0]) as inp, (work / src).open("xb") as out:
+                    shutil.copyfileobj(inp, out)
+                run("wine", fb / "gbak.exe", "-c", "-user", "SYSDBA", "-pass",
+                    "masterkey", src, dst, cwd=work, **env)
+                args.extend(["--store", f"{code}:{work / dst}"])
+        run(MIGRATOR, "inspect", *args, "--out", work / "plan", cwd=work,
+            POS_FB_WIN32_DIR=str(fb), **env)
+        (work / "plan").rename(plan)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("command", nargs="?", default="run",
+                   choices=["inspect", "apply", "run", "labels", "apply-labels"])
+    p.add_argument("--session", default="reconciled", type=session_name)
+    p.add_argument("--store", choices=STORES, default="blanco")
+    p.add_argument("--backups", type=Path)
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--catalog-cleanup", action="store_true",
+                      help="use the same reviewed catalog rules as Windows setup")
+    mode.add_argument("--preview-cleanup", action="store_true",
+                   help="apply current proposals only to disposable SQLite copies")
+    p.add_argument("--zip", type=Path)
+    p.add_argument("--no-ocr", action="store_true")
+    p.add_argument("--overwrite-existing", action="store_true",
+                   help="overwrite existing products.label_text values during apply-labels")
+    args = p.parse_args()
+    if sys.platform != "linux":
+        p.error("Linux only")
+    if (args.preview_cleanup or args.catalog_cleanup) and args.command != "apply":
+        p.error("cleanup options require apply")
+    if args.backups and args.command != "inspect":
+        p.error("--backups requires inspect")
+    if (args.zip or args.no_ocr) and args.command != "labels":
+        p.error("--zip and --no-ocr require labels")
+    if args.overwrite_existing and args.command != "apply-labels":
+        p.error("--overwrite-existing requires apply-labels")
+    os.umask(0o077)
+    os.environ.update(RUSTUP_HOME="/data/Apps/rustup", CARGO_TARGET_DIR=str(ROOT / "target"))
+    os.environ.pop("POS_DESKTOP_AUTO_PROFILE", None)
+    home = BASE / args.session
+    home.mkdir(parents=True, exist_ok=True)
+    lock = (home / ".lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("Close this POS session before continuing")
+    plan, data = home / "plan", home / "data"
+    db = data / f"pos-{args.store}.db"
+    print(f"Private session: {home}", flush=True)
+    if args.command == "inspect":
+        if plan.exists():
+            sys.exit("Plan exists. Choose a new --session")
+        build("fdb-migrator")
+        inspect(plan, args.backups or BACKUPS)
+        return
+    if args.command == "apply":
+        if not plan.is_dir() or data.exists():
+            sys.exit("Apply requires an inspected session without existing exports")
+        build("fdb-migrator")
+        with tempfile.TemporaryDirectory(dir=home) as tmp:
+            output = Path(tmp) / "data"
+            if args.preview_cleanup:
+                if (plan / "cleanup-approved.csv").exists():
+                    p.error("Reviewed approval already present. Omit --preview-cleanup")
+                plan = shutil.copytree(plan, Path(tmp) / "preview")
+                shutil.copyfile(plan / "cleanup-review.csv", plan / "cleanup-approved.csv")
+            flags = ["--catalog-cleanup"] if args.catalog_cleanup else []
+            run(MIGRATOR, "apply", "--sqlite-only", *flags, "--plan", plan,
+                "--export-sqlite-dir", output)
+            if args.preview_cleanup:
+                (output / "UNREVIEWED-CLEANUP-PREVIEW").touch()
+            output.rename(data)
+        return
+    if not db.is_file():
+        sys.exit("Run inspect, review the plan, then run apply for this session")
+    if (data / "UNREVIEWED-CLEANUP-PREVIEW").exists():
+        print("Using an unreviewed cleanup preview", flush=True)
+    if args.command == "run":
+        with sqlite3.connect(db) as conn:
+            for key, raw in conn.execute("SELECT key,value_json FROM app_settings"):
+                if key in ("server_url", "sync_token", "printer_serial_port") and json.loads(raw):
+                    sys.exit(f"Refusing non-local setting: {key}")
+                if key in ("printer_name", "label_printer_name") and json.loads(raw) != "MOCK":
+                    sys.exit("Refusing a physical printer")
+        build("pos-desktop")
+        profile = home / args.store
+        run(BIN / "pos-desktop", cwd=home, POS_DESKTOP_DB_PATH=str(db),
+            XDG_DATA_HOME=str(profile / "share"), XDG_CONFIG_HOME=str(profile / "config"),
+            XDG_CACHE_HOME=str(profile / "cache"), XDG_STATE_HOME=str(profile / "state"))
+        return
+    build("fdb-migrator")
+    kind = "barcodes" if args.no_ocr else "labels"
+    reports = home / f"{kind}-{args.store}"
+    cmd = [MIGRATOR, "reconcile-labels", "--sqlite", db]
+    if args.command == "apply-labels":
+        apply_cmd = [*cmd, "--from-csv", reports / "reconcile-matched.csv", "--apply",
+                     "--out-dir", reports / "applied"]
+        if args.overwrite_existing:
+            apply_cmd.append("--overwrite-existing")
+        run(*apply_cmd)
+        return
+    archive = args.zip or DOWNLOADS / "etiquetas.zip"
+    if not args.zip and not archive.exists():
+        archive = DOWNLOADS / "codigos.zip"
+    print(f"Label source: {archive}", flush=True)
+    if reports.exists():
+        sys.exit("Label report exists. Preserve edits and use another session")
+    if args.no_ocr:
+        cmd.append("--no-ocr")
+    elif not shutil.which("tesseract"):
+        ocr = BASE / "ocr/usr"
+        if not (ocr / "bin/tesseract").is_file():
+            sys.exit("Install Tesseract with spa+eng data or use --no-ocr")
+        os.environ.update(PATH=f"{ocr}/bin:{os.environ['PATH']}",
+                          LD_LIBRARY_PATH=str(ocr / "lib"),
+                          TESSDATA_PREFIX=str(ocr / "share/tessdata"))
+    with tempfile.TemporaryDirectory(dir=home) as tmp:
+        out = Path(tmp) / "reports"
+        run(*cmd, "--zip", archive, "--out-dir", out, TMPDIR=tmp)
+        summary = out / "reconcile-summary.json"
+        result = json.loads(summary.read_text())
+        result["out_dir"] = str(reports)
+        summary.write_text(json.dumps(result, indent=2) + "\n")
+        out.rename(reports)
+        print(f"Reports: {reports}")
+
+
+def session_name(name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name) or name == "ocr":
+        raise argparse.ArgumentTypeError("Use a simple session name (ocr is reserved)")
+    return name
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.CalledProcessError, zipfile.BadZipFile, sqlite3.Error) as err:
+        sys.exit(str(err))

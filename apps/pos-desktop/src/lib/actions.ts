@@ -8,8 +8,10 @@ export const actions = {
   F5: 'F5 Corte',
   F6: 'F6 Configuración',
   F7: 'F7 Historial',
+  F8: 'F8 Pendiente',
   F9: 'F9 Cambio',
   F10: 'F10 Reimprimir',
+  F11: 'F11 Descuento',
   F12: 'F12 Cobrar',
 } as const;
 

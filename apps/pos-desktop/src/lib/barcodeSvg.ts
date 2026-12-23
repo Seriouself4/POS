@@ -1,4 +1,4 @@
-export const MAX_LABEL_TEXT_CHARS = 28;
+export const MAX_LABEL_TEXT_CHARS = 80;
 export const DEFAULT_LABEL_WIDTH_DOTS = 400;
 export const DEFAULT_LABEL_HEIGHT_DOTS = 200;
 export const DEFAULT_LABEL_GAP_DOTS = 24;
@@ -11,6 +11,13 @@ export interface Code128EncodedBars {
   narrow: number;
 }
 
+export interface LabelTextLineLayout {
+  text: string;
+  x: number;
+  y: number;
+  anchorX: number;
+}
+
 export interface LabelTextElementLayout {
   text: string;
   x: number;
@@ -19,6 +26,8 @@ export interface LabelTextElementLayout {
   charHeight: number;
   align: 'left' | 'center' | 'right';
   anchorX: number;
+  font?: number;
+  lines?: LabelTextLineLayout[];
 }
 
 export interface LabelRectElementLayout {
@@ -350,6 +359,102 @@ export function encodeCode128AutoBars(value: string): Code128EncodedBars | null 
   return { bars, modules, narrow };
 }
 
+function wrapIntoTwoLines(text: string, maxChars: number): [string, string] | null {
+  const words = text.split(/\s+/).filter(Boolean);
+  let line1 = '';
+  let idx = 0;
+  while (idx < words.length) {
+    const word = words[idx];
+    const nextLen = line1 ? line1.length + 1 + word.length : word.length;
+    if (nextLen <= maxChars) {
+      line1 = line1 ? `${line1} ${word}` : word;
+      idx++;
+    } else {
+      break;
+    }
+  }
+  if (!line1) return null;
+  const line2 = words.slice(idx).join(' ');
+  if (!line2 || line2.length > maxChars) return null;
+  return [line1, line2];
+}
+
+function hardSplitTwoLines(text: string, maxChars: number): [string, string] {
+  const l1 = text.slice(0, maxChars).trimEnd();
+  const l2 = text.slice(maxChars, maxChars * 2).trimStart();
+  return [l1, l2];
+}
+
+function computeAdaptiveDescLayout(
+  text: string,
+  align: 'left' | 'center',
+  anchorX: number,
+): LabelTextElementLayout {
+  let font = 4;
+  let charWidth = 14;
+  let charHeight = 24;
+  let rawLines: Array<{ text: string; y: number }>;
+
+  if (text.length <= 26) {
+    font = 4;
+    charWidth = 14;
+    charHeight = 24;
+    rawLines = [{ text, y: 8 }];
+  } else if (text.length <= 30) {
+    font = 3;
+    charWidth = 12;
+    charHeight = 20;
+    rawLines = [{ text, y: 10 }];
+  } else if (text.length <= 36) {
+    font = 2;
+    charWidth = 10;
+    charHeight = 16;
+    rawLines = [{ text, y: 12 }];
+  } else {
+    const wrapped36 = text.length <= 72 ? wrapIntoTwoLines(text, 36) : null;
+    if (wrapped36) {
+      font = 2;
+      charWidth = 10;
+      charHeight = 16;
+      rawLines = [
+        { text: wrapped36[0], y: 4 },
+        { text: wrapped36[1], y: 21 },
+      ];
+    } else {
+      const [l1, l2] = wrapIntoTwoLines(text, 46) ?? hardSplitTwoLines(text, 46);
+      font = 1;
+      charWidth = 8;
+      charHeight = 12;
+      rawLines = [{ text: l1, y: 6 }];
+      if (l2) {
+        rawLines.push({ text: l2, y: 20 });
+      }
+    }
+  }
+
+  const lines: LabelTextLineLayout[] = rawLines.map((line) => ({
+    text: line.text,
+    x:
+      align === 'center'
+        ? Math.max(16, anchorX - Math.floor((line.text.length * charWidth) / 2))
+        : anchorX,
+    y: line.y,
+    anchorX,
+  }));
+
+  return {
+    text,
+    x: lines[0]?.x ?? anchorX,
+    y: lines[0]?.y ?? 8,
+    charWidth,
+    charHeight,
+    align,
+    anchorX,
+    font,
+    lines,
+  };
+}
+
 export function buildBarcodeLabelLayout(input: {
   barcode: string;
   labelText?: string | null;
@@ -369,12 +474,7 @@ export function buildBarcodeLabelLayout(input: {
   const priceText = formatLabelPrice(input.priceCents);
 
   if (symbology === 'upc_e') {
-    const descCharWidth = descText.length <= 26 ? 14 : 12;
-    const descCharHeight = descText.length <= 26 ? 24 : 20;
-    const descX = Math.max(
-      16,
-      200 - Math.floor((descText.length * descCharWidth) / 2),
-    );
+    const desc = computeAdaptiveDescLayout(descText, 'center', 200);
 
     const barsArray = encodeUpceBars(rawBarcode) ?? [];
     const barPattern = barsArray.join('');
@@ -382,10 +482,10 @@ export function buildBarcodeLabelLayout(input: {
     const totalWidth = barsArray.length * moduleWidth; // 51 * 4 = 204 -> x=36..240
 
     const hriText = `${rawBarcode[0]} ${rawBarcode.slice(1, 7)} ${rawBarcode[7]}`;
-    const hriCharWidth = 12;
-    const hriCharHeight = 20;
+    const hriCharWidth = 14;
+    const hriCharHeight = 24;
     const hriX = Math.max(
-      16,
+      0,
       138 - Math.floor((hriText.length * hriCharWidth) / 2),
     );
 
@@ -397,15 +497,7 @@ export function buildBarcodeLabelLayout(input: {
       width,
       height,
       symbology,
-      desc: {
-        text: descText,
-        x: descX,
-        y: 8,
-        charWidth: descCharWidth,
-        charHeight: descCharHeight,
-        align: 'center',
-        anchorX: 200,
-      },
+      desc,
       hairline: {
         x: 16,
         y: 38,
@@ -442,8 +534,7 @@ export function buildBarcodeLabelLayout(input: {
   }
 
   // Code 128 fallback layout
-  const descCharWidth = descText.length <= 26 ? 14 : 12;
-  const descCharHeight = descText.length <= 26 ? 24 : 20;
+  const desc = computeAdaptiveDescLayout(descText, 'left', 16);
 
   const encoded = encodeCode128AutoBars(rawBarcode);
   const moduleWidth = encoded?.narrow ?? 1;
@@ -462,15 +553,7 @@ export function buildBarcodeLabelLayout(input: {
     width,
     height,
     symbology,
-    desc: {
-      text: descText,
-      x: 16,
-      y: 8,
-      charWidth: descCharWidth,
-      charHeight: descCharHeight,
-      align: 'left',
-      anchorX: 16,
-    },
+    desc,
     hairline: null,
     price: {
       text: priceText,

@@ -112,6 +112,7 @@ export interface SaleItemInput {
   productId: string;
   qty: number;
   unitPriceCents: number;
+  discountCents?: number;
 }
 
 export interface PaymentInput {
@@ -126,6 +127,17 @@ export interface CreateSaleInput {
   payments: PaymentInput[];
   cashierName: string;
   printReceipt?: boolean;
+  discountAuthPin?: string | null;
+}
+
+export interface DiscountPinVerifyDto {
+  valid: boolean;
+  authorizerName?: string | null;
+}
+
+export interface ProductDeleteInfo {
+  lastTransactionAt: string | null;
+  openLayawayCount: number;
 }
 
 export interface SaleReceiptDto {
@@ -312,6 +324,10 @@ export interface CorteSummaryDto {
   totalCardCents?: number;
   totalTransferCents?: number;
   totalVoucherCents?: number;
+  openingCashCents?: number;
+  storeId?: string | null;
+  storeName?: string | null;
+  latestCorteClosedAt?: string | null;
 }
 
 export interface CorteClosedDto {
@@ -326,6 +342,21 @@ export interface CartLine {
   product: ProductStockDto;
   qty: number;
   unitPriceCents: number;
+  discountCents: number;
+}
+
+export interface VentaTicket {
+  id: string;
+  number: number;
+  items: CartLine[];
+  selectedIdx: number;
+  discountAuthPin?: string;
+}
+
+export interface LastSaleSummary {
+  totalCents: number;
+  paidCents: number;
+  changeCents: number;
 }
 
 export type SalesGroupBy =
@@ -430,6 +461,12 @@ export interface InventorySummaryItem extends Omit<InventorySummaryTotals, 'skuC
   minStock: number;
   storeId: string;
   storeName: string;
+}
+
+export interface InventoryFilterOptionsDto {
+  estilos: string[];
+  sizes: string[];
+  categories: string[];
 }
 
 export interface InventorySummaryDto {

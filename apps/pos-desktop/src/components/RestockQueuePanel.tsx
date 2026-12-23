@@ -243,22 +243,8 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
     }, 0);
   }
 
-  const restockCompletion = useTabCompletion<ProductStockDto>({
-    query: scanBarcode,
-    fetchSuggestions: (q) => completeProducts(q, 'barcode_or_name', 20),
-    getCanonicalText: (p) => p.barcode || p.name,
-    onFillText: (text) => setScanBarcode(text),
-    onSelect: (p) => selectScannedProduct(p),
-    isBarcodeField: true,
-  });
-
-  async function handleBarcodeKeyDown(
-    e: React.KeyboardEvent<HTMLInputElement>,
-  ) {
-    restockCompletion.onKeyDown(e);
-    if (e.key !== 'Enter' || e.defaultPrevented) return;
-    e.preventDefault();
-    const code = scanBarcode.trim();
+  async function handleBarcodeEnterNoMatch(rawCode: string) {
+    const code = rawCode.trim();
     if (!code) return;
     try {
       const exact = await resolveBarcodeProduct(code);
@@ -275,6 +261,18 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
       );
     }
   }
+
+  const restockCompletion = useTabCompletion<ProductStockDto>({
+    query: scanBarcode,
+    fetchSuggestions: (q) => completeProducts(q, 'barcode_or_name', 20),
+    getCanonicalText: (p) => p.barcode || p.name,
+    onFillText: (text) => setScanBarcode(text),
+    onSelect: (p) => selectScannedProduct(p),
+    onEnterNoMatch: (code) => {
+      void handleBarcodeEnterNoMatch(code);
+    },
+    isBarcodeField: true,
+  });
 
   async function submitQuickScan() {
     if (!selectedStoreId) return;
@@ -542,7 +540,8 @@ export const RestockQueuePanel: React.FC<RestockQueuePanelProps> = ({
                   setScanBarcode(e.target.value);
                   setScannedProduct(null);
                 }}
-                onKeyDown={(e) => void handleBarcodeKeyDown(e)}
+                onKeyDown={restockCompletion.onKeyDown}
+                onFocus={restockCompletion.onFocus}
                 onBlur={restockCompletion.onBlur}
                 placeholder="Escanea o escribe código de barras y presiona Enter..."
                 style={{ width: '100%' }}

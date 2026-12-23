@@ -63,7 +63,7 @@ export function SalesHeatmap({ report, includeApprox, onIncludeApproxChange, met
     setSelected(null); setPreview(null); setFocused(null); setPage(0); setCopyStatus('');
   }, [report, includeApprox, range]);
 
-  const { cells, missing, total, bucketed, approxCount } = useMemo(() => {
+  const { cells, missing, total, bucketed, approxCount, previews, hourly, activeHours } = useMemo(() => {
     const cells: Cell[] = Array.from({ length: 168 }, (_, idx) => ({
       weekday: Math.floor(idx / 24) + 1, hour: idx % 24,
       state: 'out_of_range', ...emptyTotals(), approxCount: 0, rows: [],
@@ -93,12 +93,18 @@ export function SalesHeatmap({ report, includeApprox, onIncludeApproxChange, met
       if (cell) { cell.rows.push(row); addRow(bucketed, row); }
       else missing.push(row);
     }
-    for (const cell of cells) {
+    const hourly = Array.from({ length: 24 }, () => ({ ...emptyTotals(), covered: false }));
+    const activeHours: number[] = [];
+    const previews = cells.map(cell => {
+      if (cell.rows.length) activeHours.push(cell.hour);
       if (cell.state === 'active' && !cell.rows.length) cell.state = 'zero';
-    }
-    return { cells, missing, total, bucketed, approxCount };
+      const hour = hourly[cell.hour];
+      hour.covered ||= cell.state !== 'out_of_range';
+      for (const [key] of metrics) hour[key] += cell[key];
+      return cell.state === 'out_of_range' ? 'Fuera del periodo seleccionado' : `${describe(cell)} · ${cell.approxCount} aproximadas`;
+    });
+    return { cells, missing, total, bucketed, approxCount, previews, hourly, activeHours };
   }, [report, includeApprox]);
-  const activeHours = cells.filter(cell => cell.rows.length > 0).map(cell => cell.hour);
   const start = range === 'all' ? 0 : activeHours.length ? Math.min(...activeHours) : 8;
   const end = range === 'all' ? 23 : activeHours.length ? Math.max(...activeHours) : 20;
   const hours = Array.from({ length: end - start + 1 }, (_, i) => i + start);
@@ -108,7 +114,6 @@ export function SalesHeatmap({ report, includeApprox, onIncludeApproxChange, met
   const selectedHeading = selected === 'missing' ? 'Sin hora registrada' : selectedCell ? `${days[selectedCell.weekday - 1]} · ${hourLabel(selectedCell.hour)}:00–${hourLabel(selectedCell.hour)}:59` : 'Seleccione una celda';
   const selectionSummary = selectedCell?.state === 'out_of_range' ? 'Fuera del periodo seleccionado' : describe(totals(selectedRows));
   const previewCell = preview === null ? null : cells[preview];
-  const previewText = (cell: Cell) => cell.state === 'out_of_range' ? 'Fuera del periodo seleccionado' : `${describe(cell)} · ${cell.approxCount} aproximadas`;
   const choose = (value: number | 'missing' | null) => { setSelected(value); setPage(0); setCopyStatus(''); };
   function move(event: KeyboardEvent, day: number, hour: number) {
     const directions: Record<string, [number, number]> = { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [-1, 0], ArrowDown: [1, 0] };
@@ -146,10 +151,10 @@ export function SalesHeatmap({ report, includeApprox, onIncludeApproxChange, met
               return <tr key={day}><th scope="row">{day}</th>{hours.map(hour => {
                 const cell = row[hour]; const key = keyOf(idx + 1, hour); const value = cell[metric];
                 const shade = cell.state === 'out_of_range' ? 'outside' : value < 0 ? 'negative' : value === 0 ? 'zero' : value / max > .66 ? 'high' : value / max > .33 ? 'medium' : 'low';
-                return <td key={hour} role="presentation"><button type="button" role="gridcell" data-weekday={idx + 1} data-hour={hour} data-state={cell.state} className={`heatmap-cell ${shade}`} aria-selected={selected === key} aria-label={`${day} ${hour} horas: ${previewText(cell)}`} tabIndex={key === (focused ?? start) ? 0 : -1} title={`${day} ${hourLabel(hour)}:00 · ${previewText(cell)}`} ref={node => { if (node) buttons.current.set(key, node); else buttons.current.delete(key); }} onMouseEnter={() => setPreview(key)} onFocus={() => { setFocused(key); setPreview(key); }} onKeyDown={event => move(event, idx + 1, hour)} onClick={() => choose(key)}>{cell.state === 'out_of_range' ? '—' : value === 0 && metric === 'revenueCents' ? '$0' : format(value, metric)}{cell.approxCount > 0 && <sup>*</sup>}</button></td>;
+                return <td key={hour} role="presentation"><button type="button" role="gridcell" data-weekday={idx + 1} data-hour={hour} data-state={cell.state} className={`heatmap-cell ${shade}`} aria-selected={selected === key} aria-label={`${day} ${hour} horas: ${previews[key]}`} tabIndex={key === (focused ?? start) ? 0 : -1} title={`${day} ${hourLabel(hour)}:00 · ${previews[key]}`} ref={node => { if (node) buttons.current.set(key, node); else buttons.current.delete(key); }} onMouseEnter={() => setPreview(key)} onFocus={() => { setFocused(key); setPreview(key); }} onKeyDown={event => move(event, idx + 1, hour)} onClick={() => choose(key)}>{cell.state === 'out_of_range' ? '—' : value === 0 && metric === 'revenueCents' ? '$0' : format(value, metric)}{cell.approxCount > 0 && <sup>*</sup>}</button></td>;
               })}<td className="heatmap-total">{row.every(cell => cell.state === 'out_of_range') ? '—' : format(row.reduce((sum, cell) => sum + cell[metric], 0), metric)}</td></tr>;
             })}</tbody>
-            <tfoot><tr><th>Total</th>{hours.map(hour => <td key={hour} className="heatmap-total">{cells.filter(cell => cell.hour === hour).every(cell => cell.state === 'out_of_range') ? '—' : format(cells.filter(cell => cell.hour === hour).reduce((sum, cell) => sum + cell[metric], 0), metric)}</td>)}<td className="heatmap-total">{format(bucketed[metric], metric)}</td></tr></tfoot>
+            <tfoot><tr><th>Total</th>{hours.map(hour => <td key={hour} className="heatmap-total">{hourly[hour].covered ? format(hourly[hour][metric], metric) : '—'}</td>)}<td className="heatmap-total">{format(bucketed[metric], metric)}</td></tr></tfoot>
           </table>
         </div>
         <div className="heatmap-compact-days" data-testid="heatmap-compact-days">
@@ -161,7 +166,7 @@ export function SalesHeatmap({ report, includeApprox, onIncludeApproxChange, met
             let peakCell: Cell | null = null;
             for (const candidate of row) {
               if (candidate.rows.length === 0) continue;
-              if (!peakCell || candidate[metric] > peakCell[metric] || (candidate[metric] === peakCell[metric] && Math.abs(candidate[metric]) > Math.abs(peakCell[metric]))) {
+              if (!peakCell || candidate[metric] > peakCell[metric]) {
                 peakCell = candidate;
               }
             }
@@ -173,7 +178,7 @@ export function SalesHeatmap({ report, includeApprox, onIncludeApproxChange, met
             </button>;
           })}
         </div>
-        <div className="heatmap-readout" aria-live="polite">{previewCell ? <><strong>{days[previewCell.weekday - 1]} · {hourLabel(previewCell.hour)}:00–{hourLabel(previewCell.hour)}:59</strong><span>{previewText(previewCell)}</span></> : <span>Mapa · {describe(bucketed)}</span>}</div>
+        <div className="heatmap-readout" aria-live="polite">{previewCell ? <><strong>{days[previewCell.weekday - 1]} · {hourLabel(previewCell.hour)}:00–{hourLabel(previewCell.hour)}:59</strong><span>{previews[keyOf(previewCell.weekday, previewCell.hour)]}</span></> : <span>Mapa · {describe(bucketed)}</span>}</div>
         <div className="heatmap-legend">{[['zero', 'Cero'], ['low', 'Bajo'], ['medium', 'Medio'], ['high', `Alto (${format(max, metric)})`], ['negative', 'Negativo'], ['outside', '— Fuera del periodo']].map(([css, label]) => <span key={css}><i className={css} /> {label}</span>)}</div>
         {approxCount > 0 && <p className="heatmap-approx">* {approxCount} registros históricos con hora aproximada{!includeApprox && ' (excluidos)'}. En apartados históricos la fecha puede corresponder a la migración.</p>}
         <p>Los ajustes por cambio no suman al conteo de ventas, pero sí se reflejan en ingresos y prendas netas. Zona local de la caja ({report.resolvedTimezone}).</p>

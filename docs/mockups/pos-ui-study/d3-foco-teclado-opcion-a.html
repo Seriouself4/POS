@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>D3 · Opción A · Foco y teclado</title>
+  <link rel="stylesheet" href="heatmap.css">
+  <link rel="stylesheet" href="hub.css">
+  <link rel="stylesheet" href="study.css">
+</head>
+<body>
+  <header>
+    <strong>POS · Foco y navegación por teclado</strong>
+    <div class="study-header-links">
+      <span class="variant-tag is-a">D3-A · Conservadora</span>
+      <a href="index.html" data-keep-params>← Volver a decisiones</a>
+    </div>
+  </header>
+  <nav class="variant-bar" aria-label="Variantes de D3">
+    <div class="variant-pills">
+      <span>D3 · Foco y teclado:</span>
+      <a class="variant-pill is-base" href="d3-foco-teclado-baseline.html" data-keep-params>BASE · Actual</a>
+      <a class="variant-pill" href="d3-foco-teclado-opcion-a.html" aria-current="page" data-keep-params>Opción A · Conservadora</a>
+      <a class="variant-pill" href="d3-foco-teclado-opcion-b.html" data-keep-params>Opción B · Moderna</a>
+    </div>
+    <span class="subtle">Simulación local · usa F1–F7 y Tab</span>
+  </nav>
+  <div class="controls">
+    <label>Resolución <select id="viewport"></select></label>
+    <label>Tamaño de texto <select id="scale"></select></label>
+    <button id="reset" type="button">Restablecer</button>
+  </div>
+
+  <main class="shell">
+    <div class="heading">
+      <div>
+        <p class="eyebrow">Decisión D3 · Opción A (Conservadora)</p>
+        <h1>Foco inicial garantizado en cada módulo</h1>
+        <p class="subtle">Al cambiar por clic o con <kbd>F1</kbd>–<kbd>F7</kbd>, el cursor entra directamente al control principal de trabajo sin exigir pulsaciones extra de <kbd>Tab</kbd>.</p>
+      </div>
+      <span class="status-pill status-active">7 de 7 módulos con foco</span>
+    </div>
+
+    <nav class="pos-nav" id="pos-nav-header" aria-label="Módulos del POS">
+      <button type="button" class="pos-nav-btn" data-view="venta" aria-current="true"><kbd>F1</kbd> Venta</button>
+      <button type="button" class="pos-nav-btn" data-view="clientes"><kbd>F2</kbd> Clientes</button>
+      <button type="button" class="pos-nav-btn" data-view="productos"><kbd>F3</kbd> Productos</button>
+      <button type="button" class="pos-nav-btn" data-view="inventario"><kbd>F4</kbd> Inventario</button>
+      <button type="button" class="pos-nav-btn" data-view="corte"><kbd>F5</kbd> Corte</button>
+      <button type="button" class="pos-nav-btn" data-view="config"><kbd>F6</kbd> Configuración</button>
+      <button type="button" class="pos-nav-btn" data-view="historial"><kbd>F7</kbd> Historial</button>
+    </nav>
+
+    <section class="focus-banner" aria-label="Monitor de foco en tiempo real">
+      <div>
+        <span class="subtle">Elemento con foco</span><br>
+        <span id="focusReadout" class="focus-readout-val">#sales-barcode-input</span>
+      </div>
+      <div>
+        <span class="subtle">Resultado de salto</span><br>
+        <strong id="focusResult">Correcto: cursor listo en Venta</strong>
+      </div>
+      <div>
+        <span class="subtle">Orden de Tab en la vista</span>
+        <ol class="tab-order-list" id="tabOrderList"></ol>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="sim-view" data-panel="venta">
+        <h2>F1 · Venta</h2>
+        <div class="sim-primary-grid">
+          <div class="cfg-field">
+            <label for="sales-barcode-input">Código de barras o SKU</label>
+            <input id="sales-barcode-input" type="text" placeholder="Escanea prenda o escribe SKU">
+          </div>
+          <div class="cfg-field">
+            <label for="sales-qty">Cantidad</label>
+            <input id="sales-qty" type="number" min="1" value="1">
+          </div>
+          <button type="button" id="sales-pay-btn" class="primary">Cobrar ticket</button>
+        </div>
+        <p class="subtle">Total actual: $1,240.00 · 2 prendas en mostrador.</p>
+      </div>
+
+      <div class="sim-view" data-panel="clientes" hidden>
+        <h2>F2 · Clientes y apartados</h2>
+        <div class="sim-primary-grid">
+          <div class="cfg-field">
+            <label for="clientes-search">Buscar cliente o folio</label>
+            <input id="clientes-search" type="search" placeholder="Ej. Mariana Ruiz o AP-1024">
+          </div>
+          <button type="button" id="clientes-new-btn">Nuevo apartado</button>
+        </div>
+        <p class="subtle">Listo para teclear el nombre o folio inmediatamente al pulsar F2.</p>
+      </div>
+
+      <div class="sim-view" data-panel="productos" hidden>
+        <h2>F3 · Productos</h2>
+        <div class="sim-primary-grid">
+          <div class="cfg-field">
+            <label for="productos-search">Buscar producto</label>
+            <input id="productos-search" type="search" placeholder="Nombre, talla o código">
+          </div>
+          <button type="button" id="productos-add-btn">Alta rápida</button>
+        </div>
+        <p class="subtle">Catálogo activo con 1,482 prendas cargadas en local.</p>
+      </div>
+
+      <div class="sim-view" data-panel="inventario" hidden>
+        <h2>F4 · Inventario</h2>
+        <div class="sim-primary-grid">
+          <div class="cfg-field">
+            <label for="inventario-search">Filtrar existencia</label>
+            <input id="inventario-search" type="search" placeholder="SKU o categoría">
+          </div>
+          <button type="button" id="inventario-count-btn">Registrar conteo</button>
+        </div>
+        <p class="subtle">Escribe un SKU para revisar existencias y movimientos recientes.</p>
+      </div>
+
+      <div class="sim-view" data-panel="corte" hidden>
+        <h2>F5 · Corte de caja</h2>
+        <div class="sim-primary-grid">
+          <div class="cfg-field">
+            <label for="corte-start">Fondo inicial ($)</label>
+            <input id="corte-start" type="number" step="0.01" value="1500.00">
+          </div>
+          <button type="button" id="corte-close-btn" class="primary">Cerrar turno</button>
+        </div>
+        <p class="subtle">Permite capturar el efectivo inicial sin tocar el ratón.</p>
+      </div>
+
+      <div class="sim-view" data-panel="config" hidden>
+        <h2>F6 · Configuración</h2>
+        <div class="sim-primary-grid">
+          <div class="cfg-field">
+            <label for="cfg-search">Buscar ajuste</label>
+            <input id="cfg-search" type="search" placeholder="Impresora, puerto o sync">
+          </div>
+          <button type="button" id="cfg-save-btn">Guardar cambios</button>
+        </div>
+        <p class="subtle">Encuentra impresoras, puertos o credenciales escribiendo de inmediato.</p>
+      </div>
+
+      <div class="sim-view" data-panel="historial" hidden>
+        <h2>F7 · Historial de ventas</h2>
+        <div class="sim-primary-grid">
+          <div class="cfg-field">
+            <label for="history-date">Fecha de consulta</label>
+            <input id="history-date" type="date" value="2026-12-21">
+          </div>
+          <button type="button" id="history-export-btn">Exportar CSV</button>
+        </div>
+        <p class="subtle">Mantiene el foco inmediato en la fecha de consulta.</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="viewport.js"></script>
+  <script src="study.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      var views = {
+        venta: { key: 'F1', label: 'Venta', target: 'sales-barcode-input', order: ['sales-barcode-input', 'sales-qty', 'sales-pay-btn'] },
+        clientes: { key: 'F2', label: 'Clientes', target: 'clientes-search', order: ['clientes-search', 'clientes-new-btn'] },
+        productos: { key: 'F3', label: 'Productos', target: 'productos-search', order: ['productos-search', 'productos-add-btn'] },
+        inventario: { key: 'F4', label: 'Inventario', target: 'inventario-search', order: ['inventario-search', 'inventario-count-btn'] },
+        corte: { key: 'F5', label: 'Corte', target: 'corte-start', order: ['corte-start', 'corte-close-btn'] },
+        config: { key: 'F6', label: 'Configuración', target: 'cfg-search', order: ['cfg-search', 'cfg-save-btn'] },
+        historial: { key: 'F7', label: 'Historial', target: 'history-date', order: ['history-date', 'history-export-btn'] }
+      };
+
+      var activeView = 'venta';
+      var navBtns = document.querySelectorAll('.pos-nav-btn');
+      var panels = document.querySelectorAll('.sim-view');
+      var readout = document.getElementById('focusReadout');
+      var resultEl = document.getElementById('focusResult');
+      var tabOrderEl = document.getElementById('tabOrderList');
+
+      function updateFocusUI(el, customText) {
+        var id = el && el.id ? '#' + el.id : el ? el.tagName.toLowerCase() : 'sin foco';
+        var meta = views[activeView];
+        readout.textContent = id;
+        readout.className = 'focus-readout-val';
+        resultEl.textContent = customText || ('Foco activo en ' + meta.label + ' (' + id + ')');
+        tabOrderEl.innerHTML = '';
+        meta.order.forEach(function (itemId) {
+          var li = document.createElement('li');
+          li.textContent = '#' + itemId;
+          if (el && el.id === itemId) li.className = 'is-current';
+          tabOrderEl.appendChild(li);
+        });
+      }
+
+      function switchView(viewKey) {
+        activeView = viewKey;
+        var meta = views[viewKey];
+        navBtns.forEach(function (b) {
+          b.setAttribute('aria-current', String(b.getAttribute('data-view') === viewKey));
+        });
+        panels.forEach(function (p) {
+          p.hidden = p.getAttribute('data-panel') !== viewKey;
+        });
+        var targetEl = document.getElementById(meta.target);
+        if (targetEl) targetEl.focus();
+        updateFocusUI(targetEl, 'Correcto: ' + meta.key + ' enfocó #' + meta.target);
+      }
+
+      navBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          switchView(btn.getAttribute('data-view'));
+        });
+      });
+
+      document.addEventListener('focusin', function (event) {
+        updateFocusUI(event.target);
+      });
+
+      var keyMap = { F1: 'venta', F2: 'clientes', F3: 'productos', F4: 'inventario', F5: 'corte', F6: 'config', F7: 'historial' };
+      document.addEventListener('keydown', function (event) {
+        if (keyMap[event.key]) {
+          event.preventDefault();
+          switchView(keyMap[event.key]);
+        }
+      });
+
+      switchView('venta');
+    })();
+  </script>
+</body>
+</html>

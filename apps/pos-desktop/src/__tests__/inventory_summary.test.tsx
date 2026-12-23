@@ -7,6 +7,7 @@ import * as ipc from '../lib/ipc';
 import type { InventorySummaryDto, InventorySummaryItem, StoreDto, StoreStatusDto } from '../types/pos';
 
 vi.mock('../lib/ipc', () => ({
+  getInventoryFilterOptions: vi.fn(),
   getInventorySummary: vi.fn(),
   exportInventorySummaryCsv: vi.fn(),
   downloadCsv: vi.fn(),
@@ -48,6 +49,7 @@ function panel(grants: Grant[]) {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  mocked.getInventoryFilterOptions.mockResolvedValue({ estilos: ['Pantalón'], sizes: ['30', '36'], categories: ['Mezclilla'] });
   mocked.getInventorySummary.mockImplementation(async (query) => ({ ...report, groupBy: query.groupBy }));
   mocked.listInventory.mockResolvedValue([]);
   mocked.listStores.mockResolvedValue(stores);
@@ -81,10 +83,13 @@ describe('Inventory summary', () => {
       fireEvent.change(screen.getByLabelText('Agrupar por'), { target: { value: groupBy } });
       await waitFor(() => expect(mocked.getInventorySummary).toHaveBeenLastCalledWith(expect.objectContaining({ groupBy, storeId: 'master' })));
     }
-    for (const [label, value] of [['Color tela', 'Stretch indigo'], ['Color', 'str bleach hs'], ['Estilo', 'Pantalón'], ['Talla', '30'], ['Categoría', 'Mezclilla'], ['Buscar SKU, código o prenda', 'P-1'], ['Existencias', 'low_stock']]) {
+    expect(screen.queryByLabelText('Color tela')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Color')).not.toBeInTheDocument();
+    await screen.findByRole('option', { name: 'Pantalón' });
+    for (const [label, value] of [['Estilo', 'Pantalón'], ['Talla', '30'], ['Categoría', 'Mezclilla'], ['Buscar SKU, código o prenda', 'P-1'], ['Existencias', 'low_stock']]) {
       fireEvent.change(screen.getByLabelText(label), { target: { value } });
     }
-    const expectedQuery = { storeId: 'master', groupBy: 'color_tela', colorTela: 'Stretch indigo', color: 'str bleach hs', estilo: 'Pantalón', size: '30', category: 'Mezclilla', search: 'P-1', stockFilter: 'low_stock' };
+    const expectedQuery = { storeId: 'master', groupBy: 'color_tela', estilo: 'Pantalón', size: '30', category: 'Mezclilla', search: 'P-1', stockFilter: 'low_stock' };
     await waitFor(() => expect(mocked.getInventorySummary).toHaveBeenLastCalledWith(expectedQuery));
     await waitFor(() => expect(screen.getByRole('button', { name: 'Exportar CSV' })).toBeEnabled());
     fireEvent.click(screen.getByRole('button', { name: 'Exportar CSV' }));

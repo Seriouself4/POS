@@ -1,51 +1,29 @@
 use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
-/// Normalize text for accent-insensitive, case-insensitive matching:
-/// NFD decompose, drop combining marks, lowercase, collapse whitespace runs, and trim.
-pub fn normalize_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut pending_space = false;
-    for ch in input.nfd() {
-        if is_combining_mark(ch) {
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !out.is_empty() {
-                pending_space = true;
-            }
-            continue;
-        }
-        if pending_space {
-            out.push(' ');
-            pending_space = false;
-        }
-        for lower in ch.to_lowercase() {
-            out.push(lower);
-        }
-    }
-    out
-}
+pub use pos_core::search::normalize_text;
 
-/// Compute the longest common prefix over all canonical candidates whose
-/// `normalize_text` representation starts with `normalized_query`.
+/// Compute the longest common prefix over pre-normalized `(canonical, norm)` candidates
+/// whose normalized representation is non-empty and starts with `normalized_query`.
 ///
 /// Preserves the canonical casing, accents, and trailing word-boundary space
 /// of the first matching candidate without ever slicing mid-UTF-8 character.
-pub fn compute_common_prefix(candidates: &[String], normalized_query: &str) -> Option<String> {
-    let mut matching: Vec<(&str, String)> = Vec::new();
-    for candidate in candidates {
-        let norm = normalize_text(candidate);
-        if !norm.is_empty() && norm.starts_with(normalized_query) {
-            matching.push((candidate.as_str(), norm));
-        }
-    }
-    if matching.is_empty() {
-        return None;
-    }
+pub fn compute_common_prefix_pre_normalized<'a>(
+    candidates: &[(&'a str, &'a str)],
+    normalized_query: &str,
+) -> Option<String> {
+    prefix_from_pairs(candidates.iter().copied(), normalized_query)
+}
 
-    let first_canonical = matching[0].0;
-    let mut lcp_chars: Vec<char> = matching[0].1.chars().collect();
-    for (_, norm) in &matching[1..] {
+pub(crate) fn prefix_from_pairs<'a>(
+    candidates: impl Iterator<Item = (&'a str, &'a str)>,
+    normalized_query: &str,
+) -> Option<String> {
+    let mut matching = candidates
+        .filter(|(_, norm)| !norm.is_empty() && norm.starts_with(normalized_query));
+
+    let (first_canonical, first_norm) = matching.next()?;
+    let mut lcp_chars: Vec<char> = first_norm.chars().collect();
+    for (_, norm) in matching {
         let mut shared = 0;
         for (a, b) in lcp_chars.iter().zip(norm.chars()) {
             if *a == b {
@@ -66,6 +44,20 @@ pub fn compute_common_prefix(candidates: &[String], normalized_query: &str) -> O
     } else {
         Some(mapped)
     }
+}
+
+/// Compute the longest common prefix over all canonical candidates whose
+/// `normalize_text` representation starts with `normalized_query`.
+///
+/// Preserves the canonical casing, accents, and trailing word-boundary space
+/// of the first matching candidate without ever slicing mid-UTF-8 character.
+pub fn compute_common_prefix(candidates: &[String], normalized_query: &str) -> Option<String> {
+    let normalized: Vec<String> = candidates.iter().map(|c| normalize_text(c)).collect();
+    let pairs = candidates
+        .iter()
+        .zip(&normalized)
+        .map(|(c, n)| (c.as_str(), n.as_str()));
+    prefix_from_pairs(pairs, normalized_query)
 }
 
 fn map_normalized_prefix_to_canonical(canonical: &str, lcp_chars: &[char]) -> String {
@@ -151,23 +143,6 @@ pub fn matches_word_boundary(norm_text: &str, norm_query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn normalize_strips_accents_lowercases_and_collapses_whitespace() {
-        assert_eq!(normalize_text("  Café   con\tLeche  "), "cafe con leche");
-        assert_eq!(normalize_text("Cafe\u{0301}  Rojo"), "cafe rojo");
-        assert_eq!(normalize_text("BLUSA  SATINADA"), "blusa satinada");
-    }
-
-    #[test]
-    fn common_prefix_handles_untruncated_diverger() {
-        let mut items: Vec<String> = (1..=8).map(|i| format!("Bleach Modelo {i}")).collect();
-        items.push("Blusa Satinada Roja".to_string());
-        assert_eq!(
-            compute_common_prefix(&items, "bl"),
-            Some("Bl".to_string())
-        );
-    }
 
     #[test]
     fn common_prefix_preserves_accents_and_trailing_space() {

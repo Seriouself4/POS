@@ -1,3 +1,4 @@
+import { CATEGORY_PATHS, CATEGORY_SEPARATOR, DEPARTMENTS, categoryPath } from '../lib/categories';
 import { useCan } from '../lib/session';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -6,9 +7,11 @@ import {
   completeProducts,
   generateProductBarcode,
   getCatalogParseVocab,
+  getProductDeleteInfo,
   listProductStoreInventories,
   onCatalogUpdated,
   printProductLabel,
+  softDeleteProduct,
   upsertProduct,
 } from '../lib/ipc';
 import { MAX_LABEL_TEXT_CHARS } from '../lib/barcodeSvg';
@@ -28,11 +31,28 @@ import { CompletionList, completionOptionId } from './CompletionList';
 import { NumericInput } from './NumericInput';
 import type {
   CatalogParseVocabDto,
+  ProductDeleteInfo,
   ProductStockDto,
   ProductStoreStockDto,
   ProductUpsertInput,
   StoreStatusDto,
 } from '../types/pos';
+
+function formatTransactionDate(iso: string): string {
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+  if (dateOnly) {
+    return `${dateOnly[3]}/${dateOnly[2]}/${dateOnly[1]}`;
+  }
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    const prefix = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso.trim());
+    return prefix ? `${prefix[3]}/${prefix[2]}/${prefix[1]}` : iso;
+  }
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = d.getUTCFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
 
 type FieldProvenance = 'default' | 'inferred' | 'manual' | 'loaded';
 
@@ -63,7 +83,7 @@ const EMPTY_FORM: {
   barcode: '',
   name: '',
   labelText: '',
-  category: 'Ropa',
+  category: '',
   size: '',
   color: '',
   pricePesos: '0.00',
@@ -88,6 +108,13 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     text: string;
     isError: boolean;
   } | null>(null);
+  const [loadingDeleteInfo, setLoadingDeleteInfo] = useState(false);
+  const [deleteModal, setDeleteModal] = useState<{
+    product: ProductStockDto;
+    info: ProductDeleteInfo;
+  } | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const loadedProductIdRef = useRef<string | null>(null);
   const parseVocabRef = useRef<CatalogParseVocabDto>(EMPTY_VOCAB);
@@ -215,6 +242,8 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
 
   async function selectExistingProduct(p: ProductStockDto) {
     if (loadedProductIdRef.current === p.id) return;
+    sizeCompletion.close();
+    colorCompletion.close();
     loadedProductIdRef.current = p.id;
     sizeProvRef.current = 'loaded';
     colorProvRef.current = 'loaded';
@@ -241,12 +270,58 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     loadedProductIdRef.current = null;
     sizeProvRef.current = 'default';
     colorProvRef.current = 'default';
+    barcodeCompletion.close();
+    nameCompletion.close();
+    sizeCompletion.close();
+    colorCompletion.close();
     setForm(EMPTY_FORM);
     setLoadedProduct(null);
     setStoreInventories([]);
     setStoreDeltas({});
     setCopiesInput('1');
     setLabelFeedback(null);
+    setDeleteModal(null);
+    setDeleteError(null);
+  }
+
+  async function handleOpenDeleteModal() {
+    if (!canEdit || !loadedProduct) return;
+    const target = loadedProduct;
+    setLoadingDeleteInfo(true);
+    setDeleteError(null);
+    try {
+      const info = await getProductDeleteInfo(target.id);
+      if (loadedProductIdRef.current !== target.id) return;
+      setDeleteModal({ product: target, info });
+    } catch (err) {
+      onNotify(
+        err instanceof Error
+          ? err.message
+          : 'Error consultando información de eliminación',
+        true,
+      );
+    } finally {
+      setLoadingDeleteInfo(false);
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteModal || deleteModal.info.openLayawayCount > 0 || deleting) return;
+    const target = deleteModal.product;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await softDeleteProduct(target.id);
+      handleReset();
+      void refreshParseVocab();
+      onNotify(`Prenda "${target.name}" eliminada.`);
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error ? err.message : 'Error eliminando prenda',
+      );
+    } finally {
+      setDeleting(false);
+    }
   }
 
   const nonPriceDisabled = !canEdit && Boolean(form.id);
@@ -278,14 +353,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     },
   });
 
-  const categoryCompletion = useTabCompletion<string>({
-    query: form.category,
-    enabled: !metadataDisabled,
-    fetchSuggestions: (query) => completeCatalogField('category', query),
-    getCanonicalText: (item) => item,
-    onFillText: (text) => setForm((prev) => ({ ...prev, category: text })),
-    onSelect: (item) => setForm((prev) => ({ ...prev, category: item })),
-  });
+  const [department, subcategory = ''] = form.category.split(CATEGORY_SEPARATOR);
+  const children = DEPARTMENTS.get(department) ?? [];
+  const validCategory = CATEGORY_PATHS.includes(form.category);
+  const legacyCategory = loadedProduct && loadedProduct.category === form.category && !validCategory;
 
   const sizeCompletion = useTabCompletion<string>({
     query: form.size,
@@ -369,6 +440,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       );
       return;
     }
+    if (!validCategory && !legacyCategory) {
+      onNotify('Selecciona un departamento y, si corresponde, una subcategoría.', true);
+      return;
+    }
     setSaving(true);
     try {
       const input: ProductUpsertInput = {
@@ -377,7 +452,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         barcode: form.barcode.trim(),
         name: form.name.trim(),
         labelText: form.labelText.trim() || null,
-        category: form.category.trim() || 'General',
+        category: form.category,
         size: form.size.trim(),
         color: form.color.trim(),
         priceCents: parsedPrice.value,
@@ -594,7 +669,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   setForm((prev) => ({ ...prev, barcode: val }));
                 }}
                 onKeyDown={barcodeCompletion.onKeyDown}
-                onFocus={() => void refreshParseVocab()}
+                onFocus={() => {
+                  barcodeCompletion.onFocus();
+                  void refreshParseVocab();
+                }}
                 onBlur={barcodeCompletion.onBlur}
                 disabled={nonPriceDisabled}
                 required
@@ -649,7 +727,10 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   applyParsedDescription(val, parseVocabRef.current);
                 }}
                 onKeyDown={nameCompletion.onKeyDown}
-                onFocus={() => void refreshParseVocab()}
+                onFocus={() => {
+                  nameCompletion.onFocus();
+                  void refreshParseVocab();
+                }}
                 onBlur={nameCompletion.onBlur}
                 disabled={nonPriceDisabled}
                 required
@@ -683,47 +764,36 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           </div>
 
           <div className="field">
-            <label htmlFor="prod-category">Categoría</label>
-            <div className="completion-anchor">
-              <input
-                id="prod-category"
-                type="text"
-                role="combobox"
-                aria-expanded={categoryCompletion.isOpen}
-                aria-controls="comp-prod-category"
-                aria-autocomplete="list"
-                aria-activedescendant={
-                  categoryCompletion.isOpen && categoryCompletion.highlightedIdx >= 0
-                    ? completionOptionId('comp-prod-category', categoryCompletion.highlightedIdx)
-                    : undefined
-                }
-                value={form.category}
-                onChange={(e) =>
-                  setForm((prev) => ({ ...prev, category: e.target.value }))
-                }
-                onKeyDown={categoryCompletion.onKeyDown}
-                onBlur={categoryCompletion.onBlur}
-                disabled={metadataDisabled}
-                placeholder="Ej. Ropa, Pantalón, Camisa"
-                autoComplete="off"
-                style={{ width: '100%' }}
-              />
-              <CompletionList<string>
-                id="comp-prod-category"
-                ariaLabel="Sugerencias de categoría"
-                items={categoryCompletion.items}
-                totalMatches={categoryCompletion.totalMatches}
-                truncated={categoryCompletion.truncated}
-                isOpen={categoryCompletion.isOpen}
-                highlightedIdx={categoryCompletion.highlightedIdx}
-                onHighlight={categoryCompletion.setHighlightedIdx}
-                onSelect={categoryCompletion.selectItem}
-                getKey={(item) => item}
-                renderItem={(item) => (
-                  <span className="completion-main">{item}</span>
-                )}
-              />
-            </div>
+            <label htmlFor="prod-category">Departamento</label>
+            <select
+              id="prod-category"
+              value={legacyCategory ? '' : department}
+              disabled={metadataDisabled}
+              onChange={(event) => {
+                const category = categoryPath(event.target.value);
+                setForm(prev => ({ ...prev, category }));
+              }}
+            >
+              <option value="" disabled>
+                {legacyCategory ? `Por revisar · ${form.category || 'Sin categoría'}` : 'Seleccionar…'}
+              </option>
+              {Array.from(DEPARTMENTS.keys(), name => <option key={name}>{name}</option>)}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="prod-subcategory">Subcategoría</label>
+            <select
+              id="prod-subcategory"
+              value={legacyCategory ? '' : subcategory}
+              disabled={metadataDisabled || !!legacyCategory || !children.length}
+              onChange={(event) => {
+                const category = categoryPath(department, event.target.value);
+                setForm(prev => ({ ...prev, category }));
+              }}
+            >
+              <option value="" disabled>{department === 'Accesorios' ? 'No aplica' : 'Seleccionar…'}</option>
+              {children.map(name => <option key={name}>{name}</option>)}
+            </select>
           </div>
 
           <div className="field">
@@ -747,6 +817,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   setForm((prev) => ({ ...prev, size: e.target.value }));
                 }}
                 onKeyDown={sizeCompletion.onKeyDown}
+                onFocus={sizeCompletion.onFocus}
                 onBlur={sizeCompletion.onBlur}
                 disabled={metadataDisabled}
                 placeholder="Ej. 36, M, CH"
@@ -792,6 +863,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   setForm((prev) => ({ ...prev, color: e.target.value }));
                 }}
                 onKeyDown={colorCompletion.onKeyDown}
+                onFocus={colorCompletion.onFocus}
                 onBlur={colorCompletion.onBlur}
                 disabled={metadataDisabled}
                 placeholder="Ej. Azul, Negro, Bleach"
@@ -857,15 +929,30 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             Prenda activa para venta
           </label>
 
-          {(canEdit || can('prices')) && <div className="row">
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={saving || ((!canEdit || !can('prices')) && !form.id)}
+          {(canEdit || can('prices')) && (
+            <div
+              className="row"
+              style={{ justifyContent: 'space-between', alignItems: 'center' }}
             >
-              {submitLabel}
-            </button>
-          </div>}
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={saving || ((!canEdit || !can('prices')) && !form.id)}
+              >
+                {submitLabel}
+              </button>
+              {canEdit && form.id && loadedProduct && (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={loadingDeleteInfo || saving}
+                  onClick={() => void handleOpenDeleteModal()}
+                >
+                  {loadingDeleteInfo ? 'Consultando...' : 'Eliminar'}
+                </button>
+              )}
+            </div>
+          )}
         </form>
       </div>
 
@@ -975,14 +1062,14 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             </span>
           </div>
           <div className="pos-table-wrap">
-            <table className="pos-table">
+            <table className="pos-table store-stock-table">
               <thead>
                 <tr>
                   <th>Sucursal</th>
-                  <th>Rol</th>
-                  <th className="num">Existencia</th>
-                  <th className="num">Apartados</th>
-                  {can('adjustments') && <th>Ajuste</th>}
+                  <th className="col-role">Rol</th>
+                  <th className="num col-qty">Existencia</th>
+                  <th className="num col-qty">Apartados</th>
+                  {can('adjustments') && <th className="col-adjust">Ajuste</th>}
                 </tr>
               </thead>
               <tbody>
@@ -1003,12 +1090,12 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                   storeInventories.map((s) => (
                     <tr key={s.storeId}>
                       <td style={{ fontWeight: 600 }}>{s.storeName}</td>
-                      <td>{s.role === 'master' ? 'Master' : 'Satélite'}</td>
-                      <td className="num">{s.stockKnown === false ? 'Sin dato' : s.stockQty}</td>
-                      <td className="num">{s.apartadosQty}</td>
+                      <td className="col-role">{s.role === 'master' ? 'Master' : 'Satélite'}</td>
+                      <td className="num col-qty">{s.stockKnown === false ? 'Sin dato' : s.stockQty}</td>
+                      <td className="num col-qty">{s.apartadosQty}</td>
                       {can('adjustments') && (
-                        <td>
-                          <div className="row" style={{ gap: 6 }}>
+                        <td className="col-adjust">
+                          <div className="adjust-cell">
                             <NumericInput
                               kind="sint"
                               value={storeDeltas[s.storeId] ?? ''}
@@ -1019,7 +1106,6 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                                 }))
                               }
                               placeholder="+/-"
-                              style={{ width: 80 }}
                             />
                             <button
                               type="button"
@@ -1039,6 +1125,109 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {deleteModal && (
+        <div
+          className="modal-backdrop"
+          role="presentation"
+          onClick={() => {
+            if (!deleting) {
+              setDeleteModal(null);
+              setDeleteError(null);
+            }
+          }}
+        >
+          <div
+            className="modal-card narrow"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-product-modal-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="panel-header"
+              style={{ borderBottomColor: 'var(--border-danger)' }}
+            >
+              <h2
+                id="delete-product-modal-title"
+                style={{ color: 'var(--text-danger)' }}
+              >
+                {`Eliminar ${deleteModal.product.name}`}
+              </h2>
+            </div>
+
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+                marginBottom: 12,
+              }}
+            >
+              <div style={{ fontWeight: 700 }}>{deleteModal.product.name}</div>
+              <div style={{ color: 'var(--text-muted)' }}>
+                Código: {deleteModal.product.barcode}
+              </div>
+              <div>
+                {deleteModal.info.lastTransactionAt ? (
+                  <>
+                    Última transacción:{' '}
+                    <strong>
+                      {formatTransactionDate(deleteModal.info.lastTransactionAt)}
+                    </strong>
+                  </>
+                ) : (
+                  'Sin transacciones registradas'
+                )}
+              </div>
+
+              {deleteModal.info.openLayawayCount > 0 && (
+                <div className="notice-error" role="alert">
+                  No se puede eliminar esta prenda porque tiene{' '}
+                  {deleteModal.info.openLayawayCount}{' '}
+                  {deleteModal.info.openLayawayCount === 1
+                    ? 'apartado abierto'
+                    : 'apartados abiertos'}
+                  .
+                </div>
+              )}
+
+              {deleteError && (
+                <div className="notice-error" role="alert">
+                  {deleteError}
+                </div>
+              )}
+            </div>
+
+            <div
+              className="row"
+              style={{ justifyContent: 'flex-end', gap: 8 }}
+            >
+              <button
+                type="button"
+                className="btn"
+                disabled={deleting}
+                onClick={() => {
+                  setDeleteModal(null);
+                  setDeleteError(null);
+                }}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={deleting || deleteModal.info.openLayawayCount > 0}
+                onClick={() => void handleConfirmDelete()}
+              >
+                {deleting
+                  ? 'Eliminando...'
+                  : `Eliminar ${deleteModal.product.name}`}
+              </button>
+            </div>
           </div>
         </div>
       )}

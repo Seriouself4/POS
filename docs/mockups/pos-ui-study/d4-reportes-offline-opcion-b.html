@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>D4 · Opción B · F4 Reportes offline</title>
+  <link rel="stylesheet" href="heatmap.css">
+  <link rel="stylesheet" href="hub.css">
+  <link rel="stylesheet" href="study.css">
+</head>
+<body>
+  <header>
+    <strong>POS · F4 Reportes · Estado sin conexión</strong>
+    <div class="study-header-links">
+      <span class="variant-tag is-b">D4-B · Moderna</span>
+      <span id="persistentPill" class="status-pill status-returned">Sin conexión · Solo local</span>
+      <a href="index.html" data-keep-params>← Volver a decisiones</a>
+    </div>
+  </header>
+  <nav class="variant-bar" aria-label="Variantes de D4">
+    <div class="variant-pills">
+      <span>D4 · Reportes offline:</span>
+      <a class="variant-pill is-base" href="d4-reportes-offline-baseline.html" data-keep-params>BASE · Actual</a>
+      <a class="variant-pill" href="d4-reportes-offline-opcion-a.html" data-keep-params>Opción A · Conservadora</a>
+      <a class="variant-pill" href="d4-reportes-offline-opcion-b.html" aria-current="page" data-keep-params>Opción B · Moderna</a>
+    </div>
+    <span class="subtle">Simulación local · datos ficticios</span>
+  </nav>
+  <div class="controls">
+    <label>Resolución <select id="viewport"></select></label>
+    <label>Tamaño de texto <select id="scale"></select></label>
+    <button id="reset" type="button">Restablecer</button>
+  </div>
+
+  <main class="shell">
+    <div class="heading">
+      <div>
+        <p class="eyebrow">Decisión D4 · Opción B (Moderna)</p>
+        <h1>Reportes de ventas e inventario</h1>
+        <p class="subtle">Indicador persistente en encabezado, matriz de capacidades local frente a red, vista previa CSV de respaldo y resumen diario automático en pantallas estrechas.</p>
+      </div>
+      <span id="syncPill" class="status-pill status-neutral">Última sinc. 21/12/2026 14:10</span>
+    </div>
+
+    <div id="overflowStatus" class="overflow-ok" role="status"></div>
+
+    <section class="panel">
+      <div class="net-bar">
+        <div role="group" aria-label="Simular estado de red" style="display:flex;gap:.4rem;flex-wrap:wrap;align-items:center">
+          <strong>Conexión simulada:</strong>
+          <button id="btnOnline" type="button" aria-pressed="false">En línea</button>
+          <button id="btnOffline" type="button" aria-pressed="true">Sin conexión</button>
+        </div>
+        <span id="modeNote" class="subtle">Mostrando datos locales cacheados en SQLite</span>
+      </div>
+
+      <div class="cap-matrix" id="capMatrix" aria-label="Matriz de capacidades">
+        <div class="cap-card">
+          <span class="status-pill status-local">Disponible local</span>
+          <strong>Inventario CSV</strong>
+          <span class="subtle">Exporta existencias y precios desde SQLite sin depender de la red.</span>
+        </div>
+        <div class="cap-card">
+          <span class="status-pill status-local">Disponible local</span>
+          <strong>Mapa de calor y resumen</strong>
+          <span class="subtle">Consulta local de diciembre 2026 (7 ventas · $1,900.00 · 9 pzas).</span>
+        </div>
+        <div class="cap-card" id="salesCapCard">
+          <span id="salesCapPill" class="status-pill status-returned">Pendiente de red</span>
+          <strong>Ventas CSV consolidado</strong>
+          <span id="salesCapText" class="subtle">Requiere conexión al servidor para integrar ventas de todas las tiendas. Mientras tanto puedes revisar la vista previa local.</span>
+        </div>
+        <div class="cap-card" id="syncCapCard">
+          <span id="syncCapPill" class="status-pill status-returned">Pendiente de red</span>
+          <strong>Sincronización entre cajas</strong>
+          <span id="syncCapText" class="subtle">Último cierre confirmado: 21/12/2026 14:10. Se enviará al recuperar señal.</span>
+        </div>
+      </div>
+
+      <div class="actions" style="margin:.45rem 0">
+        <button id="btnSalesCsv" type="button" disabled aria-disabled="true">Ventas CSV (pendiente de red)</button>
+        <button id="btnInventoryCsv" type="button" class="primary">Inventario CSV (disponible local)</button>
+        <button id="btnTogglePreview" type="button" aria-expanded="true" aria-controls="previewWrap">Ocultar vista previa local</button>
+      </div>
+
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+      <div id="previewWrap" style="margin-top:.55rem">
+        <p class="helper-note" id="previewLabel">Vista previa CSV de respaldo (datos locales cacheados en esta tienda · solo lectura):</p>
+        <pre class="csv-preview" id="csvPreview"></pre>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="heading" style="margin-bottom:.6rem">
+        <div>
+          <p class="eyebrow">Resumen del periodo</p>
+          <h2>Diciembre 2026</h2>
+        </div>
+        <span class="badge">7 ventas · $1,900.00 · 9 pzas</span>
+      </div>
+
+      <div class="mini-hm-wrap" data-overflow-watch data-overflow-status="#overflowStatus">
+        <div class="mini-hm is-compact" id="miniHeatmap" role="grid" aria-label="Mapa de calor compacto de diciembre 2026"></div>
+        <div class="day-summary-grid day-summary-responsive" id="daySummary" aria-label="Resumen diario para pantallas estrechas"></div>
+      </div>
+
+      <p class="helper-note" style="margin-top:.45rem">En ventanas angostas o con escala alta (como 1024×768 @ 150%) el mapa compacto cambia automáticamente a tarjetas por día para evitar desplazamiento lateral.</p>
+      <p class="note"><strong>Nota 2025-W01:</strong> 2 ventas · $300.00 · 2 pzas (cruza fin de año: lun 30 dic 2024 y jue 2 ene 2025; se muestra aparte para mantener exactitud en la semana ISO).</p>
+    </section>
+  </main>
+
+  <script src="viewport.js"></script>
+  <script src="study.js"></script>
+  <script>
+    (function () {
+      'use strict';
+
+      var online = false;
+      var previewOpen = true;
+      var slots = ['09-11', '11-13', '13-15', '15-17', '17-19', '19-21'];
+      var days = [
+        { label: 'Lun 14', totalV: 1, totalM: 250, totalP: 1, peak: '11-13', cells: [null, { v: 1, m: 250, p: 1, lvl: 1 }, null, null, null, null] },
+        { label: 'Mar 15', totalV: 0, totalM: 0, totalP: 0, peak: 'Sin ventas', cells: [null, null, null, null, null, null] },
+        { label: 'Mié 16', totalV: 2, totalM: 520, totalP: 2, peak: '17-19', cells: [null, { v: 1, m: 220, p: 1, lvl: 1 }, null, null, { v: 1, m: 300, p: 1, lvl: 2 }, null] },
+        { label: 'Jue 17', totalV: 1, totalM: 180, totalP: 1, peak: '13-15', cells: [null, null, { v: 1, m: 180, p: 1, lvl: 1 }, null, null, null] },
+        { label: 'Vie 18', totalV: 2, totalM: 650, totalP: 3, peak: '15-17', cells: [null, null, null, { v: 1, m: 350, p: 2, lvl: 3 }, { v: 1, m: 300, p: 1, lvl: 2 }, null] },
+        { label: 'Sáb 19', totalV: 1, totalM: 300, totalP: 2, peak: '13-15', cells: [null, null, { v: 1, m: 300, p: 2, lvl: 2 }, null, null, null] }
+      ];
+
+      var salesCsv = [
+        'fecha,hora,folio,tienda,piezas,total_mxn,semana_iso',
+        '2026-12-14,11:42,VT-4101,Centro,1,250.00,2026-W51',
+        '2026-12-16,12:08,VT-4102,Centro,1,220.00,2026-W51',
+        '2026-12-16,17:35,VT-4103,Centro,1,300.00,2026-W51',
+        '2026-12-17,13:51,VT-4104,Centro,1,180.00,2026-W51',
+        '2026-12-18,15:20,VT-4105,Centro,2,350.00,2026-W51',
+        '2026-12-18,18:10,VT-4106,Centro,1,300.00,2026-W51',
+        '2026-12-19,14:04,VT-4107,Centro,2,300.00,2026-W51'
+      ].join('\n');
+
+      var inventoryCsv = [
+        'sku,producto,talla,existencia_local,precio_mxn,origen',
+        'CAM-104,Camisa lino azul,M,8,350.00,SQLite local',
+        'PAN-211,Pantalón gabardina arena,32,5,480.00,SQLite local',
+        'BLU-309,Blusa algodón blanca,CH,11,220.00,SQLite local',
+        'SUD-418,Sudadera felpa gris,G,4,300.00,SQLite local',
+        'GOR-502,Gorra gabardina oliva,UNI,14,180.00,SQLite local'
+      ].join('\n');
+
+      var hmEl = document.getElementById('miniHeatmap');
+      var summaryEl = document.getElementById('daySummary');
+      var toastEl = document.getElementById('toast');
+      var btnOnline = document.getElementById('btnOnline');
+      var btnOffline = document.getElementById('btnOffline');
+      var btnSalesCsv = document.getElementById('btnSalesCsv');
+      var btnTogglePreview = document.getElementById('btnTogglePreview');
+      var previewWrap = document.getElementById('previewWrap');
+      var previewLabel = document.getElementById('previewLabel');
+      var csvPreview = document.getElementById('csvPreview');
+      var persistentPill = document.getElementById('persistentPill');
+      var syncPill = document.getElementById('syncPill');
+      var modeNote = document.getElementById('modeNote');
+      var salesCapPill = document.getElementById('salesCapPill');
+      var salesCapText = document.getElementById('salesCapText');
+      var syncCapPill = document.getElementById('syncCapPill');
+      var syncCapText = document.getElementById('syncCapText');
+
+      function renderHeatmap() {
+        var html = '<div class="hm-head">Día</div>';
+        slots.forEach(function (slot) {
+          html += '<div class="hm-head">' + slot + '</div>';
+        });
+        var summaryHtml = '';
+        days.forEach(function (day) {
+          html += '<div class="hm-day">' + day.label + '</div>';
+          day.cells.forEach(function (cell, idx) {
+            if (!cell) {
+              html += '<div class="hm-cell" role="gridcell" aria-label="' + day.label + ' ' + slots[idx] + ': 0 ventas">—</div>';
+            } else {
+              html += '<div class="hm-cell lvl-' + cell.lvl + '" role="gridcell" aria-label="' + day.label + ' ' + slots[idx] + ': ' + cell.v + ' venta, $' + cell.m + '.00, ' + cell.p + ' pzas">$' + cell.m + '<span>' + cell.v + 'v · ' + cell.p + 'p</span></div>';
+            }
+          });
+          summaryHtml +=
+            '<div class="day-summary-card">' +
+              '<strong>' + day.label + '</strong>' +
+              '<span>' + day.totalV + (day.totalV === 1 ? ' venta' : ' ventas') + ' · $' + day.totalM + '.00 · ' + day.totalP + (day.totalP === 1 ? ' pza' : ' pzas') + '</span>' +
+              '<span class="subtle">Franja pico: ' + day.peak + '</span>' +
+            '</div>';
+        });
+        hmEl.innerHTML = html;
+        summaryEl.innerHTML = summaryHtml;
+      }
+
+      function renderPreview() {
+        previewWrap.hidden = !previewOpen;
+        btnTogglePreview.setAttribute('aria-expanded', previewOpen ? 'true' : 'false');
+        btnTogglePreview.textContent = previewOpen ? 'Ocultar vista previa local' : 'Mostrar vista previa local';
+        if (online) {
+          previewLabel.textContent = 'Vista previa CSV de ventas consolidado (listo para descarga directa):';
+          csvPreview.textContent = salesCsv;
+        } else {
+          previewLabel.textContent = 'Vista previa CSV de respaldo (datos locales cacheados en esta tienda · solo lectura):';
+          csvPreview.textContent = inventoryCsv;
+        }
+      }
+
+      function renderNet() {
+        btnOnline.setAttribute('aria-pressed', online ? 'true' : 'false');
+        btnOffline.setAttribute('aria-pressed', online ? 'false' : 'true');
+
+        if (online) {
+          persistentPill.className = 'status-pill status-active';
+          persistentPill.textContent = 'En línea · Sincronizado';
+          syncPill.textContent = 'Última sinc. 21/12/2026 16:40';
+          modeNote.textContent = 'Conectado al servidor central: todas las capacidades activas';
+          salesCapPill.className = 'status-pill status-active';
+          salesCapPill.textContent = 'Disponible en red';
+          salesCapText.textContent = 'Exportación consolidada lista para descargar (7 ventas · $1,900.00 · 9 pzas).';
+          syncCapPill.className = 'status-pill status-active';
+          syncCapPill.textContent = 'Disponible en red';
+          syncCapText.textContent = 'Sin eventos pendientes de envío hacia el servidor central.';
+          btnSalesCsv.disabled = false;
+          btnSalesCsv.setAttribute('aria-disabled', 'false');
+          btnSalesCsv.textContent = 'Ventas CSV (descargar)';
+        } else {
+          persistentPill.className = 'status-pill status-returned';
+          persistentPill.textContent = 'Sin conexión · Solo local';
+          syncPill.textContent = 'Última sinc. 21/12/2026 14:10';
+          modeNote.textContent = 'Mostrando datos locales cacheados en SQLite';
+          salesCapPill.className = 'status-pill status-returned';
+          salesCapPill.textContent = 'Pendiente de red';
+          salesCapText.textContent = 'Requiere conexión al servidor para integrar ventas de todas las tiendas. Mientras tanto puedes revisar la vista previa local.';
+          syncCapPill.className = 'status-pill status-returned';
+          syncCapPill.textContent = 'Pendiente de red';
+          syncCapText.textContent = 'Último cierre confirmado: 21/12/2026 14:10. Se enviará al recuperar señal.';
+          btnSalesCsv.disabled = true;
+          btnSalesCsv.setAttribute('aria-disabled', 'true');
+          btnSalesCsv.textContent = 'Ventas CSV (pendiente de red)';
+        }
+        renderPreview();
+      }
+
+      btnOnline.addEventListener('click', function () {
+        online = true;
+        renderNet();
+        window.StudyUI.showToast(toastEl, 'En línea: Ventas CSV y sincronización entre cajas disponibles.', 'ok');
+      });
+
+      btnOffline.addEventListener('click', function () {
+        online = false;
+        renderNet();
+        window.StudyUI.showToast(toastEl, 'Sin conexión: el indicador permanece visible y la vista previa muestra el respaldo CSV local.', 'warn');
+      });
+
+      btnTogglePreview.addEventListener('click', function () {
+        previewOpen = !previewOpen;
+        renderPreview();
+      });
+
+      btnSalesCsv.addEventListener('click', function () {
+        if (!online) return;
+        window.StudyUI.downloadCSV('ventas-dic-2026.csv', salesCsv);
+        window.StudyUI.showToast(toastEl, 'Descarga iniciada: ventas-dic-2026.csv (7 ventas · $1,900.00 · 9 pzas).', 'ok');
+      });
+
+      document.getElementById('btnInventoryCsv').addEventListener('click', function () {
+        window.StudyUI.downloadCSV('inventario-local-dic-2026.csv', inventoryCsv);
+        window.StudyUI.showToast(toastEl, 'Descarga local iniciada: inventario-local-dic-2026.csv.', 'ok');
+      });
+
+      renderHeatmap();
+      renderNet();
+    })();
+  </script>
+</body>
+</html>

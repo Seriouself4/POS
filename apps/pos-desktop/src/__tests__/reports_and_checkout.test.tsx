@@ -75,6 +75,7 @@ vi.mock('../lib/ipc', () => ({
   getRestockPreferences: vi.fn(),
   setRestockPinnedStore: vi.fn(),
   exportSalesReportCsv: vi.fn(),
+  getInventoryFilterOptions: vi.fn(),
   completeProducts: vi.fn(),
   completeCatalogField: vi.fn(),
   getCatalogParseVocab: vi.fn(),
@@ -604,6 +605,12 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     render(<Grants.Provider value={['reports_local']}>
       <SalesReportPanel storeStatus={SATELLITE_STATUS} stores={STORES} onNotify={vi.fn()} />
     </Grants.Provider>);
+    const toggle = await screen.findByRole('button', { name: 'Mostrar mapa de calor' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('grid')).toBeNull();
+    expect(screen.getByRole('heading', { name: /Vista previa para Excel/ })).toBeVisible();
+    expect(screen.getByRole('columnheader', { name: 'Categoría' })).toBeVisible();
+    fireEvent.click(toggle);
     fireEvent.click(await screen.findByRole('button', { name: /^Ingresos/ }));
     fireEvent.click(screen.getByRole('button', { name: 'Mes' }));
     fireEvent.change(screen.getByLabelText('Mes'), { target: { value: '2' } });
@@ -617,6 +624,9 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     fireEvent.change(screen.getByLabelText('Año'), { target: { value: '2025' } });
     fireEvent.click(await screen.findByRole('checkbox', { name: /hora aproximada/ }));
     expect(await screen.findByRole('button', { name: /^Ingresos/ })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByRole('button', { name: 'Ocultar mapa de calor' }));
+    expect(screen.queryByRole('grid')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Incluir históricos' })).toBeVisible();
     const year = expect.objectContaining({
       startUtc: new Date(2025, 0, 1).toISOString(), endUtc: new Date(2026, 0, 1).toISOString(),
       storeId: SATELLITE_STATUS.storeId, includeApprox: false,
@@ -647,8 +657,8 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
 
   it('SalesView renders piece counts and supports checkout arrow cycling, auto-focus, and numeric auto-routing without breaking caret editing', async () => {
     const cart: CartLine[] = [
-      { product: PRODUCTS[0], qty: 2, unitPriceCents: 49900 },
-      { product: PRODUCTS[1], qty: 1, unitPriceCents: 69900 },
+      { product: PRODUCTS[0], qty: 2, unitPriceCents: 49900, discountCents: 0 },
+      { product: PRODUCTS[1], qty: 1, unitPriceCents: 69900, discountCents: 0 },
     ];
     const searchRef = createRef<HTMLInputElement | null>();
     const noop = vi.fn();
@@ -680,11 +690,12 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     expect(mockedIpc.searchProducts).not.toHaveBeenCalled();
     expect(mockedIpc.completeProducts).not.toHaveBeenCalled();
 
-    // sales-total-qty inside .sales-total-box and checkout-total-qty inside modal
-    const totalBox = document.querySelector('.sales-total-box') as HTMLElement;
+    // sales-total-qty inside .sales-footer-qty and checkout-total-qty inside modal
+    const footerQty = document.querySelector('.sales-footer-qty') as HTMLElement;
     expect(
-      within(totalBox).getByTestId('sales-total-qty'),
-    ).toHaveTextContent('(3 artículos)');
+      within(footerQty).getByTestId('sales-total-qty'),
+    ).toHaveTextContent('3');
+    expect(footerQty).toHaveTextContent('Artículos en la venta');
 
     const dialog = screen.getByRole('dialog', { name: 'Cobrar Venta' });
     expect(
@@ -791,8 +802,8 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
     );
 
     const caps = await screen.findByTestId('report-offline-capabilities');
-    expect(caps).toHaveTextContent('Inventario CSV');
-    expect(caps).toHaveTextContent('Disponible local');
+    expect(caps).not.toHaveTextContent('Inventario CSV');
+    expect(caps).not.toHaveTextContent('Ir a Conteo / Resumen');
     expect(caps).toHaveTextContent('Reportes consolidados / Ventas CSV');
 
     await screen.findByTestId('report-total-qty');

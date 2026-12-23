@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="es-MX">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mockups Boutique PDV — Entrada de Productos y Venta</title>
+<style>
+  :root {
+    --bg-app: #e7e5e4;
+    --bg-surface: #efeeec;
+    --bg-panel: #f5f5f4;
+    --bg-input: #fafaf9;
+    --bg-header: #292524;
+    --bg-header-sub: #44403c;
+    --text-on-dark: #fafaf9;
+    --text-on-dark-muted: #d6d3d1;
+    --text-primary: #1c1917;
+    --text-muted: #57534e;
+    --border: #c7c2be;
+    --border-strong: #a8a29e;
+    --accent-blue: #1d4ed8;
+    --accent-green: #15803d;
+    --warn-bg: #f6ebd1;
+    --warn-border: #b45309;
+    --warn-text: #78350f;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg-app);
+    color: var(--text-primary);
+    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+    font-size: 14px;
+    line-height: 1.45;
+  }
+
+  .top-header {
+    background: var(--bg-header);
+    color: var(--text-on-dark);
+    border-bottom: 3px solid var(--bg-header-sub);
+    padding: 18px 20px;
+  }
+
+  .container {
+    max-width: 1020px;
+    margin: 0 auto;
+  }
+
+  .top-header h1 {
+    margin: 0 0 4px 0;
+    font-size: 1.45em;
+    font-weight: 800;
+  }
+
+  .top-header p {
+    margin: 0;
+    color: var(--text-on-dark-muted);
+    font-size: 0.95em;
+  }
+
+  main {
+    padding: 20px;
+  }
+
+  .grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin-bottom: 18px;
+  }
+
+  .card {
+    flex: 1 1 320px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    border-radius: 5px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .card h2 {
+    margin: 0;
+    font-size: 1.15em;
+    font-weight: 800;
+  }
+
+  .tag {
+    display: inline-block;
+    font-size: 0.78em;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 3px;
+    color: #fafaf9;
+    width: fit-content;
+  }
+
+  .tag-a { background: var(--accent-blue); }
+  .tag-b { background: var(--accent-green); }
+
+  .card ul {
+    margin: 0;
+    padding-left: 18px;
+    color: var(--text-primary);
+  }
+
+  .card li { margin-bottom: 4px; }
+
+  .open-btn {
+    margin-top: auto;
+    display: inline-block;
+    text-align: center;
+    text-decoration: none;
+    padding: 9px 14px;
+    border-radius: 4px;
+    font-weight: 700;
+    color: #fafaf9;
+  }
+
+  .open-a { background: var(--accent-blue); border: 1px solid #1e3a8a; }
+  .open-b { background: var(--accent-green); border: 1px solid #14532d; }
+  .open-btn:hover { opacity: 0.92; }
+
+  .section-box {
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 16px;
+    margin-bottom: 14px;
+  }
+
+  .section-box h3 {
+    margin: 0 0 8px 0;
+    font-size: 1.05em;
+    font-weight: 800;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    font-size: 0.92em;
+  }
+
+  th, td {
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--bg-app);
+    text-align: left;
+  }
+
+  th {
+    background: var(--bg-panel);
+    border-bottom: 1px solid var(--border-strong);
+    font-weight: 700;
+  }
+
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .chip {
+    background: var(--bg-input);
+    border: 1px solid var(--border-strong);
+    border-radius: 3px;
+    padding: 3px 9px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.9em;
+  }
+
+  .note {
+    background: var(--warn-bg);
+    border: 1px solid var(--warn-border);
+    color: var(--warn-text);
+    border-radius: 4px;
+    padding: 9px 12px;
+    font-size: 0.92em;
+  }
+
+  .checklist {
+    margin: 0;
+    padding-left: 18px;
+  }
+
+  .checklist li { margin-bottom: 5px; }
+
+  footer {
+    color: var(--text-muted);
+    font-size: 0.85em;
+    text-align: center;
+    padding: 8px 0 22px 0;
+  }
+</style>
+</head>
+<body>
+
+<header class="top-header">
+  <div class="container">
+    <h1>Boutique PDV — Prototipos de Entrada de Productos y Venta</h1>
+    <p>Archivos HTML independientes en español (100% sin conexión). Tokens visuales Warm Stone idénticos al cliente de escritorio.</p>
+  </div>
+</header>
+
+<main class="container">
+
+  <div class="grid">
+    <article class="card">
+      <span class="tag tag-a">Opción A</span>
+      <h2>Apilada + Lista Anclada</h2>
+      <ul>
+        <li><strong>Productos (F3):</strong> columna vertical única con campos en orden lineal (código, descripción, categoría, talla, color, precio, costo, activo, botones, etiqueta térmica 50×25 mm y existencias).</li>
+        <li><strong>Autocompletado:</strong> menú desplegable anclado directamente debajo del campo activo (<code>position: absolute</code>), sin desplazar el resto del formulario.</li>
+        <li><strong>Venta (F1):</strong> ancho completo sin el panel lateral de catálogo; resultados anclados bajo el buscador.</li>
+      </ul>
+      <a class="open-btn open-a" href="./opcion-a-apilada-anclada.html">Abrir Opción A</a>
+    </article>
+
+    <article class="card">
+      <span class="tag tag-b">Opción B</span>
+      <h2>Secciones en Línea</h2>
+      <ul>
+        <li><strong>Productos (F3):</strong> 5 secciones agrupadas verticales (1. Identificación y búsqueda, 2. Descripción y atributos, 3. Precios y estado, 4. Etiqueta térmica, 5. Existencias por Sucursal).</li>
+        <li><strong>Autocompletado:</strong> resultados integrados en flujo normal del documento debajo del campo activo (sin paneles flotantes superpuestos).</li>
+        <li><strong>Venta (F1):</strong> ancho completo sin el panel lateral de catálogo; resultados en línea bajo el buscador.</li>
+      </ul>
+      <a class="open-btn open-b" href="./opcion-b-secciones-en-linea.html">Abrir Opción B</a>
+    </article>
+  </div>
+
+  <section class="section-box">
+    <h3>Resoluciones objetivo y escalado de texto</h3>
+    <p style="margin: 0 0 8px 0;">Ambos prototipos incluyen una barra superior de revisión para simular pantallas reales y escala de tipografía sin salir del archivo:</p>
+    <div class="chip-row" style="margin-bottom: 10px;">
+      <span class="chip">1920×1080</span>
+      <span class="chip">1366×768</span>
+      <span class="chip">1280×800</span>
+      <span class="chip">1280×720</span>
+      <span class="chip">1024×768</span>
+    </div>
+    <div class="chip-row">
+      <span class="chip">Texto 100%</span>
+      <span class="chip">110%</span>
+      <span class="chip">120%</span>
+      <span class="chip">130%</span>
+      <span class="chip">140%</span>
+      <span class="chip">150%</span>
+      <span class="chip">Botón Restablecer (100%)</span>
+    </div>
+  </section>
+
+  <section class="section-box">
+    <h3>Comparación rápida entre opciones</h3>
+    <table>
+      <thead>
+        <tr>
+          <th>Criterio</th>
+          <th>Opción A (Apilada + Anclada)</th>
+          <th>Opción B (Secciones en Línea)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Organización de F3 Productos</td>
+          <td>Columna única lineal (1→11)</td>
+          <td>5 secciones agrupadas con encabezados numerados</td>
+        </tr>
+        <tr>
+          <td>Presentación de coincidencias</td>
+          <td>Lista flotante anclada bajo el input activo</td>
+          <td>Bloque integrado en el flujo normal (cero superposición)</td>
+        </tr>
+        <tr>
+          <td>Motor de búsqueda, parser y validación</td>
+          <td>Idéntico (17 prendas ficticias, NFD, prefijo común total)</td>
+          <td>Idéntico (17 prendas ficticias, NFD, prefijo común total)</td>
+        </tr>
+        <tr>
+          <td>Total a cobrar en F1 Venta y modal F12</td>
+          <td>Mismo token unificado <code>--pos-total-amount-size</code></td>
+          <td>Mismo token unificado <code>--pos-total-amount-size</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="section-box">
+    <h3>Lista de revisión recomendada</h3>
+    <ol class="checklist">
+      <li>Verificar navegación superior consecutiva: <strong>F1 Venta</strong>, <strong>F2 Clientes</strong>, <strong>F3 Productos</strong>, <strong>F4 Inventario</strong>, <strong>F5 Corte</strong>, <strong>F6 Configuración</strong>, <strong>F7 Historial</strong> y botón verde <strong>Cobrar</strong>.</li>
+      <li>Probar los 7 escenarios rápidos en ambas opciones: <em>Bl + Tab</em> (9 totales, muestra 8, prefijo <code>Bl</code>), <em>Bleach + Tab</em>, <em>Levis 501 Azul 36</em>, <em>Bleach Vaquero 36</em>, <em>Colisión "Pantalón 32"</em>, <em>Escaneo 0007501001234</em> y <em>Nombre duplicado</em>.</li>
+      <li>Cambiar entre los 5 estados/roles: <em>Nueva Prenda</em>, <em>Actualizar Prenda</em>, <em>Actualizar Precio</em>, <em>Solo lectura (Cajero)</em> y <em>Error de validación</em>; probar también <strong>Simular sin conexión</strong>.</li>
+      <li>Comprobar que en <strong>F1 Venta</strong> el total <code>TOTAL A PAGAR</code> y en el modal <strong>Cobrar Venta (F12 Cobrar)</strong> el monto <code>Total a cobrar</code> tengan exactamente el mismo tamaño calculado en todas las escalas (100%–150%).</li>
+      <li>Revisar en <code>1024×768</code> y <code>1280×720</code> con escala <code>150%</code> que ningún botón o acción quede recortado ni inaccesible.</li>
+      <li>Confirmar que <code>Esc</code> cierra primero la lista de sugerencias activa (sin cerrar el modal) y luego el modal abierto.</li>
+    </ol>
+  </section>
+
+  <div class="note">
+    <strong>Nota:</strong> Estos prototipos utilizan exclusivamente datos ficticios en memoria y código local en línea. Ninguna acción modifica la base de datos ni envía órdenes reales a la impresora térmica.
+  </div>
+
+  <footer>
+    Boutique PDV · Prototipos offline de revisión visual e interacción · Warm Stone
+  </footer>
+</main>
+
+</body>
+</html>

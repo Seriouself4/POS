@@ -1,4 +1,5 @@
 import type React from 'react';
+import { useEffect } from 'react';
 
 export interface CompletionListProps<T> {
   id: string;
@@ -37,6 +38,14 @@ export function CompletionList<T>({
   className,
   ariaLabel = 'Sugerencias',
 }: CompletionListProps<T>) {
+  useEffect(() => {
+    if (isOpen && highlightedIdx >= 0) {
+      document
+        .getElementById(completionOptionId(id, highlightedIdx))
+        ?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }, [isOpen, highlightedIdx, id]);
+
   if (!isOpen || items.length === 0) {
     return null;
   }

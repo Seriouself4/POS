@@ -1,9 +1,14 @@
+use std::collections::{BTreeMap, HashMap};
+
 use chrono::Utc;
 use pos_core::domain::inventory::{TEMP_ALLOW_ZERO_STOCK_QUICK_ADD, TEMP_ZERO_STOCK_REASON};
+use pos_core::reports::split_legacy_name_and_size;
+use pos_core::search::normalize_text;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::commands::catalog::{get_single_product_stock, query_product_stock};
+use crate::commands::catalog::{get_single_product_stock, query_product_stock_from_state};
 use crate::db::{active_store_id, enqueue_outbox, AppState, ProductStockDto};
 
 const DENIED: &str = "Sesión vencida o sin permiso. Inicia sesión de nuevo.";
@@ -32,14 +37,16 @@ pub fn list_inventory_headless(
     query: Option<String>,
     store_id: Option<String>,
 ) -> Result<Vec<ProductStockDto>, String> {
-    let conn = state.conn()?;
-    let target_store_id = resolve_target_store_id(&conn, store_id)?;
-    query_product_stock(
-        &conn,
+    let target_store_id = {
+        let conn = state.conn()?;
+        resolve_target_store_id(&conn, store_id)?
+    };
+    query_product_stock_from_state(
+        state,
         &target_store_id,
         query.as_deref().unwrap_or(""),
         500,
-        false,
+        true,
     )
 }
 
@@ -317,6 +324,24 @@ pub fn query_inventory_summary_sqlite(
             r.get(0)
         })
         .map_err(|e| e.to_string())?;
+    let mut aliases_by_product: HashMap<String, Vec<String>> = HashMap::new();
+    let mut alias_stmt = conn
+        .prepare("SELECT product_id, barcode FROM legacy_scan_aliases ORDER BY barcode ASC")
+        .map_err(|e| e.to_string())?;
+    let alias_rows = alias_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| e.to_string())?;
+    for row in alias_rows {
+        let (product_id, barcode) = row.map_err(|e| e.to_string())?;
+        let trimmed = barcode.trim();
+        if !trimmed.is_empty() {
+            aliases_by_product
+                .entry(product_id)
+                .or_default()
+                .push(trimmed.to_string());
+        }
+    }
+
     let mut stmt = conn.prepare(
         "SELECT p.id,p.sku,p.barcode,p.name,COALESCE(pg.name,''),COALESCE(d.name,'General'),
                 COALESCE(p.color,''),COALESCE(p.size,''),COALESCE(si.quantity,0),
@@ -335,8 +360,13 @@ pub fn query_inventory_summary_sqlite(
     ).map_err(|e|e.to_string())?;
     let items = stmt
         .query_map([store_id], |r| {
+            let product_id: String = r.get(0)?;
+            let legacy_barcodes = aliases_by_product
+                .get(&product_id)
+                .cloned()
+                .unwrap_or_default();
             Ok(InventoryItem {
-                product_id: r.get(0)?,
+                product_id,
                 sku: r.get(1)?,
                 barcode: r.get(2)?,
                 name: r.get(3)?,
@@ -350,6 +380,7 @@ pub fn query_inventory_summary_sqlite(
                 min_stock: r.get(11)?,
                 store_id: store_id.into(),
                 store_name: store_name.clone(),
+                legacy_barcodes,
                 ..Default::default()
             })
         })
@@ -447,6 +478,117 @@ async fn inventory_summary_authorized(
     }
     let conn = state.conn()?;
     query_inventory_summary_sqlite(&conn, &query, &local, offline || target != local)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InventoryFilterOptionsDto {
+    pub estilos: Vec<String>,
+    pub sizes: Vec<String>,
+    pub categories: Vec<String>,
+}
+
+fn insert_display_label(map: &mut BTreeMap<String, String>, raw: &str) {
+    let label = raw.trim();
+    if label.is_empty() {
+        return;
+    }
+    let key = normalize_text(label);
+    if key.is_empty() {
+        return;
+    }
+    let score = |s: &str| {
+        (
+            s.chars().filter(|c| !c.is_ascii()).count(),
+            s.chars().filter(|c| c.is_uppercase()).count(),
+        )
+    };
+    map.entry(key)
+        .and_modify(|existing| {
+            let new_s = score(label);
+            let old_s = score(existing);
+            if new_s > old_s || (new_s == old_s && label < existing.as_str()) {
+                *existing = label.to_string();
+            }
+        })
+        .or_insert_with(|| label.to_string());
+}
+
+pub fn get_inventory_filter_options_headless(
+    state: &AppState,
+) -> Result<InventoryFilterOptionsDto, String> {
+    let conn = state.conn()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.name, COALESCE(pg.name, ''), COALESCE(p.size, ''), COALESCE(d.name, 'General')
+             FROM products p
+             LEFT JOIN product_groups pg ON pg.id = p.group_id
+             LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
+             WHERE p.is_active = 1
+             ORDER BY p.id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut estilos: BTreeMap<String, String> = BTreeMap::new();
+    let mut sizes: BTreeMap<String, String> = BTreeMap::new();
+    let mut categories: BTreeMap<String, String> = BTreeMap::new();
+
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+
+    for row in rows {
+        let (name, pg_name, raw_size, category) = row.map_err(|e| e.to_string())?;
+        let trimmed_size = raw_size.trim();
+        let (base_name, parsed_size) = split_legacy_name_and_size(
+            &name,
+            if trimmed_size.is_empty() {
+                None
+            } else {
+                Some(trimmed_size)
+            },
+        );
+        let estilo = if !pg_name.trim().is_empty() {
+            pg_name.trim()
+        } else {
+            base_name.trim()
+        };
+        insert_display_label(&mut estilos, estilo);
+        let size = if !trimmed_size.is_empty() {
+            trimmed_size
+        } else {
+            parsed_size.as_deref().unwrap_or("").trim()
+        };
+        insert_display_label(&mut sizes, size);
+        insert_display_label(&mut categories, &category);
+    }
+
+    Ok(InventoryFilterOptionsDto {
+        estilos: estilos.into_values().collect(),
+        sizes: sizes.into_values().collect(),
+        categories: categories.into_values().collect(),
+    })
+}
+
+#[tauri::command]
+pub async fn get_inventory_filter_options(
+    state: tauri::State<'_, AppState>,
+    cashier_nonce: Option<String>,
+) -> Result<InventoryFilterOptionsDto, String> {
+    let _lock = crate::cashier::authorize(
+        &state,
+        cashier_nonce.as_deref().ok_or(DENIED)?,
+        "stock_local|stock_other",
+    )
+    .await?;
+    get_inventory_filter_options_headless(&state)
 }
 
 #[tauri::command]

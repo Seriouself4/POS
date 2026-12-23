@@ -298,6 +298,7 @@ function CompletionHarness({
   isBarcodeField = false,
   debounceMs = 0,
   onSelect,
+  onEnterNoMatch,
   onModalEsc,
   initialQuery = '',
 }: {
@@ -305,6 +306,7 @@ function CompletionHarness({
   isBarcodeField?: boolean;
   debounceMs?: number;
   onSelect: (item: MockItem) => void;
+  onEnterNoMatch?: (query: string) => void;
   onModalEsc?: () => void;
   initialQuery?: string;
 }) {
@@ -315,6 +317,7 @@ function CompletionHarness({
     getCanonicalText: (item) => item.label,
     onFillText: setQuery,
     onSelect,
+    onEnterNoMatch,
     isBarcodeField,
     debounceMs,
   });
@@ -335,9 +338,15 @@ function CompletionHarness({
       value: query,
       onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
         setQuery(e.target.value),
+      onFocus: comp.onFocus,
       onKeyDown: comp.onKeyDown,
       onBlur: comp.onBlur,
     }),
+    React.createElement(
+      'button',
+      { type: 'button', onClick: () => setQuery('prog-query') },
+      'Cambiar sin foco',
+    ),
     React.createElement('button', { type: 'button' }, 'Siguiente'),
     React.createElement(CompletionList<MockItem>, {
       id: 'comp-list',
@@ -355,85 +364,116 @@ function CompletionHarness({
 }
 
 describe('useTabCompletion & CompletionList', () => {
-  it('handles single match Tab fill then second Tab advance, and never auto-highlights row 0', async () => {
+  it('never auto-highlights row 0, cycles highlight with Tab/Shift+Tab, and confirms with Enter', async () => {
     const onSelect = vi.fn();
     const fetchFn = vi.fn(async (): Promise<CompletionFetchResult<MockItem>> => ({
-      items: [{ id: '1', label: 'Bleach Vaquero 36' }],
-      totalMatches: 1,
+      items: [
+        { id: '1', label: 'Bleach Vaquero 36' },
+        { id: '2', label: 'Bleach Negro 34' },
+      ],
+      totalMatches: 2,
       truncated: false,
-      commonPrefix: 'Bleach Vaquero 36',
+      commonPrefix: 'Bleach ',
     }));
 
     render(React.createElement(CompletionHarness, { fetchFn, onSelect }));
     const input = screen.getByLabelText('Buscar') as HTMLInputElement;
+    fireEvent.focus(input);
     fireEvent.change(input, { target: { value: 'blea' } });
 
     await waitFor(() => expect(screen.getByRole('listbox')).toBeInTheDocument());
-    expect(screen.getByRole('option')).toHaveAttribute('aria-selected', 'false');
+    const options = screen.getAllByRole('option');
+    expect(options[0]).toHaveAttribute('aria-selected', 'false');
+    expect(options[1]).toHaveAttribute('aria-selected', 'false');
 
-    // 1st Tab fills canonical text without calling onSelect
+    // Tab cycles highlight forward without mutating input or calling onSelect
     const tab1 = fireEvent.keyDown(input, { key: 'Tab' });
     expect(tab1).toBe(false);
-    expect(input.value).toBe('Bleach Vaquero 36');
+    expect(input.value).toBe('blea');
     expect(onSelect).not.toHaveBeenCalled();
+    expect(options[0]).toHaveAttribute('aria-selected', 'true');
 
-    // 2nd Tab when already equal advances focus (not prevented)
-    await waitFor(() => expect(fetchFn).toHaveBeenCalledTimes(2));
     const tab2 = fireEvent.keyDown(input, { key: 'Tab' });
-    expect(tab2).toBe(true);
+    expect(tab2).toBe(false);
+    expect(options[1]).toHaveAttribute('aria-selected', 'true');
+
+    // Wraps forward to 0
+    const tab3 = fireEvent.keyDown(input, { key: 'Tab' });
+    expect(tab3).toBe(false);
+    expect(options[0]).toHaveAttribute('aria-selected', 'true');
+
+    // Shift+Tab wraps backward to last item
+    const shiftTab = fireEvent.keyDown(input, { key: 'Tab', shiftKey: true });
+    expect(shiftTab).toBe(false);
+    expect(options[1]).toHaveAttribute('aria-selected', 'true');
+
+    // Enter confirms highlighted item
+    const enterEv = fireEvent.keyDown(input, { key: 'Enter' });
+    expect(enterEv).toBe(false);
+    expect(onSelect).toHaveBeenCalledWith({ id: '2', label: 'Bleach Negro 34' });
   });
 
-  it('fills shared prefix "Bleach ", respects differing 9th item "Bl", supports truncation footer, and allows 2nd Tab exit', async () => {
+  it('shows truncation footer and closes on Escape so subsequent Tab advances focus', async () => {
     const onSelect = vi.fn();
-    const fetchFn = vi.fn(async (q: string): Promise<CompletionFetchResult<MockItem>> => {
-      if (q === 'Bl') {
-        return {
-          items: [
-            { id: '1', label: 'Bleach Azul' },
-            { id: '2', label: 'Bleach Negro' },
-          ],
-          totalMatches: 2,
-          truncated: false,
-          commonPrefix: 'Bleach ',
-        };
-      }
-      return {
-        items: [
-          { id: '1', label: 'Bleach Azul' },
-          { id: '2', label: 'Bleach Negro' },
-        ],
-        totalMatches: 9,
-        truncated: true,
-        commonPrefix: 'Bl',
-      };
-    });
+    const fetchFn = vi.fn(async (): Promise<CompletionFetchResult<MockItem>> => ({
+      items: [
+        { id: '1', label: 'Bleach Azul' },
+        { id: '2', label: 'Bleach Negro' },
+      ],
+      totalMatches: 9,
+      truncated: true,
+      commonPrefix: 'Bleach ',
+    }));
 
     render(React.createElement(CompletionHarness, { fetchFn, onSelect }));
     const input = screen.getByLabelText('Buscar') as HTMLInputElement;
-
-    // Shared prefix Bl -> Bleach
+    fireEvent.focus(input);
     fireEvent.change(input, { target: { value: 'Bl' } });
-    await waitFor(() => expect(screen.getByRole('listbox')).toBeInTheDocument());
-    const t1 = fireEvent.keyDown(input, { key: 'Tab' });
-    expect(t1).toBe(false);
-    expect(input.value).toBe('Bleach ');
 
-    // Wait for differing 9th item response (commonPrefix 'Bl' does not extend 'Bleach ')
     await waitFor(() =>
       expect(screen.getByText('Mostrando 2 de 9')).toBeInTheDocument(),
     );
-    const keepOpen = fireEvent.keyDown(input, { key: 'Tab' });
-    expect(keepOpen).toBe(false);
-    expect(input.value).toBe('Bleach ');
-    expect(screen.getByRole('listbox')).toBeInTheDocument();
 
-    // 2nd consecutive Tab with no progress dismisses and advances
+    const esc = fireEvent.keyDown(input, { key: 'Escape' });
+    expect(esc).toBe(false);
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+
+    // Subsequent Tab advances focus (not prevented)
     const exitTab = fireEvent.keyDown(input, { key: 'Tab' });
     expect(exitTab).toBe(true);
+  });
+
+  it('does not fetch or open popovers on unfocused programmatic query updates', async () => {
+    const fetchFn = vi.fn(async (): Promise<CompletionFetchResult<MockItem>> => ({
+      items: [{ id: '1', label: 'Pantalon Programatico' }],
+      totalMatches: 1,
+      truncated: false,
+      commonPrefix: 'Pantalon Programatico',
+    }));
+
+    render(
+      React.createElement(CompletionHarness, {
+        fetchFn,
+        onSelect: vi.fn(),
+        initialQuery: 'inicial',
+      }),
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cambiar sin foco' }));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(fetchFn).not.toHaveBeenCalled();
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
   });
 
-  it('handles duplicate names and leading zeros prefix completion', async () => {
+  it('handles duplicate names and leading zeros while cycling with Tab and confirming with Enter', async () => {
+    const onSelect = vi.fn();
     const fetchFn = vi.fn(async (q: string): Promise<CompletionFetchResult<MockItem>> => {
       if (q === '0012') {
         return {
@@ -457,24 +497,23 @@ describe('useTabCompletion & CompletionList', () => {
       };
     });
 
-    render(
-      React.createElement(CompletionHarness, {
-        fetchFn,
-        onSelect: vi.fn(),
-      }),
-    );
+    render(React.createElement(CompletionHarness, { fetchFn, onSelect }));
     const input = screen.getByLabelText('Buscar') as HTMLInputElement;
+    fireEvent.focus(input);
     fireEvent.change(input, { target: { value: '0012' } });
     await waitFor(() => expect(screen.getByRole('listbox')).toBeInTheDocument());
+    expect(input.value).toBe('0012');
     fireEvent.keyDown(input, { key: 'Tab' });
-    expect(input.value).toBe('00123');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSelect).toHaveBeenCalledWith({ id: '1', label: '001234' });
 
     fireEvent.change(input, { target: { value: 'cam' } });
     await waitFor(() =>
       expect(screen.getAllByText('Camisa Azul')).toHaveLength(2),
     );
     fireEvent.keyDown(input, { key: 'Tab' });
-    expect(input.value).toBe('Camisa Azul');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSelect).toHaveBeenCalledWith({ id: 'a', label: 'Camisa Azul' });
   });
 
   it('discards stale out-of-order responses, never selects on blur, and stops Escape propagation', async () => {
@@ -496,6 +535,7 @@ describe('useTabCompletion & CompletionList', () => {
       }),
     );
     const input = screen.getByLabelText('Buscar') as HTMLInputElement;
+    fireEvent.focus(input);
 
     fireEvent.change(input, { target: { value: 'a' } });
     fireEvent.change(input, { target: { value: 'ab' } });
@@ -537,10 +577,15 @@ describe('useTabCompletion & CompletionList', () => {
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
     expect(onSelect).not.toHaveBeenCalled();
 
-    // Shift+Tab dismisses and does not preventDefault
+    // Shift+Tab cycles highlight while open; after Escape, Shift+Tab advances focus
+    fireEvent.focus(input);
     fireEvent.keyDown(input, { key: 'ArrowDown' });
-    const shiftTab = fireEvent.keyDown(input, { key: 'Tab', shiftKey: true });
-    expect(shiftTab).toBe(true);
+    const shiftTabOpen = fireEvent.keyDown(input, { key: 'Tab', shiftKey: true });
+    expect(shiftTabOpen).toBe(false);
+    expect(screen.getByRole('listbox')).toBeInTheDocument();
+    fireEvent.keyDown(input, { key: 'Escape' });
+    const shiftTabClosed = fireEvent.keyDown(input, { key: 'Tab', shiftKey: true });
+    expect(shiftTabClosed).toBe(true);
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
   });
 
@@ -579,6 +624,7 @@ describe('useTabCompletion & CompletionList', () => {
       }),
     );
     const input = screen.getByLabelText('Buscar');
+    fireEvent.focus(input);
 
     // Ambiguous query: Enter with highlightedIdx === -1 does NOT pick row 0
     fireEvent.change(input, { target: { value: 'cam' } });
@@ -605,6 +651,99 @@ describe('useTabCompletion & CompletionList', () => {
     expect(onSelect).toHaveBeenCalledTimes(2);
   });
 
+  it('invokes onEnterNoMatch on fast-scan Enter before debounce and when settled with no exact match, never on deduped exact match', async () => {
+    vi.useFakeTimers();
+    const onSelect = vi.fn();
+    const onEnterNoMatch = vi.fn();
+    const exactItem: MockItem = { id: 'bc1', label: '7501234567890' };
+    const fetchFn = vi.fn(async (q: string): Promise<CompletionFetchResult<MockItem>> => {
+      if (q === '7501234567890') {
+        return {
+          items: [exactItem],
+          totalMatches: 1,
+          truncated: false,
+          commonPrefix: exactItem.label,
+          exactBarcodeMatch: exactItem,
+        };
+      }
+      return {
+        items: [],
+        totalMatches: 0,
+        truncated: false,
+        commonPrefix: null,
+        exactBarcodeMatch: null,
+      };
+    });
+
+    render(
+      React.createElement(CompletionHarness, {
+        fetchFn,
+        isBarcodeField: true,
+        debounceMs: 60,
+        onSelect,
+        onEnterNoMatch,
+      }),
+    );
+    const input = screen.getByLabelText('Buscar');
+    fireEvent.focus(input);
+
+    // 1. Fast scan before debounce settles -> flushes immediately and fires onEnterNoMatch
+    fireEvent.change(input, { target: { value: '001040388' } });
+    const fastEnter = fireEvent.keyDown(input, { key: 'Enter' });
+    expect(fastEnter).toBe(false);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(fetchFn).toHaveBeenCalledWith('001040388');
+    expect(onEnterNoMatch).toHaveBeenCalledTimes(1);
+    expect(onEnterNoMatch).toHaveBeenCalledWith('001040388');
+    expect(onSelect).not.toHaveBeenCalled();
+
+    // 2. Settled query with exactBarcodeMatch: null -> prevents default and fires onEnterNoMatch
+    onEnterNoMatch.mockClear();
+    fireEvent.change(input, { target: { value: '009999999' } });
+    await act(async () => {
+      vi.advanceTimersByTime(60);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const settledEnter = fireEvent.keyDown(input, { key: 'Enter' });
+    expect(settledEnter).toBe(false);
+    expect(onEnterNoMatch).toHaveBeenCalledTimes(1);
+    expect(onEnterNoMatch).toHaveBeenCalledWith('009999999');
+
+    // 3. Exact match (including 120ms deduped repeat) -> NEVER triggers onEnterNoMatch
+    onEnterNoMatch.mockClear();
+    fireEvent.change(input, { target: { value: '7501234567890' } });
+    // First Enter before debounce settles
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onEnterNoMatch).not.toHaveBeenCalled();
+
+    // Second Enter within 120ms dedup window (settled branch)
+    vi.advanceTimersByTime(50);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onEnterNoMatch).not.toHaveBeenCalled();
+
+    // Fast-scan Enter within 120ms dedup window (needsAsyncFlush branch)
+    fireEvent.change(input, { target: { value: '7501234567890 ' } });
+    fireEvent.change(input, { target: { value: '7501234567890' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onEnterNoMatch).not.toHaveBeenCalled();
+  });
+
   it('selects row on mouseDown inside CompletionList', async () => {
     const onSelect = vi.fn();
     const fetchFn = vi.fn(async (): Promise<CompletionFetchResult<MockItem>> => ({
@@ -616,6 +755,7 @@ describe('useTabCompletion & CompletionList', () => {
 
     render(React.createElement(CompletionHarness, { fetchFn, onSelect }));
     const input = screen.getByLabelText('Buscar');
+    fireEvent.focus(input);
     fireEvent.change(input, { target: { value: 'blusa' } });
     const opt = await screen.findByRole('option');
     const md = fireEvent.mouseDown(opt);

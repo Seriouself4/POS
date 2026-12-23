@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>POS · Revisión de diseño y decisiones</title>
+  <link rel="stylesheet" href="heatmap.css">
+  <link rel="stylesheet" href="hub.css">
+</head>
+<body>
+  <header>
+    <strong>POS · Estudio de interfaz</strong>
+    <span>Revisión de diseño · Etapa 4</span>
+  </header>
+  <div class="controls">
+    <label>Resolución <select id="viewport"></select></label>
+    <label>Tamaño de texto <select id="scale"></select></label>
+    <button id="reset" type="button">Restablecer</button>
+  </div>
+  <main class="shell">
+    <div class="heading">
+      <div>
+        <p class="eyebrow">Estudio de interfaz</p>
+        <h1>Revisión de diseño y decisiones</h1>
+        <p class="subtle">Diseños elegidos y opciones para la siguiente revisión.</p>
+      </div>
+      <a href="study-report.md">Consultar informe del estudio</a>
+    </div>
+
+    <section class="panel">
+      <h2>Diseños elegidos</h2>
+      <div class="accepted">
+        <div>
+          <strong>Etapa 4 · HM-B</strong>
+          <p>Mapa de calor de ventas, analítica interactiva.</p>
+          <a href="heatmap-opcion-b-analitica-interactiva.html" data-demo>Abrir HM-B →</a>
+        </div>
+        <div>
+          <strong>Etapa 2 · Opción A</strong>
+          <p>Entrada de productos, apilada con lista anclada.</p>
+          <a href="../pos-input-products/opcion-a-apilada-anclada.html">Abrir diseño de la Etapa 2 →</a>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="heatmap-heading">
+      <div class="heading">
+        <div>
+          <h2 id="heatmap-heading">Demostraciones del mapa de calor</h2>
+          <p class="subtle">Elige día, semana, mes o año. Prueba el lunes a las 10 para ver cómo se suman varias fechas en una celda. Los datos son ficticios.</p>
+        </div>
+      </div>
+      <div class="cards">
+        <section class="panel choice">
+          <p class="eyebrow">HM-A</p>
+          <h3>Matriz compacta</h3>
+          <div class="preview" aria-hidden="true"></div>
+          <p>Una tarjeta sobre Por venta, lectura directa de la matriz y detalle desplegable debajo.</p>
+          <a href="heatmap-opcion-a-matriz-compacta.html" data-demo>Abrir HM-A →</a>
+        </section>
+        <section class="panel choice">
+          <p class="eyebrow">HM-B · Elegida</p>
+          <h3>Analítica interactiva</h3>
+          <div class="preview" aria-hidden="true"></div>
+          <p>Indicadores de totales, horas activas, sumas por día y hora, detalle lateral y exportación de selección.</p>
+          <a href="heatmap-opcion-b-analitica-interactiva.html" data-demo>Abrir HM-B →</a>
+        </section>
+      </div>
+    </section>
+
+    <section aria-labelledby="decisions-heading">
+      <div class="heading">
+        <div>
+          <h2 id="decisions-heading">Decisiones de revisión</h2>
+          <p class="subtle">Elija una opción por decisión. Puede combinar elecciones compatibles de distintas decisiones.</p>
+        </div>
+      </div>
+      <div id="decisions"></div>
+    </section>
+    <section class="panel">
+      <h2>Selección para revisión</h2>
+      <label for="notes">Detalles de la elección</label>
+      <textarea id="notes" rows="3" placeholder="Indique detalles adicionales de sus elecciones."></textarea>
+      <pre id="selection" role="status"></pre>
+      <p id="compatibility" role="status" hidden></p>
+      <button id="copy" type="button">Copiar selección</button>
+      <p class="note">La selección se prepara para compartir durante la revisión. Esta página no guarda cambios en el POS.</p>
+    </section>
+  </main>
+  <script src="viewport.js"></script>
+  <script src="hub.js"></script>
+</body>
+</html>
