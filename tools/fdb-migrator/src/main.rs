@@ -56,7 +56,7 @@ enum Commands {
         #[arg(long = "server-url", default_value = "")]
         server_url: String,
     },
-    /// Reconcile legacy barcode GIF/PNG labels against active products and optionally update `label_text`.
+    /// Reconcile legacy barcode GIF/PNG labels against active products and optionally restore UPC-E and label text.
     ReconcileLabels {
         /// ZIP archive containing legacy `.gif`/`.png` barcode images.
         #[arg(long = "zip", required_unless_present = "from_csv")]
@@ -78,7 +78,7 @@ enum Commands {
         /// Output directory for `reconcile-*.csv` and `reconcile-summary.json`.
         #[arg(long = "out-dir")]
         out_dir: PathBuf,
-        /// Apply unambiguous matched non-empty `proposed_label_text` updates in a single transaction.
+        /// Restore verified UPC-E leading zeros and apply non-empty label text in a single transaction.
         #[arg(long = "apply", default_value_t = false)]
         apply: bool,
         /// Import a reviewed CSV instead of re-decoding the ZIP archive.
@@ -174,7 +174,7 @@ async fn main() -> Result<()> {
             })
             .await?;
             println!(
-                "Reconcile complete -> {} (total: {}, exact: {}, normalized: {}, ambiguous: {}, dead: {}, unreadable: {}, applied: {}, updated: {}, skipped_existing: {}, skipped_empty: {}, ocr: {})",
+                "Reconcile complete -> {} (total: {}, exact: {}, normalized: {}, ambiguous: {}, dead: {}, unreadable: {}, applied: {}, updated: {}, restored_upce: {}, skipped_existing: {}, skipped_empty: {}, ocr: {})",
                 summary.out_dir.display(),
                 summary.total_images,
                 summary.matched_exact,
@@ -184,6 +184,7 @@ async fn main() -> Result<()> {
                 summary.unreadable,
                 summary.applied,
                 summary.updated_rows,
+                summary.restored_upce,
                 summary.skipped_existing,
                 summary.skipped_empty_label,
                 summary.ocr_backend,

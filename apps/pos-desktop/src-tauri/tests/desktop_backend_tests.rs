@@ -365,6 +365,7 @@ fn test_pin_gated_no_receipt_exchange() {
 
 fn sample_printer_profile() -> PrinterProfileConfig {
     PrinterProfileConfig {
+        label_printer_name: None,
         printer_name_or_port: "MOCK".to_string(),
         paper_width: PaperWidth::Mm80,
         columns_override: None,
@@ -592,7 +593,10 @@ fn test_ed25519_import_store_profile_valid_and_tampered() {
         store_name: "Boutique Centro".to_string(),
         store_role: StoreRole::Master,
         master_api_url: "https://pos.local".to_string(),
-        printer_config: sample_printer_profile(),
+        printer_config: PrinterProfileConfig {
+            label_printer_name: Some("Zebra EPL2".into()),
+            ..sample_printer_profile()
+        },
         scanner_config: sample_scanner_profile(),
         issued_at: Utc::now(),
     };
@@ -603,6 +607,11 @@ fn test_ed25519_import_store_profile_valid_and_tampered() {
     assert_eq!(status.store_id, store_id.to_string());
     assert_eq!(status.store_name, "Boutique Centro");
     assert_eq!(status.role, "master");
+
+    assert_eq!(
+        load_label_printer_config(&state.conn().unwrap()).unwrap().label_printer_name,
+        "Zebra EPL2"
+    );
 
     // Tamper with payload after signing
     signed.payload.store_name = "Hacked Store".to_string();

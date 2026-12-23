@@ -54,6 +54,7 @@ pub struct ReconcileSummary {
     pub from_csv: bool,
     pub applied: bool,
     pub updated_rows: usize,
+    pub restored_upce: usize,
     pub skipped_existing: usize,
     pub skipped_empty_label: usize,
     pub out_dir: PathBuf,
@@ -1613,10 +1614,12 @@ fn write_csv(path: &Path, rows: &[&ReconcileRow]) -> Result<()> {
 }
 
 async fn apply_updates(
+    index: &ProductIndex,
     args: &ReconcileArgs,
     rows: &[ReconcileRow],
     summary: &mut ReconcileSummary,
 ) -> Result<()> {
+    let mut restores = BTreeMap::new();
     // Collect final non-empty label_text per product_id in deterministic order.
     let mut pending: BTreeMap<String, (String, String)> = BTreeMap::new(); // id -> (existing, proposed)
     for row in rows {
@@ -1627,6 +1630,17 @@ async fn apply_updates(
         }
         if row.product_id.is_empty() {
             continue;
+        }
+        // CSV product IDs alone are not proof of a barcode match.
+        let code = row.decoded_barcode.trim();
+        let key = normalize_barcode_key(code);
+        if row.symbology == "UPC_E"
+            && pos_core::epl::barcode::is_valid_upce(code)
+            && row.db_barcode != code
+            && key == normalize_barcode_key(&row.db_barcode)
+            && index.by_norm.get(&key).is_some_and(|ids| ids.len() == 1)
+        {
+            restores.insert(&row.product_id, (&row.db_barcode, code));
         }
         let proposed = normalize_and_clamp_label_text(&row.proposed_label_text);
         if proposed.is_empty() {
@@ -1641,7 +1655,7 @@ async fn apply_updates(
         pending.insert(row.product_id.clone(), (existing_trimmed, proposed));
     }
 
-    if pending.is_empty() {
+    if pending.is_empty() && restores.is_empty() {
         return Ok(());
     }
 
@@ -1651,6 +1665,14 @@ async fn apply_updates(
                 .with_context(|| format!("opening SQLite DB {}", sqlite_path.display()))?;
             let tx = conn.transaction()?;
             let now = Utc::now().to_rfc3339();
+            for (id, (old, code)) in &restores {
+                summary.restored_upce += tx.execute(
+                    "UPDATE products SET barcode = ?1, updated_at = ?2 WHERE id = ?3 AND barcode = ?4
+                     AND NOT EXISTS (SELECT 1 FROM products WHERE barcode = ?1)
+                     AND NOT EXISTS (SELECT 1 FROM legacy_scan_aliases WHERE barcode = ?1 AND product_id <> ?3)",
+                    params![code, now, id, old],
+                )?;
+            }
             for (product_id, (_existing, proposed)) in &pending {
                 let changed = tx.execute(
                     "UPDATE products SET label_text = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1668,6 +1690,19 @@ async fn apply_updates(
                 .context("connecting to PostgreSQL")?;
             let mut tx = pool.begin().await?;
             let now = Utc::now();
+            for (id, (old, code)) in &restores {
+                summary.restored_upce += sqlx::query(
+                    "UPDATE products SET barcode = $1, updated_at = $2 WHERE id = $3::uuid AND barcode = $4
+                     AND NOT EXISTS (SELECT 1 FROM products WHERE barcode = $1)",
+                )
+                .bind(*code)
+                .bind(now)
+                .bind(id.as_str())
+                .bind(old.as_str())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected() as usize;
+            }
             for (product_id, (_existing, proposed)) in &pending {
                 let res = sqlx::query(
                     "UPDATE products SET label_text = $1, updated_at = $2 WHERE id = $3::uuid",
@@ -1747,7 +1782,7 @@ pub async fn run(args: &ReconcileArgs) -> Result<ReconcileSummary> {
     write_csv(&args.out_dir.join("reconcile-review.csv"), &review)?;
 
     if args.apply {
-        apply_updates(args, &rows, &mut summary).await?;
+        apply_updates(&index, args, &rows, &mut summary).await?;
     }
 
     let summary_json = serde_json::to_string_pretty(&summary)?;
@@ -1770,7 +1805,8 @@ mod tests {
     fn create_test_sqlite(path: &Path, products: &[(&str, &str, &str, Option<&str>, Option<&str>, i64)]) {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch(
-            "CREATE TABLE products (
+            "CREATE TABLE legacy_scan_aliases (barcode TEXT PRIMARY KEY, product_id TEXT NOT NULL);
+            CREATE TABLE products (
                 id TEXT PRIMARY KEY,
                 barcode TEXT NOT NULL,
                 name TEXT NOT NULL,
@@ -1890,6 +1926,33 @@ mod tests {
         assert!(out_dir.join("reconcile-dead.csv").exists());
         assert!(out_dir.join("reconcile-review.csv").exists());
         assert!(out_dir.join("reconcile-summary.json").exists());
+    }
+
+    #[tokio::test]
+    async fn restore_only_verified_unique_upce_without_ocr() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("pos.db");
+        create_test_sqlite(&db, &[
+            ("a", "230360", "Bleach", None, Some("KEEP"), 1),
+            ("b", "2884200", "B", None, None, 1),
+            ("c", "02884200", "C", None, None, 1),
+            ("d", "285361", "D", None, None, 1),
+            ("e", "1000328", "E", None, None, 1),
+        ]);
+        let csv = dir.path().join("review.csv");
+        std::fs::write(&csv, "product_id,decoded_barcode,symbology\na,00230360,UPC_E\nb,02884200,UPC_E\nd,00285361,UPC_E\ne,01000328,CODE_128\ne,00285360,UPC_E\n").unwrap();
+        let mut args = ReconcileArgs {
+            zip_path: None, postgres_url: None, sqlite_path: Some(db.clone()),
+            out_dir: dir.path().join("out"), from_csv: Some(csv), apply: false,
+            overwrite_existing: false, no_ocr: true, ocr_cmd: None,
+        };
+        assert_eq!(run(&args).await.unwrap().restored_upce, 0);
+        args.apply = true;
+        assert_eq!(run(&args).await.unwrap().restored_upce, 1);
+        assert_eq!(run(&args).await.unwrap().restored_upce, 0);
+        let conn = Connection::open(db).unwrap();
+        let value: String = conn.query_row("SELECT barcode || label_text FROM products WHERE id='a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(value, "00230360KEEP");
     }
 
     #[tokio::test]

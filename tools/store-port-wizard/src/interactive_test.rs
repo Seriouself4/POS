@@ -90,7 +90,7 @@ impl PrinterSink for WindowsRawPrinterSink {
             )));
         }
 
-        let mut doc_name: Vec<u16> = "POS Prueba ESC/POS"
+        let mut doc_name: Vec<u16> = "POS Prueba de impresora"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -206,6 +206,7 @@ pub fn resolve_wizard_config(
     };
     let default_printer = overrides
         .printer
+        .or_else(|| preferred_epson(hardware))
         .or_else(|| discovered.printer_name.clone())
         .or_else(|| {
             hardware
@@ -318,9 +319,10 @@ pub fn resolve_wizard_config(
     let printer_name_or_port = prompt_with_default(
         reader,
         writer,
-        "Impresora térmica o puerto (ej. EPSON TM-T20III / COM4)",
+        "Tickets ESC/POS (número, nombre o COM4)",
         &default_printer,
     )?;
+    let printer_name_or_port = resolve_queue(hardware, &printer_name_or_port)?;
     let width_input = prompt_with_default(
         reader,
         writer,
@@ -514,6 +516,65 @@ fn is_serial_port_target(target: &str) -> bool {
     upper.starts_with("COM") || target.starts_with("/dev/")
 }
 
+fn preferred_epson(hardware: &HardwareProbeReport) -> Option<String> {
+    hardware.printers.iter().filter(|p| {
+        let model = format!("{} {}", p.name, p.driver_name).to_ascii_lowercase();
+        model.contains("epson") && (model.contains("tm-") || model.contains("receipt"))
+    }).max_by_key(|p| (p.port_name.to_ascii_uppercase().starts_with("USB"), p.is_default))
+      .map(|p| p.name.clone())
+}
+
+fn resolve_queue(hardware: &HardwareProbeReport, choice: &str) -> Result<String> {
+    let choice = choice.trim();
+    if let Ok(number) = choice.parse::<usize>() {
+        let printer = hardware.printers.get(number.wrapping_sub(1))
+            .ok_or_else(|| anyhow::anyhow!("Número de impresora inválido"))?;
+        return Ok(printer.name.clone());
+    }
+    // The port identifies the device in the list, but is not part of the spooler name.
+    for p in &hardware.printers {
+        if choice.eq_ignore_ascii_case(&p.name)
+            || choice.eq_ignore_ascii_case(&format!("{} ({})", p.name, p.port_name))
+            || choice.eq_ignore_ascii_case(&format!("{} / {}", p.name, p.port_name))
+        {
+            return Ok(p.name.clone());
+        }
+    }
+    Ok(choice.to_string())
+}
+
+/// Ask explicitly before sending raw EPL2 to a second Windows queue.
+pub fn select_label_queue(
+    hardware: &HardwareProbeReport,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<Option<String>> {
+    let preferred = hardware.printers.iter().find(|p| {
+        p.port_name.to_ascii_uppercase().starts_with("USB")
+            && format!("{} {}", p.name, p.driver_name).to_ascii_uppercase().contains("EPL")
+    });
+    let choice = prompt_with_default(reader, writer,
+        "Imprimir una etiqueta de prueba EPL2 50 x 25 mm (número o nombre, 0 para omitir)",
+        preferred.map_or("0", |p| &p.name))?;
+    if choice == "0" {
+        return Ok(None);
+    }
+    resolve_queue(hardware, &choice).map(Some)
+}
+
+pub fn send_test_label(sink: &mut impl PrinterSink) -> Result<()> {
+    use pos_core::epl::{render_label_epl, LabelData, LabelPrinterConfig};
+    let data = LabelData {
+        barcode: "00230360".into(),
+        label_text: None,
+        product_name: "PRUEBA EPL2".into(),
+        size: Some("36".into()),
+        price_cents: 43900,
+    };
+    sink.send(&render_label_epl(&data, &LabelPrinterConfig::default(), 1)?)?;
+    Ok(())
+}
+
 fn prompt_with_default(
     reader: &mut dyn BufRead,
     writer: &mut dyn Write,
@@ -563,6 +624,36 @@ mod tests {
     use crate::hardware_probe::probe_hardware;
     use crate::legacy_discovery::mock_discovery_result;
     use std::io::Cursor;
+
+    #[test]
+    fn usb_epson_and_epl_queues_use_only_windows_names() {
+        let mut hardware = HardwareProbeReport::default();
+        for (name, port) in [("ZDesigner GC420t (EPL)", "USB001"), ("XP-80C", "LPT1:"),
+            ("EPSON TM-T20II Receipt5", "USB002"), ("EPSON TM-T20II Receipt", "ESDPRT001")] {
+            hardware.printers.push(crate::hardware_probe::DiscoveredPrinter {
+                name: name.into(), port_name: port.into(), driver_name: name.into(),
+                is_default: false, is_thermal_candidate: true,
+            });
+        }
+        let name = "EPSON TM-T20II Receipt5";
+        assert_eq!(preferred_epson(&hardware).as_deref(), Some(name));
+        for input in ["3", "EPSON TM-T20II Receipt5 / USB002", "EPSON TM-T20II Receipt5 (USB002)"] {
+            assert_eq!(resolve_queue(&hardware, input).unwrap(), name);
+        }
+        assert_eq!(select_label_queue(&hardware, &mut Cursor::new("\n"), &mut Vec::new()).unwrap().as_deref(), Some("ZDesigner GC420t (EPL)"));
+        assert!(select_label_queue(&hardware, &mut Cursor::new("0\n"), &mut Vec::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn label_test_uses_one_native_upce_job() {
+        let mut sink = MockPrinterSink::new();
+        send_test_label(&mut sink).unwrap();
+        assert_eq!(sink.sent_jobs.len(), 1);
+        let job = String::from_utf8_lossy(&sink.sent_jobs[0]);
+        assert!(job.contains("UE0,4,4,116,N,\"0023036\""));
+        assert!(job.contains("$439"));
+        assert!(job.ends_with("P1\n"));
+    }
 
     #[test]
     fn non_interactive_mock_hardware_test_emits_escpos_and_drawer_kick() {

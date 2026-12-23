@@ -231,6 +231,11 @@ pub(super) fn apply_profile(
         }
     }
     {
+        if let Some(queue) = profile.printer_config.label_printer_name.as_deref() {
+            if !queue.trim().is_empty() {
+                set_setting(&conn, "label_printer_name", queue.trim())?;
+            }
+        }
         let raw_printer = profile.printer_config.printer_name_or_port.trim();
         let is_com_port = raw_printer
             .get(..3)

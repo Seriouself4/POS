@@ -124,6 +124,10 @@ pub struct WizardCli {
     #[arg(long)]
     pub printer: Option<String>,
 
+    /// Cola Windows EPL2 para enviar una etiqueta de prueba de 50 x 25 mm.
+    #[arg(long)]
+    pub label_printer: Option<String>,
+
     #[arg(long, value_enum)]
     pub paper_width: Option<CliPaperWidth>,
 
@@ -200,6 +204,27 @@ pub fn run_wizard(cli: WizardCli) -> Result<WizardRunSummary> {
         )?
     };
 
+    let label_queue = match cli.label_printer {
+        Some(queue) => Some(queue),
+        None if cli.non_interactive => None,
+        None => interactive_test::select_label_queue(&hardware, &mut stdin_reader, &mut stdout)?,
+    };
+    if let Some(queue) = &label_queue {
+        anyhow::ensure!(!queue.trim().is_empty() && !queue.trim().eq_ignore_ascii_case(test_cfg.printer_name_or_port.trim()),
+            "Elija una cola EPL2 distinta de la impresora de tickets");
+        if cli.mock {
+            interactive_test::send_test_label(&mut pos_core::escpos::MockPrinterSink::new())?;
+        } else {
+            #[cfg(windows)]
+            interactive_test::send_test_label(&mut interactive_test::WindowsRawPrinterSink {
+                printer_name: queue.clone(),
+            })?;
+            #[cfg(not(windows))]
+            anyhow::bail!("La prueba EPL2 requiere Windows o --mock");
+        }
+        println!("Etiqueta de prueba EPL2 enviada a {queue}. Verifique la impresión.");
+    }
+
     let test_report = if cli.mock {
         let (report, _sink) = run_mock_hardware_tests(&test_cfg, cli.non_interactive)?;
         report
@@ -210,6 +235,7 @@ pub fn run_wizard(cli: WizardCli) -> Result<WizardRunSummary> {
     };
 
     let mut export_opts = ProfileExportOptions::from_wizard(&test_cfg, Some(&test_report));
+    export_opts.printer_config.label_printer_name = label_queue;
     export_opts.store_id = cli.store_id;
     let exported = sign_and_write_profile(export_opts, &cli.out, None)?;
 

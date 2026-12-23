@@ -60,6 +60,7 @@ impl ProfileExportOptions {
             master_api_url: cfg.master_api_url.clone(),
             bearer_token: cfg.bearer_token.clone(),
             printer_config: PrinterProfileConfig {
+                label_printer_name: None,
                 printer_name_or_port: cfg.printer_name_or_port.clone(),
                 paper_width: cfg.receipt_config.paper_width,
                 columns_override: cfg.receipt_config.columns_override,
@@ -196,6 +197,7 @@ mod tests {
             master_api_url: "https://master.tailnet.ts.net:8443".to_string(),
             bearer_token: Some("tok-secreto-123".to_string()),
             printer_config: PrinterProfileConfig {
+                label_printer_name: None,
                 printer_name_or_port: "EPSON TM-T20III".to_string(),
                 paper_width: PaperWidth::Mm80,
                 columns_override: None,

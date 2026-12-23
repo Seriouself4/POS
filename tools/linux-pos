@@ -78,7 +78,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("command", nargs="?", default="run",
                    choices=["inspect", "apply", "run", "labels", "apply-labels"])
-    p.add_argument("--session", default="reconciled", type=session_name)
+    p.add_argument("--session", default="upce" if (BASE / "upce/data").is_dir() else "reconciled", type=session_name)
     p.add_argument("--store", choices=STORES, default="blanco")
     p.add_argument("--backups", type=Path)
     mode = p.add_mutually_exclusive_group()
@@ -134,6 +134,16 @@ def main():
             flags = ["--catalog-cleanup"] if args.catalog_cleanup else []
             run(MIGRATOR, "apply", "--sqlite-only", *flags, "--plan", plan,
                 "--export-sqlite-dir", output)
+            archive = DOWNLOADS / "codigos.zip"
+            if not archive.exists():
+                archive = DOWNLOADS / "etiquetas.zip"
+            if archive.is_file():
+                for store in STORES:
+                    run(MIGRATOR, "reconcile-labels", "--sqlite", output / f"pos-{store}.db",
+                        "--zip", archive, "--no-ocr", "--apply",
+                        "--out-dir", output / f"upce-{store}")
+            else:
+                print("No label archive found. Skipping UPC-E restoration.")
             if args.preview_cleanup:
                 (output / "UNREVIEWED-CLEANUP-PREVIEW").touch()
             output.rename(data)

@@ -12,6 +12,8 @@ use crate::escpos::{DrawerKickConfig, EscPosEncoding, PaperWidth};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrinterProfileConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_printer_name: Option<String>,
     pub printer_name_or_port: String,
     pub paper_width: PaperWidth,
     pub columns_override: Option<usize>,
@@ -153,6 +155,7 @@ mod tests {
             store_role: StoreRole::Satellite,
             master_api_url: "https://100.64.0.1:8443".to_string(),
             printer_config: PrinterProfileConfig {
+                label_printer_name: None,
                 printer_name_or_port: "EPSON TM-T20III".to_string(),
                 paper_width: PaperWidth::Mm80,
                 columns_override: Some(42),

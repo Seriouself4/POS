@@ -672,6 +672,7 @@ try {
                     Write-Host ("  Ambiguas / Ilegibles   : {0} / {1}" -f $rsum.ambiguous, $rsum.unreadable)
                     Write-Host ("  Códigos sin producto   : {0}" -f $rsum.dead_code)
                     Write-Host ("  Etiquetas actualizadas : {0} (OCR: {1})" -f $rsum.updated_rows, $rsum.ocr_backend)
+                    Write-Host ("  UPC-E restaurados      : {0}" -f $rsum.restored_upce)
                     Write-Host "  Reportes guardados en  : $reconcileDir" -ForegroundColor Yellow
                 }
             } finally {

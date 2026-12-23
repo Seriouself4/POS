@@ -46,6 +46,7 @@ fn end_to_end_wizard_with_fixture_dir_mock_and_non_interactive() {
         master_url: Some("https://master.tailnet.ts.net:8443".to_string()),
         bearer_token: Some("tok-mariposa-999".to_string()),
         printer: None,
+        label_printer: Some("Zebra EPL2".into()),
         paper_width: None,
         encoding: Some(store_port_wizard::CliEncoding::Cp850),
         scanner_mode: None,
@@ -57,6 +58,7 @@ fn end_to_end_wizard_with_fixture_dir_mock_and_non_interactive() {
     .unwrap();
 
     assert!(out_file.exists());
+    assert_eq!(summary.exported.signed_profile.payload.printer_config.label_printer_name.as_deref(), Some("Zebra EPL2"));
     assert!(summary.test_report.test_print_sent);
     assert!(summary.test_report.drawer_kick_sent);
     assert!(summary.test_report.drawer_confirmed);
@@ -130,6 +132,7 @@ fn local_only_mock_non_interactive_exports_master_profile_without_credentials_si
         master_url: Some("https://ignored.example.com".to_string()),
         bearer_token: Some("ignored-secret".to_string()),
         printer: None,
+        label_printer: None,
         paper_width: None,
         encoding: None,
         scanner_mode: None,

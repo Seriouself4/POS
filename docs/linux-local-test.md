@@ -1,6 +1,6 @@
 # Offline Linux POS
 
-From the repository root run `tools/linux-pos` to rebuild and open Blanco in the prepared `reconciled` session (Windows cleanup rules with the confirmed v5 removals). Use `--session local` to reopen the earlier preview and its test sales, or `--session ordinary` for the ordinary import. Create a local administrator on first use. Each session and store keeps its own SQLite data. Use `--store gomez` or `--store carranza` to open a satellite. Close the window before changing stores or running another command in that session.
+From the repository root run `tools/linux-pos` to rebuild and open Blanco in the prepared `upce` session when available, falling back to `reconciled` (Windows cleanup rules with the confirmed v5 removals). Use `--session local` to reopen the earlier preview and its test sales, or `--session ordinary` for the ordinary import. Create a local administrator on first use. Each session and store keeps its own SQLite data. Use `--store gomez` or `--store carranza` to open a satellite. Close the window before changing stores or running another command in that session.
 
 The launcher embeds the UI, clears the automatic profile and uses SQLite-only exports with blank sync settings and mock printers. Keep the session offline. Do not import production profiles or configure hardware. No PostgreSQL, Windows installer or live shop connection is involved.
 
@@ -17,7 +17,9 @@ Inspection restores private copies in Blanco, Gómez Palacio, Carranza order. Bl
 
 ## Labels
 
-Run `tools/linux-pos labels` for OCR or add `--no-ocr` for barcode checks only. Reports are in `.linux-pos-test/reconciled/labels-blanco/` or `barcodes-blanco/`. Review the proposed text in `labels-blanco/reconcile-matched.csv` before running `tools/linux-pos apply-labels`. This updates only that test database. Use the same session and store options throughout.
+During `apply`, each store restores unique, checksum-valid UPC-E matches from `~/Downloads/codigos.zip` (fallback `etiquetas.zip`) without OCR. Reports are under the session’s `data/upce-<store>/`. Existing sessions are preserved. Use `--session reconciled` for the earlier catalog.
+
+Run `tools/linux-pos labels` for OCR or add `--no-ocr` for barcode checks only. Reports are in `.linux-pos-test/<session>/labels-blanco/` or `barcodes-blanco/`. Review the proposed text in `labels-blanco/reconcile-matched.csv` before running `tools/linux-pos apply-labels`. This applies reviewed text and verified UPC-E matches only to that test database. Use the same session and store options throughout.
 
 ## Laptop files
 
