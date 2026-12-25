@@ -428,6 +428,32 @@ fn row_f64(row: &RawRow, col: &str) -> Option<f64> {
     row_text(row, col).and_then(|s| s.parse::<f64>().ok())
 }
 
+fn ticket_line_prices(row: &RawRow, qty: f64, quantity: i64) -> (Money, Money, Money) {
+    let used = row_f64(row, "PRECIO_USADO");
+    let final_price = row_f64(row, "PRECIO_FINAL");
+    let total = row_f64(row, "TOTAL_ARTICULO");
+
+    // After a downgrade, v2 rows coexist with modern rows in the same table.
+    // PRECIO_USADO already includes discounts. Never replace an explicit zero total.
+    if row_text(row, "AGREGADO_EN").is_none()
+        && total.is_none()
+        && final_price.unwrap_or_default() == 0.0
+    {
+        if let Some(price) = used {
+            return (
+                Money::from_f64(price),
+                Money::from_f64(price * qty),
+                Money::ZERO,
+            );
+        }
+    }
+
+    let unit = Money::from_f64(final_price.or(used).unwrap_or_default());
+    let line = Money::from_f64(total.unwrap_or_default());
+    let gross = unit.cents().saturating_mul(quantity);
+    (unit, line, Money::from_cents((gross - line.cents()).max(0)))
+}
+
 fn parse_fb_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     let s = raw.trim();
     if s.is_empty() {
@@ -702,7 +728,7 @@ fn extract_firebird_fdb(
          FROM VENTATICKETS_ARTICULOS;" } else { "SELECT TICKET_ID,
                 REPLACE(REPLACE(COALESCE(PRODUCTO_CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS PRODUCTO_CODIGO,
                 REPLACE(REPLACE(COALESCE(PRODUCTO_NOMBRE, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS PRODUCTO_NOMBRE,
-                CANTIDAD, PRECIO_USADO, PRECIO_FINAL, TOTAL_ARTICULO, PORCENTAJE_DESCUENTO, USA_MAYOREO, FUE_DEVUELTO
+                CANTIDAD, PRECIO_USADO, AGREGADO_EN, PRECIO_FINAL, TOTAL_ARTICULO, PORCENTAJE_DESCUENTO, USA_MAYOREO, FUE_DEVUELTO
          FROM VENTATICKETS_ARTICULOS;" },
     )?;
     let mut items_by_ticket: HashMap<i64, Vec<LegacySalesTicketItem>> = HashMap::new();
@@ -720,14 +746,8 @@ fn extract_firebird_fdb(
             continue;
         }
         let quantity = (qty_f.round() as i64).max(1);
-        let unit_price_cents = Money::from_f64(
-            row_f64(r, "PRECIO_FINAL")
-                .or_else(|| row_f64(r, "PRECIO_USADO"))
-                .unwrap_or(0.0),
-        );
-        let line_total_cents = Money::from_f64(row_f64(r, "TOTAL_ARTICULO").unwrap_or(0.0));
-        let gross = unit_price_cents.cents().saturating_mul(quantity);
-        let discount_cents = Money::from_cents((gross - line_total_cents.cents()).max(0));
+        let (unit_price_cents, line_total_cents, discount_cents) =
+            ticket_line_prices(r, qty_f, quantity);
         let used_wholesale = is_fb_true(r, "USA_MAYOREO");
         items_by_ticket
             .entry(ticket_id)
@@ -1103,6 +1123,33 @@ fn extract_firebird_fdb(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn mixed_schema_prices_follow_each_line_and_preserve_modern_zeroes() {
+        let mut row = RawRow::from([
+            ("PRECIO_USADO".into(), Some(b"10.125".to_vec())),
+            ("PORCENTAJE_DESCUENTO".into(), Some(b"25".to_vec())),
+            ("AGREGADO_EN".into(), None),
+            ("TOTAL_ARTICULO".into(), None),
+            ("PRECIO_FINAL".into(), None),
+        ]);
+        let prices = |row: &RawRow| {
+            let (unit, line, discount) = ticket_line_prices(row, 2.0, 2);
+            (unit.cents(), line.cents(), discount.cents())
+        };
+        // Round after multiplying the effective price, without a second discount.
+        assert_eq!(prices(&row), (1013, 2025, 0));
+        row.insert("PRECIO_FINAL".into(), Some(b"0".to_vec()));
+        assert_eq!(prices(&row), (1013, 2025, 0));
+        row.insert("TOTAL_ARTICULO".into(), Some(b"0".to_vec()));
+        assert_eq!(prices(&row), (0, 0, 0));
+        row.insert("TOTAL_ARTICULO".into(), None);
+        row.insert("AGREGADO_EN".into(), Some(b"2022-01-01".to_vec()));
+        assert_eq!(prices(&row), (0, 0, 0));
+        row.insert("PRECIO_FINAL".into(), Some(b"12".to_vec()));
+        row.insert("TOTAL_ARTICULO".into(), Some(b"18".to_vec()));
+        assert_eq!(prices(&row), (1200, 1800, 600));
+    }
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
