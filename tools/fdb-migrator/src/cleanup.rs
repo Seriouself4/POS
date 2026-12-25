@@ -32,7 +32,8 @@ pub(crate) fn spelling(name: &str) -> String {
         .join(" ")
 }
 fn category(name: &str, dept: &str) -> Option<String> {
-    let d = norm(&spelling(dept.split("(Eliminado").next()?));
+    let dept_clean = spelling(dept.split("(Eliminado").next()?);
+    let d = norm(&dept_clean);
     let n = norm(name);
     let words = format!("{n} {d}");
     let has = |list: &str| {
@@ -40,82 +41,36 @@ fn category(name: &str, dept: &str) -> Option<String> {
             .split_whitespace()
             .any(|w| list.split_whitespace().any(|x| x == w))
     };
-    let top = has(
-        "camisa camisas camisola playera playeras sudadera sudaderas blusa blusas chamarra chamarras cham",
-    );
     let girl = has("nina ninas");
     let boy = has("nino ninos");
     if girl && boy {
         return None;
     }
-    if girl || boy {
-        let bottom = has("pantalon pant pants jeans vaq vaquero bermuda short bleach stone");
-        return Some(
-            match (girl, top || has("vestido vestidos"), bottom) {
-                (true, true, _) => "Niña > Arriba y Vestidos",
-                (false, true, _) => "Niño > Arriba",
-                (true, false, true) => "Niña > Pantalón",
-                (false, false, true) => "Niño > Pantalón",
-                _ => return None,
-            }
-            .into(),
-        );
+    if has("agua aguas incienso llavero calcetin calcetines bastillas") {
+        return if has("bastillas") {
+            Some("Servicios > Bastillas".into())
+        } else {
+            Some("Reventa > Accesorios".into())
+        };
     }
-    if has("aretes arete collar pulsera cartera cinto cinturon sombrero incienso mochila agua aguas llavero gorra calcetin calcetines accesorios bastillas") {return Some("Accesorios".into())}
     let fashion = has("mom campana elefante elef wide palazzo flare") || words.contains("p e ");
     let female =
         has("dama damas mujer blusa blusas falda faldas vestido vestidos cintura pescador")
             || fashion;
-    let male = has("caballero caballeros cab hombre") || (!female && has("bombacho"));
+    let male = has("caballero caballeros cab hombre");
     if male && female && !has("pescador") {
         return None;
     }
-    let path = if female && !male {
-        if has("blusa blusas") {
-            "Blusa"
-        } else if has("vestido vestidos falda faldas") {
-            "Vestido y Falda"
-        } else if has("chamarra chamarras cham") {
-            "Chamarra"
-        } else if has("pescador short shorts bermuda") {
-            "Pescador / Short"
-        } else if fashion || has("moda skinny") {
-            "Moda"
-        } else if has("cintura clasico clasica rigido rigida recto recta bombacho") {
-            "Cintura / Clásico"
-        } else {
-            return None;
-        }
-    } else {
-        if has("camisa camisas camisola") {
-            "Camisa"
-        } else if has("playera playeras sudadera sudaderas") {
-            "Playera"
-        } else if has("chamarra chamarras cham") && male {
-            "Chamarra"
-        } else if has("bermuda pescador") && male {
-            "Bermuda"
-        } else if has("l36 lgo36") || words.contains("l 36 ") || words.contains("lgo 36 ") {
-            "L36"
-        } else if has("bombacho") {
-            "Bombacho"
-        } else if has("poliester") {
-            "Poliéster"
-        } else if has("moda skinny stretch str") && (male || has("vaquero")) {
-            "Moda"
-        } else if has("vaquero regular straight")
-            || d == "caballero" && !has("juvenil")
-            || male && has("clasico recto")
-        {
-            "Clásico / Vaquero"
-        } else {
-            return None;
-        }
-    };
-    Some(format!(
-        "{} > {path}",
-        if female && !male { "Dama" } else { "Caballero" }
-    ))
+    let (cat, _) =
+        pos_core::catalog_normalize::classify_category_and_origin(name, Some(&dept_clean));
+    if cat == "Caballero > Moda"
+        && !has(
+            "caballero caballeros cab hombre moda jeans vaquero stretch str skinny gab gabardina gav",
+        )
+    {
+        return None;
+    }
+    Some(cat.into())
 }
 
 fn exclusion(n: &str, price: i64) -> Option<&'static str> {
@@ -170,7 +125,9 @@ fn identity(p: &CanonicalProduct) -> String {
 // A size letter is interpreted within its garment family, never from the barcode.
 fn numeric_size(raw: &str, dept: &str, name: &str) -> Option<&'static str> {
     let size = raw.to_ascii_uppercase();
-    if dept.starts_with("Dama >") && norm(name).contains("bombacho") {
+    if (dept.starts_with("Dama >") || dept == "Caballero > Bombacho")
+        && norm(name).contains("bombacho")
+    {
         return match size.as_str() {
             "XS" => Some("3"),
             "S" | "CH" => Some("7"),
@@ -182,7 +139,13 @@ fn numeric_size(raw: &str, dept: &str, name: &str) -> Option<&'static str> {
     }
     if !matches!(
         dept,
-        "Caballero > Camisa" | "Caballero > Playera" | "Caballero > Chamarra" | "Dama > Chamarra"
+        "Reventa > Camisas"
+            | "Reventa > Playeras / Polos"
+            | "Reventa > Chamarras"
+            | "Caballero > Camisa"
+            | "Caballero > Playera"
+            | "Caballero > Chamarra"
+            | "Dama > Chamarra"
     ) {
         return None;
     }
@@ -219,13 +182,13 @@ fn normalize_record(item: &mut Record) {
     let mut words = Vec::new();
     while let Some(w) = tokens.next() {
         match norm(w).as_str() {
-            "l36hs" | "hsl36" => words.extend(["HS", "L 36"]),
+            "l36hs" | "hsl36" => words.extend(["HS", "L36\""]),
             "hs" => words.push("HS"),
             "vaq" => words.push("Vaquero"),
-            "l36" | "l 36" | "lgo36" | "largo36" | "lgo 36" | "largo 36" => words.push("L 36"),
+            "l36" | "l 36" | "lgo36" | "largo36" | "lgo 36" | "largo 36" => words.push("L36\""),
             "l" | "lgo" | "largo" if tokens.peek() == Some(&"36") => {
                 tokens.next();
-                words.push("L 36");
+                words.push("L36\"");
             }
             "cam" if tokens.peek().is_some_and(|t| norm(t) == "cab") => words.push("Camisa"),
             "camcab" => words.extend(["Camisa", "Caballero"]),
@@ -241,7 +204,7 @@ fn normalize_record(item: &mut Record) {
             "cab" => words.push("Caballero"),
             "dam" => words.push("Dama"),
             "gab" | "gav" | "gabardina" => words.push("Gabardina"),
-            "bom" => words.push("Bombacho"),
+            "bom" | "bomb" | "bombacho" => words.push("Bombacho"),
             "cham" => words.push("Chamarra"),
             "borr" | "borrr" => words.push("Borrega"),
             "camisola" => words.push("Camisola"),
@@ -267,37 +230,54 @@ fn normalize_record(item: &mut Record) {
         words.insert(i + 1, "Str");
     }
     // Keep the inseam next to the waist, after the wash.
-    if let Some(i) = words.iter().position(|w| *w == "L 36") {
+    if let Some(i) = words.iter().position(|w| *w == "L36\"") {
         if words
             .last()
             .is_some_and(|w| w.trim_start_matches(['t', 'T']).parse::<u8>().is_ok())
         {
             words.remove(i);
-            words.insert(words.len() - 1, "L 36");
+            words.insert(words.len() - 1, "L36\"");
         }
     }
-    item.name = words.join(" ");
+    // Strip a leading "T" marker from a trailing numeric size (e.g. "T34" -> "34").
+    let stripped_tail = words
+        .last()
+        .and_then(|w| w.strip_prefix(['t', 'T']))
+        .filter(|num| !num.is_empty() && num.parse::<u8>().is_ok())
+        .map(str::to_owned);
+    if let Some(num) = stripped_tail.as_deref() {
+        if let Some(last) = words.last_mut() {
+            *last = num;
+        }
+    }
+    let pre_normalized = words.join(" ");
     let old = item
         .department_name
         .as_deref()
         .unwrap_or_default()
         .to_owned();
-    let mut dept = category(&item.name, &old);
+    let mut dept = category(&pre_normalized, &old);
+    item.name = pos_core::catalog_normalize::normalize_product_name(
+        &pre_normalized,
+        dept.as_deref(),
+        item.color.as_deref(),
+        item.size.as_deref(),
+    );
     let n = norm(&item.name);
     if !n.contains("nin") && !norm(&old).contains("nin") && !n.contains("dama") {
         if n.split_whitespace()
             .any(|w| matches!(w, "playera" | "polo"))
             && !n.contains("camisa")
         {
-            dept = Some("Caballero > Playera".into());
+            dept = Some("Reventa > Playeras / Polos".into());
         }
         if n.split_whitespace()
             .any(|w| matches!(w, "camisola" | "camisa"))
         {
-            dept = Some("Caballero > Camisa".into());
+            dept = Some("Reventa > Camisas".into());
         }
-        if n.contains("l 36") && !norm(&old).contains("dama") {
-            dept = Some("Caballero > L36".into());
+        if n.contains("l36") && !norm(&old).contains("dama") {
+            dept = Some("Caballero > L36\"".into());
         }
     }
     let gab = words.contains(&"Gabardina");
@@ -309,16 +289,16 @@ fn normalize_record(item: &mut Record) {
                 && !norm(&old).contains("dama")
                 && !norm(&old).contains("nin"))
     {
-        dept = Some("Caballero > Moda".into());
+        dept = Some("Caballero > Gabardina".into());
     }
     if black_stretch || words.contains(&"Chaleco") || words.contains(&"HS") {
-        if black_stretch && dept.as_deref() == Some("Caballero > Clásico / Vaquero") {
-            dept = Some("Caballero > Moda".into());
+        if black_stretch && dept.as_deref() == Some("Caballero > Vaquero") {
+            dept = Some("Caballero > Stretch".into());
         }
         if item.size.is_none() && (black_stretch || words.contains(&"Chaleco")) {
             item.size = words
                 .last()
-                .filter(|w| w.parse::<u8>().is_ok() && **w != "L 36")
+                .filter(|w| w.parse::<u8>().is_ok() && **w != "L36\"")
                 .map(|s| s.to_string());
         }
         if words.contains(&"HS") && item.color.is_some() {
@@ -546,7 +526,7 @@ fn unrelated(rows: &[Record]) -> bool {
                 name.split_whitespace().any(|w| {
                     matches!(
                         w,
-                        "elefante" | "pantalon" | "skinny" | "bombacho" | "mom" | "str"
+                        "elefante" | "pantalon" | "skinny" | "bombacho" | "mom" | "str" | "stretch"
                     )
                 }) || name == "p e"
                     || name.contains("wide leg")
@@ -639,8 +619,8 @@ fn reconcile_variants(rows: &[Record], p: &mut CanonicalProduct) -> bool {
         });
     let mut category_disagreement = paths.len() > 1;
     if paths.len() > 1 && paths.iter().all(|d| d.starts_with("Caballero >")) {
-        paths.remove("Caballero > Clásico / Vaquero");
-        if paths.contains("Caballero > L36") {
+        paths.remove("Caballero > Vaquero");
+        if paths.contains("Caballero > L36\"") {
             paths.remove("Caballero > Moda");
         }
         category_disagreement = paths.len() > 1;
@@ -657,7 +637,7 @@ fn reconcile_variants(rows: &[Record], p: &mut CanonicalProduct) -> bool {
             .count();
         let child = paths.iter().any(|d| d.starts_with("Ni"));
         let incompatible_cut =
-            paths.contains("Caballero > L36") && paths.contains("Caballero > Bombacho");
+            paths.contains("Caballero > L36\"") && paths.contains("Caballero > Bombacho");
         let same_cut = rows.iter().all(|r| norm(&r.name).contains("bombacho"));
         let consistent_size = sizes.len() == 1 && rows.iter().all(|r| r.size.is_some());
         if (aligned > rows.len() / 2 || same_cut)
@@ -1244,20 +1224,12 @@ mod tests {
     #[test]
     fn classification_and_exclusions() {
         for (name, dept, expected) in [
-            (
-                "Vaquero Blich 36",
-                "CABALLERO",
-                "Caballero > Clásico / Vaquero",
-            ),
+            ("Vaquero Blich 36", "CABALLERO", "Caballero > Vaquero"),
             ("HS Stone P/E 11", "Dama", "Dama > Moda"),
-            (
-                "Dirthy 9",
-                "dama stetch cintura",
-                "Dama > Cintura / Clásico",
-            ),
-            ("Sudadera", "caballero", "Caballero > Playera"),
-            ("Vestido", "niña", "Niña > Arriba y Vestidos"),
-            ("Camisa niño", "juvenil camisa", "Niño > Arriba"),
+            ("Dirthy 9", "dama stetch cintura", "Dama > Stretch"),
+            ("Sudadera", "caballero", "Reventa > Chamarras"),
+            ("Vestido", "niña", "Reventa > Vestidos y Faldas"),
+            ("Camisa niño", "juvenil camisa", "Reventa > Infantil Arriba"),
         ] {
             assert_eq!(category(&spelling(name), dept).as_deref(), Some(expected));
         }
@@ -1311,7 +1283,7 @@ mod naming_tests {
     #[test]
     fn clean_names() {
         for (name, dept, expected, size) in [
-            ("Kaki Largo 36 T34", "Caballero", "Khaki L 36 34", "34"),
+            ("Kaki Largo 36 T34", "Caballero", "Khaki L36\" 34", "34"),
             (
                 "Negro Gab Stretch Moda 32",
                 "Caballero",
@@ -1372,7 +1344,7 @@ mod naming_tests {
         prefer_blanco_size(&mut rows);
         let mut p = crate::dedup::combined("A", &[&rows[0]], &rows[0], chrono::Utc::now());
         assert!(!reconcile_variants(&rows, &mut p));
-        assert_eq!(p.name, "HS Suavizado L 36 31");
+        assert_eq!(p.name, "HS Suavizado L36\" 31");
         assert_eq!(p.size.as_deref(), Some("31"));
         assert_eq!(p.color.as_deref(), Some("suav hs"));
     }

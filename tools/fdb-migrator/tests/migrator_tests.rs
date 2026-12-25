@@ -582,7 +582,16 @@ async fn inspect_and_apply_creates_stubs_loads_postgres_and_exports_three_sqlite
         let inv_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM store_inventory", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(inv_count, expected_inv_rows);
+        // Phase 2a exports all 3 stores' store_inventory rows (2 + 2 + 1 = 5 total).
+        assert_eq!(inv_count, 5);
+        let local_inv_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM store_inventory WHERE store_id = ?1",
+                rusqlite::params![store_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(local_inv_count, expected_inv_rows);
 
         let ro_tickets: i64 = conn
             .query_row(
@@ -1065,18 +1074,22 @@ fn split_barcode_ticket_lookup_and_layaway_payoff_rules() {
     inspect_stores(&[("master".into(), m_json), ("store2".into(), s_json)], &plan).unwrap();
     apply_plan_sqlite_only(&plan, &db_dir).unwrap();
 
-    let query_tickets = |db_file: &str| -> Vec<(String, String)> {
+    let query_tickets = |db_file: &str| -> Vec<(String, String, i64, Option<String>)> {
         let conn = Connection::open(db_dir.join(db_file)).unwrap();
         let mut stmt = conn
-            .prepare("SELECT t.ticket_number, p.barcode FROM sales_tickets t JOIN sales_ticket_items i ON t.id = i.ticket_id JOIN products p ON p.id = i.product_id ORDER BY t.ticket_number")
+            .prepare("SELECT t.ticket_number, p.barcode, t.is_readonly_archive, t.cashier_id FROM sales_tickets t JOIN sales_ticket_items i ON t.id = i.ticket_id JOIN products p ON p.id = i.product_id ORDER BY t.ticket_number")
             .unwrap();
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
     };
-    assert_eq!(query_tickets("pos-master.db"), vec![("M-1".into(), "DUP-1".into())]);
-    assert_eq!(query_tickets("pos-store2.db"), vec![("S-1".into(), "DUP-1-store2".into())]);
+    let expected_tickets = vec![
+        ("M-1".into(), "DUP-1".into(), 1, None),
+        ("S-1".into(), "DUP-1-store2".into(), 1, None),
+    ];
+    assert_eq!(query_tickets("pos-master.db"), expected_tickets);
+    assert_eq!(query_tickets("pos-store2.db"), expected_tickets);
 
     let mk_layaway = |stock_already_deducted: bool| Layaway {
         id: Uuid::new_v4(),
@@ -1165,7 +1178,14 @@ fn windows_cleanup_archives_reviewed_conflicts_and_rejects_stale_review() {
         assert_eq!(counts, (3, 0));
         let qty: i64 = conn.query_row("SELECT SUM(quantity) FROM store_inventory", [],
             |r| r.get(0)).unwrap();
-        assert_eq!(qty, 2);
+        // Phase 2a exports all 3 stores' store_inventory rows (2 each = 6 total).
+        assert_eq!(qty, 6);
+        let local_qty: i64 = conn.query_row(
+            "SELECT SUM(i.quantity) FROM store_inventory i JOIN stores s ON s.id = i.store_id WHERE s.code = ?1",
+            [&code],
+            |r| r.get(0),
+        ).unwrap();
+        assert_eq!(local_qty, 2);
     }
     fs::write(review, "stale").unwrap();
     assert!(apply_plan_sqlite_only_with_cleanup(&plan, &db, true).is_err());

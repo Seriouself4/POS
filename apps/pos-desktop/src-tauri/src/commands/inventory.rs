@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use pos_core::catalog_normalize::OriginType;
 use pos_core::domain::inventory::{TEMP_ALLOW_ZERO_STOCK_QUICK_ADD, TEMP_ZERO_STOCK_REASON};
 use pos_core::reports::split_legacy_name_and_size;
 use pos_core::search::normalize_text;
@@ -313,17 +314,28 @@ use pos_core::inventory_report::{
     InventorySummaryResponse,
 };
 
+fn parse_origin_type(raw: Option<String>) -> OriginType {
+    raw.as_deref()
+        .and_then(|s| s.parse::<OriginType>().ok())
+        .unwrap_or(OriginType::Manufactured)
+}
+
+fn days_since_rfc3339(raw: Option<&str>, now: DateTime<Utc>) -> Option<i64> {
+    let ts = DateTime::parse_from_rfc3339(raw?.trim())
+        .ok()?
+        .with_timezone(&Utc);
+    Some((now - ts).num_days().max(0))
+}
+
 pub fn query_inventory_summary_sqlite(
     conn: &Connection,
     query: &InventorySummaryQuery,
     store_id: &str,
     offline_fallback: bool,
 ) -> Result<InventorySummaryResponse, String> {
-    let store_name: String = conn
-        .query_row("SELECT name FROM stores WHERE id=?1", [store_id], |r| {
-            r.get(0)
-        })
-        .map_err(|e| e.to_string())?;
+    let is_all_stores = query.all_stores || query.store_id.as_deref() == Some("__all__");
+    let now = Utc::now();
+
     let mut aliases_by_product: HashMap<String, Vec<String>> = HashMap::new();
     let mut alias_stmt = conn
         .prepare("SELECT product_id, barcode FROM legacy_scan_aliases ORDER BY barcode ASC")
@@ -342,22 +354,116 @@ pub fn query_inventory_summary_sqlite(
         }
     }
 
-    let mut stmt = conn.prepare(
-        "SELECT p.id,p.sku,p.barcode,p.name,COALESCE(pg.name,''),COALESCE(d.name,'General'),
-                COALESCE(p.color,''),COALESCE(p.size,''),COALESCE(si.quantity,0),
-                COALESCE(holds.apartados,0),COALESCE(holds.reserved,0),COALESCE(si.min_stock,p.min_stock)
-         FROM products p
-         LEFT JOIN product_groups pg ON pg.id=p.group_id
-         LEFT JOIN departments d ON d.id=p.department_id AND d.deleted_at IS NULL
-         LEFT JOIN store_inventory si ON si.product_id=p.id AND si.store_id=?1
-         LEFT JOIN (
-             SELECT li.product_id,SUM(li.quantity) apartados,
-                    SUM(CASE WHEN l.stock_already_deducted=0 THEN li.quantity ELSE 0 END) reserved
-             FROM layaway_items li JOIN layaways l ON l.id=li.layaway_id
-             WHERE l.status='open' AND l.store_id=?1 GROUP BY li.product_id
-         ) holds ON holds.product_id=p.id
-         WHERE p.is_active=1"
-    ).map_err(|e|e.to_string())?;
+    if is_all_stores {
+        let mut stmt = conn
+            .prepare(
+                "SELECT p.id, p.sku, p.barcode, p.name, COALESCE(pg.name, ''), COALESCE(d.name, 'General'),
+                        COALESCE(p.color, ''), COALESCE(p.size, ''), COALESCE(si.quantity, 0),
+                        COALESCE(holds.apartados, 0), COALESCE(holds.reserved, 0), COALESCE(si.min_stock, p.min_stock),
+                        s.id, s.code, s.name,
+                        COALESCE(p.origin_type, d.origin_type, 'manufactured'),
+                        sales.last_sold_at
+                 FROM stores s
+                 CROSS JOIN products p
+                 LEFT JOIN product_groups pg ON pg.id = p.group_id
+                 LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
+                 LEFT JOIN store_inventory si ON si.product_id = p.id AND si.store_id = s.id
+                 LEFT JOIN (
+                     SELECT l.store_id, li.product_id, SUM(li.quantity) apartados,
+                            SUM(CASE WHEN l.stock_already_deducted = 0 THEN li.quantity ELSE 0 END) reserved
+                     FROM layaway_items li JOIN layaways l ON l.id = li.layaway_id
+                     WHERE l.status = 'open' GROUP BY l.store_id, li.product_id
+                 ) holds ON holds.store_id = s.id AND holds.product_id = p.id
+                 LEFT JOIN (
+                     SELECT st.store_id, sti.product_id, MAX(st.sold_at) last_sold_at
+                     FROM sales_ticket_items sti
+                     JOIN sales_tickets st ON st.id = sti.ticket_id
+                     WHERE st.status = 'completed'
+                     GROUP BY st.store_id, sti.product_id
+                 ) sales ON sales.store_id = s.id AND sales.product_id = p.id
+                 WHERE s.is_active = 1 AND p.is_active = 1
+                 ORDER BY s.code ASC, p.id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let items = stmt
+            .query_map([], |r| {
+                let product_id: String = r.get(0)?;
+                let legacy_barcodes = aliases_by_product
+                    .get(&product_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let last_sold_at: Option<String> = r.get(16)?;
+                let days_since_last_sale = days_since_rfc3339(last_sold_at.as_deref(), now);
+                Ok(InventoryItem {
+                    product_id,
+                    sku: r.get(1)?,
+                    barcode: r.get(2)?,
+                    name: r.get(3)?,
+                    estilo: r.get(4)?,
+                    category: r.get(5)?,
+                    color: r.get(6)?,
+                    size: r.get(7)?,
+                    stock_qty: r.get(8)?,
+                    apartados_qty: r.get(9)?,
+                    reserved_un_deducted_qty: r.get(10)?,
+                    min_stock: r.get(11)?,
+                    store_id: r.get(12)?,
+                    store_code: r.get(13)?,
+                    store_name: r.get(14)?,
+                    origin_type: parse_origin_type(r.get(15)?),
+                    last_sold_at,
+                    days_since_last_sale,
+                    legacy_barcodes,
+                    ..Default::default()
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        return Ok(aggregate_inventory(
+            items,
+            query,
+            "__all__".into(),
+            "Todas las sucursales".into(),
+            offline_fallback,
+        ));
+    }
+
+    let (store_code, store_name): (String, String) = conn
+        .query_row(
+            "SELECT code, name FROM stores WHERE id = ?1",
+            [store_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id, p.sku, p.barcode, p.name, COALESCE(pg.name, ''), COALESCE(d.name, 'General'),
+                    COALESCE(p.color, ''), COALESCE(p.size, ''), COALESCE(si.quantity, 0),
+                    COALESCE(holds.apartados, 0), COALESCE(holds.reserved, 0), COALESCE(si.min_stock, p.min_stock),
+                    COALESCE(p.origin_type, d.origin_type, 'manufactured'),
+                    sales.last_sold_at
+             FROM products p
+             LEFT JOIN product_groups pg ON pg.id = p.group_id
+             LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
+             LEFT JOIN store_inventory si ON si.product_id = p.id AND si.store_id = ?1
+             LEFT JOIN (
+                 SELECT li.product_id, SUM(li.quantity) apartados,
+                        SUM(CASE WHEN l.stock_already_deducted = 0 THEN li.quantity ELSE 0 END) reserved
+                 FROM layaway_items li JOIN layaways l ON l.id = li.layaway_id
+                 WHERE l.status = 'open' AND l.store_id = ?1 GROUP BY li.product_id
+             ) holds ON holds.product_id = p.id
+             LEFT JOIN (
+                 SELECT sti.product_id, MAX(st.sold_at) last_sold_at
+                 FROM sales_ticket_items sti
+                 JOIN sales_tickets st ON st.id = sti.ticket_id
+                 WHERE st.status = 'completed' AND st.store_id = ?1
+                 GROUP BY sti.product_id
+             ) sales ON sales.product_id = p.id
+             WHERE p.is_active = 1",
+        )
+        .map_err(|e| e.to_string())?;
     let items = stmt
         .query_map([store_id], |r| {
             let product_id: String = r.get(0)?;
@@ -365,6 +471,8 @@ pub fn query_inventory_summary_sqlite(
                 .get(&product_id)
                 .cloned()
                 .unwrap_or_default();
+            let last_sold_at: Option<String> = r.get(13)?;
+            let days_since_last_sale = days_since_rfc3339(last_sold_at.as_deref(), now);
             Ok(InventoryItem {
                 product_id,
                 sku: r.get(1)?,
@@ -379,7 +487,11 @@ pub fn query_inventory_summary_sqlite(
                 reserved_un_deducted_qty: r.get(10)?,
                 min_stock: r.get(11)?,
                 store_id: store_id.into(),
+                store_code: store_code.clone(),
                 store_name: store_name.clone(),
+                origin_type: parse_origin_type(r.get(12)?),
+                last_sold_at,
+                days_since_last_sale,
                 legacy_barcodes,
                 ..Default::default()
             })
@@ -400,21 +512,26 @@ async fn inventory_summary_authorized(
     state: &AppState,
     query: InventorySummaryQuery,
 ) -> Result<InventorySummaryResponse, String> {
+    let is_all_stores = query.all_stores || query.store_id.as_deref() == Some("__all__");
     let (local, target, offline, server_url, token, session_token) = {
         let conn = state.conn()?;
         let local = active_store_id(&conn)?;
         let actor = crate::cashier::current(&conn)?.ok_or(DENIED)?;
-        let target = query
-            .store_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&local)
-            .to_string();
-        if target != local && !actor.account.allows("stock_other") {
+        let target = if is_all_stores {
+            "__all__".to_string()
+        } else {
+            query
+                .store_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&local)
+                .to_string()
+        };
+        if (is_all_stores || target != local) && !actor.account.allows("stock_other") {
             return Err(DENIED.into());
         }
-        if target == local && !actor.account.allows("stock_local") {
+        if !is_all_stores && target == local && !actor.account.allows("stock_local") {
             return Err(DENIED.into());
         }
         let offline: bool = conn
@@ -429,10 +546,17 @@ async fn inventory_summary_authorized(
             actor.token,
         )
     };
-    if target != local && !offline && !server_url.trim().is_empty() {
-        super::check_stock(state, Some(&target))?;
+    if (is_all_stores || target != local) && !offline && !server_url.trim().is_empty() {
+        if !is_all_stores {
+            super::check_stock(state, Some(&target))?;
+        }
         let mut remote_query = query.clone();
-        remote_query.store_id = Some(target.clone());
+        remote_query.all_stores = is_all_stores;
+        remote_query.store_id = if is_all_stores {
+            Some("__all__".into())
+        } else {
+            Some(target.clone())
+        };
         let result = state
             .http
             .get(format!(
@@ -451,26 +575,37 @@ async fn inventory_summary_authorized(
                     .json::<InventorySummaryResponse>()
                     .await
                     .map_err(|e| e.to_string())?;
-                if report.store_id != target
-                    || report
-                        .rows
-                        .iter()
-                        .flat_map(|r| &r.items)
-                        .any(|i| i.store_id != target)
+                if !is_all_stores
+                    && (report.store_id != target
+                        || report
+                            .rows
+                            .iter()
+                            .flat_map(|r| &r.items)
+                            .any(|i| i.store_id != target))
                 {
                     return Err("Respuesta de inventario fuera de alcance".into());
                 }
                 return Ok(report);
             }
-            Ok(response) => {
+            Ok(response) if !is_all_stores => {
                 return Err(format!(
                     "Inventario remoto rechazado ({})",
                     response.status()
                 ))
             }
-            Err(e) if !e.is_connect() && !e.is_timeout() => return Err(e.to_string()),
+            Ok(_) => {}
+            Err(e) if !is_all_stores && !e.is_connect() && !e.is_timeout() => {
+                return Err(e.to_string())
+            }
             Err(_) => {}
         }
+    }
+    if is_all_stores {
+        let mut fallback_query = query;
+        fallback_query.all_stores = true;
+        fallback_query.store_id = Some("__all__".into());
+        let conn = state.conn()?;
+        return query_inventory_summary_sqlite(&conn, &fallback_query, &local, true);
     }
     // Offline fallback is always restricted to the active store and its grant.
     if !super::account(state)?.allows("stock_local") {

@@ -1,4 +1,11 @@
-import { CATEGORY_PATHS, CATEGORY_SEPARATOR, DEPARTMENTS, categoryPath } from '../lib/categories';
+import {
+  CATEGORY_PATHS,
+  CATEGORY_SEPARATOR,
+  DEPARTMENTS,
+  ORIGIN_LABELS,
+  categoryPath,
+  defaultOriginForCategory,
+} from '../lib/categories';
 import { useCan } from '../lib/session';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
@@ -31,6 +38,7 @@ import { CompletionList, completionOptionId } from './CompletionList';
 import { NumericInput } from './NumericInput';
 import type {
   CatalogParseVocabDto,
+  OriginType,
   ProductDeleteInfo,
   ProductStockDto,
   ProductStoreStockDto,
@@ -73,6 +81,7 @@ const EMPTY_FORM: {
   name: string;
   labelText: string;
   category: string;
+  originType: '' | OriginType;
   size: string;
   color: string;
   pricePesos: string;
@@ -84,6 +93,7 @@ const EMPTY_FORM: {
   name: '',
   labelText: '',
   category: '',
+  originType: '',
   size: '',
   color: '',
   pricePesos: '0.00',
@@ -255,6 +265,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       name: p.name,
       labelText: p.labelText ?? '',
       category: p.category,
+      originType: p.originType ?? '',
       size: p.size,
       color: p.color,
       pricePesos: (p.priceCents / 100).toFixed(2),
@@ -453,6 +464,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         name: form.name.trim(),
         labelText: form.labelText.trim() || null,
         category: form.category,
+        originType: form.originType ? form.originType : null,
         size: form.size.trim(),
         color: form.color.trim(),
         priceCents: parsedPrice.value,
@@ -470,6 +482,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         name: saved.name,
         labelText: saved.labelText ?? '',
         category: saved.category,
+        originType: saved.originType ?? '',
         size: saved.size,
         color: saved.color,
         pricePesos: (saved.priceCents / 100).toFixed(2),
@@ -791,8 +804,24 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 setForm(prev => ({ ...prev, category }));
               }}
             >
-              <option value="" disabled>{department === 'Accesorios' ? 'No aplica' : 'Seleccionar…'}</option>
+              <option value="" disabled>{department && !children.length ? 'No aplica' : 'Seleccionar…'}</option>
               {children.map(name => <option key={name}>{name}</option>)}
+            </select>
+          </div>
+          <div className="field">
+            <label htmlFor="prod-origin">Origen</label>
+            <select
+              id="prod-origin"
+              value={form.originType}
+              disabled={metadataDisabled}
+              onChange={(event) => {
+                setForm(prev => ({ ...prev, originType: event.target.value as '' | OriginType }));
+              }}
+            >
+              <option value="">{`Automático (${ORIGIN_LABELS[defaultOriginForCategory(form.category)]})`}</option>
+              <option value="manufactured">{ORIGIN_LABELS.manufactured}</option>
+              <option value="resale">{ORIGIN_LABELS.resale}</option>
+              <option value="service">{ORIGIN_LABELS.service}</option>
             </select>
           </div>
 

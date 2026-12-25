@@ -1,12 +1,19 @@
 //! Bidirectional sync push and pull handlers.
 
+use std::collections::{BTreeMap, HashMap};
+
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
+use pos_core::catalog_normalize::default_origin_for_category;
 use pos_core::domain::inventory::{should_apply_price_lww, validate_event_authority, StoreRole};
+use pos_core::money::Money;
+use pos_core::reports::StoreFreshnessDto;
 use pos_core::sync::protocol::{
+    ArchiveCatchupQuery, ArchiveCatchupResponse, ArchiveInventoryRowDto, ArchiveLayawayDto,
+    ArchiveLayawayItemDto, ArchiveMixedPaymentDto, ArchiveTicketDto, ArchiveTicketItemDto,
     CashMovementPayload, CorteClosedPayload, DepartmentUpsertPayload, ExchangeCompletedPayload,
     InventoryAdjustedPayload, LayawayOpenedPayload, LayawayPaymentLegPayload,
     LayawayPaymentPayload, NextShiftFloatPayload, PriceUpdatePayload,
@@ -628,6 +635,12 @@ pub async fn push_events(
         }
     }
 
+    sqlx::query("UPDATE stores SET last_sync_at = NOW() WHERE id = $1")
+        .bind(auth.store_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| SyncApiError::internal(format!("update last_sync_at failed: {e}")))?;
+
     tx.commit()
         .await
         .map_err(|e| SyncApiError::internal(format!("commit tx failed: {e}")))?;
@@ -650,6 +663,12 @@ pub async fn pull_events(
             ));
         }
     }
+
+    sqlx::query("UPDATE stores SET last_sync_at = NOW() WHERE id = $1")
+        .bind(auth.store_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| SyncApiError::internal(format!("update last_sync_at failed: {e}")))?;
 
     let limit = query.limit.unwrap_or(500).clamp(1, 1000);
     let fetch_limit = limit + 1;
@@ -723,10 +742,471 @@ pub async fn pull_events(
         .map(|e| e.server_seq)
         .unwrap_or(query.since_seq);
 
+    let archive_revisions = load_archive_revisions(&state.pool).await?;
+    let store_freshness = load_store_freshness(&state.pool).await?;
+
     Ok(Json(PullEventsResponse {
         events,
         latest_seq,
         has_more,
+        archive_revisions,
+        store_freshness,
+    }))
+}
+
+async fn load_archive_revisions(
+    pool: &sqlx::PgPool,
+) -> Result<BTreeMap<Uuid, i64>, SyncApiError> {
+    let rows = sqlx::query("SELECT store_id, value_json FROM app_settings WHERE key = 'archive_revision'")
+        .fetch_all(pool)
+        .await
+        .map_err(|e| SyncApiError::internal(format!("archive_revisions query failed: {e}")))?;
+
+    let mut revisions = BTreeMap::new();
+    for row in rows {
+        let store_id: Uuid = row
+            .try_get("store_id")
+            .map_err(|e| SyncApiError::internal(format!("archive_revision store_id: {e}")))?;
+        let value_json: serde_json::Value = row
+            .try_get("value_json")
+            .map_err(|e| SyncApiError::internal(format!("archive_revision value_json: {e}")))?;
+        if let Some(rev) = value_json.as_i64() {
+            revisions.insert(store_id, rev);
+        }
+    }
+    Ok(revisions)
+}
+
+async fn load_store_freshness(
+    pool: &sqlx::PgPool,
+) -> Result<Vec<StoreFreshnessDto>, SyncApiError> {
+    let rows = sqlx::query(
+        "SELECT id, code, name, last_sync_at,
+                (last_sync_at IS NULL OR last_sync_at < NOW() - INTERVAL '2 hours') AS is_stale
+         FROM stores
+         WHERE is_active = TRUE
+         ORDER BY code ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|e| SyncApiError::internal(format!("store_freshness query failed: {e}")))?;
+
+    let mut freshness = Vec::with_capacity(rows.len());
+    for row in rows {
+        let store_id: Uuid = row
+            .try_get("id")
+            .map_err(|e| SyncApiError::internal(format!("freshness store id: {e}")))?;
+        let store_code: String = row
+            .try_get("code")
+            .map_err(|e| SyncApiError::internal(format!("freshness store code: {e}")))?;
+        let store_name: String = row
+            .try_get("name")
+            .map_err(|e| SyncApiError::internal(format!("freshness store name: {e}")))?;
+        let last_sync_at: Option<DateTime<Utc>> = row
+            .try_get("last_sync_at")
+            .map_err(|e| SyncApiError::internal(format!("freshness last_sync_at: {e}")))?;
+        let is_stale: bool = row
+            .try_get("is_stale")
+            .map_err(|e| SyncApiError::internal(format!("freshness is_stale: {e}")))?;
+        freshness.push(StoreFreshnessDto {
+            store_id: store_id.to_string(),
+            store_code,
+            store_name,
+            last_sync_at: last_sync_at.map(|ts| ts.to_rfc3339()),
+            is_stale,
+        });
+    }
+    Ok(freshness)
+}
+
+pub async fn archive_catchup(
+    _auth: AuthenticatedStore,
+    State(state): State<AppState>,
+    Query(query): Query<ArchiveCatchupQuery>,
+) -> Result<Json<ArchiveCatchupResponse>, SyncApiError> {
+    if query.cursor_sold_at.is_some() != query.cursor_ticket_id.is_some() {
+        return Err(SyncApiError::bad_request(
+            "cursor_sold_at and cursor_ticket_id must be provided together",
+        ));
+    }
+
+    let limit = query.limit.unwrap_or(500).clamp(1, 2000);
+    let fetch_limit = limit + 1;
+
+    let revision: i64 = sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT value_json FROM app_settings WHERE store_id = $1 AND key = 'archive_revision'",
+    )
+    .bind(query.store_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| SyncApiError::internal(format!("archive_revision lookup failed: {e}")))?
+    .and_then(|v| v.as_i64())
+    .unwrap_or(0);
+
+    let ticket_rows = match (query.cursor_sold_at, query.cursor_ticket_id) {
+        (Some(cursor_sold_at), Some(cursor_ticket_id)) => {
+            sqlx::query(
+                "SELECT id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents,
+                        sold_at, is_readonly_archive
+                 FROM sales_tickets
+                 WHERE store_id = $1 AND (sold_at, id) > ($2, $3)
+                 ORDER BY sold_at ASC, id ASC
+                 LIMIT $4",
+            )
+            .bind(query.store_id)
+            .bind(cursor_sold_at)
+            .bind(cursor_ticket_id)
+            .bind(fetch_limit)
+            .fetch_all(&state.pool)
+            .await
+        }
+        _ => {
+            sqlx::query(
+                "SELECT id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents,
+                        sold_at, is_readonly_archive
+                 FROM sales_tickets
+                 WHERE store_id = $1
+                 ORDER BY sold_at ASC, id ASC
+                 LIMIT $2",
+            )
+            .bind(query.store_id)
+            .bind(fetch_limit)
+            .fetch_all(&state.pool)
+            .await
+        }
+    }
+    .map_err(|e| SyncApiError::internal(format!("archive tickets query failed: {e}")))?;
+
+    let has_more = ticket_rows.len() as i64 > limit;
+    let take_count = ticket_rows.len().min(limit as usize);
+    let ticket_rows: Vec<_> = ticket_rows.into_iter().take(take_count).collect();
+
+    let mut ticket_ids = Vec::with_capacity(ticket_rows.len());
+    for row in &ticket_rows {
+        let id: Uuid = row
+            .try_get("id")
+            .map_err(|e| SyncApiError::internal(format!("ticket id: {e}")))?;
+        ticket_ids.push(id);
+    }
+
+    let mut items_by_ticket: HashMap<Uuid, Vec<ArchiveTicketItemDto>> = HashMap::new();
+    let mut payments_by_ticket: HashMap<Uuid, Vec<ArchiveMixedPaymentDto>> = HashMap::new();
+    if !ticket_ids.is_empty() {
+        let item_rows = sqlx::query(
+            "SELECT ticket_id, product_id, barcode_snapshot, product_name_snapshot,
+                    quantity, unit_price_cents, discount_cents, line_total_cents
+             FROM sales_ticket_items
+             WHERE ticket_id = ANY($1)
+             ORDER BY id ASC",
+        )
+        .bind(&ticket_ids)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| SyncApiError::internal(format!("archive ticket items query failed: {e}")))?;
+        for row in item_rows {
+            let ticket_id: Uuid = row
+                .try_get("ticket_id")
+                .map_err(|e| SyncApiError::internal(format!("item ticket_id: {e}")))?;
+            items_by_ticket
+                .entry(ticket_id)
+                .or_default()
+                .push(ArchiveTicketItemDto {
+                    product_id: row
+                        .try_get("product_id")
+                        .map_err(|e| SyncApiError::internal(format!("item product_id: {e}")))?,
+                    barcode_snapshot: row
+                        .try_get("barcode_snapshot")
+                        .map_err(|e| SyncApiError::internal(format!("item barcode: {e}")))?,
+                    product_name_snapshot: row
+                        .try_get("product_name_snapshot")
+                        .map_err(|e| SyncApiError::internal(format!("item product_name: {e}")))?,
+                    quantity: row
+                        .try_get("quantity")
+                        .map_err(|e| SyncApiError::internal(format!("item quantity: {e}")))?,
+                    unit_price_cents: Money(
+                        row.try_get("unit_price_cents")
+                            .map_err(|e| SyncApiError::internal(format!("item unit_price: {e}")))?,
+                    ),
+                    discount_cents: Money(
+                        row.try_get("discount_cents")
+                            .map_err(|e| SyncApiError::internal(format!("item discount: {e}")))?,
+                    ),
+                    line_total_cents: Money(
+                        row.try_get("line_total_cents")
+                            .map_err(|e| SyncApiError::internal(format!("item line_total: {e}")))?,
+                    ),
+                });
+        }
+
+        let payment_rows = sqlx::query(
+            "SELECT ticket_id, payment_method, amount_cents, tendered_cents, change_cents, reference
+             FROM sales_mixed_payments
+             WHERE ticket_id = ANY($1)
+             ORDER BY id ASC",
+        )
+        .bind(&ticket_ids)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| SyncApiError::internal(format!("archive payments query failed: {e}")))?;
+        for row in payment_rows {
+            let ticket_id: Uuid = row
+                .try_get("ticket_id")
+                .map_err(|e| SyncApiError::internal(format!("payment ticket_id: {e}")))?;
+            payments_by_ticket
+                .entry(ticket_id)
+                .or_default()
+                .push(ArchiveMixedPaymentDto {
+                    payment_method: row
+                        .try_get("payment_method")
+                        .map_err(|e| SyncApiError::internal(format!("payment method: {e}")))?,
+                    amount_cents: Money(
+                        row.try_get("amount_cents")
+                            .map_err(|e| SyncApiError::internal(format!("payment amount: {e}")))?,
+                    ),
+                    tendered_cents: Money(
+                        row.try_get("tendered_cents")
+                            .map_err(|e| SyncApiError::internal(format!("payment tendered: {e}")))?,
+                    ),
+                    change_cents: Money(
+                        row.try_get("change_cents")
+                            .map_err(|e| SyncApiError::internal(format!("payment change: {e}")))?,
+                    ),
+                    reference: row
+                        .try_get("reference")
+                        .map_err(|e| SyncApiError::internal(format!("payment reference: {e}")))?,
+                });
+        }
+    }
+
+    let mut tickets = Vec::with_capacity(ticket_rows.len());
+    for row in &ticket_rows {
+        let ticket_id: Uuid = row
+            .try_get("id")
+            .map_err(|e| SyncApiError::internal(format!("ticket id: {e}")))?;
+        tickets.push(ArchiveTicketDto {
+            ticket_id,
+            store_id: row
+                .try_get("store_id")
+                .map_err(|e| SyncApiError::internal(format!("ticket store_id: {e}")))?,
+            ticket_number: row
+                .try_get("ticket_number")
+                .map_err(|e| SyncApiError::internal(format!("ticket number: {e}")))?,
+            subtotal_cents: Money(
+                row.try_get("subtotal_cents")
+                    .map_err(|e| SyncApiError::internal(format!("ticket subtotal: {e}")))?,
+            ),
+            discount_cents: Money(
+                row.try_get("discount_cents")
+                    .map_err(|e| SyncApiError::internal(format!("ticket discount: {e}")))?,
+            ),
+            total_cents: Money(
+                row.try_get("total_cents")
+                    .map_err(|e| SyncApiError::internal(format!("ticket total: {e}")))?,
+            ),
+            sold_at: row
+                .try_get("sold_at")
+                .map_err(|e| SyncApiError::internal(format!("ticket sold_at: {e}")))?,
+            is_readonly_archive: row
+                .try_get("is_readonly_archive")
+                .map_err(|e| SyncApiError::internal(format!("ticket archive flag: {e}")))?,
+            items: items_by_ticket.remove(&ticket_id).unwrap_or_default(),
+            payments: payments_by_ticket.remove(&ticket_id).unwrap_or_default(),
+        });
+    }
+
+    let (next_cursor_sold_at, next_cursor_ticket_id) = if has_more {
+        tickets
+            .last()
+            .map(|t| (Some(t.sold_at), Some(t.ticket_id)))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+
+    let include_snapshot = !has_more || query.include_snapshot == Some(true);
+    let (inventory, layaways) = if include_snapshot {
+        let inv_rows = sqlx::query(
+            "SELECT si.store_id, si.product_id, si.quantity AS stock_qty,
+                    COALESCE(holds.reserved, 0)::bigint AS reserved_qty, si.updated_at
+             FROM store_inventory si
+             LEFT JOIN (
+                 SELECT li.product_id,
+                        SUM(CASE WHEN NOT l.stock_already_deducted THEN li.quantity ELSE 0 END) AS reserved
+                 FROM layaway_items li
+                 JOIN layaways l ON l.id = li.layaway_id
+                 WHERE l.status = 'open' AND l.store_id = $1
+                 GROUP BY li.product_id
+             ) holds ON holds.product_id = si.product_id
+             WHERE si.store_id = $1
+             ORDER BY si.product_id ASC",
+        )
+        .bind(query.store_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| SyncApiError::internal(format!("archive inventory query failed: {e}")))?;
+
+        let mut inventory = Vec::with_capacity(inv_rows.len());
+        for row in inv_rows {
+            inventory.push(ArchiveInventoryRowDto {
+                store_id: row
+                    .try_get("store_id")
+                    .map_err(|e| SyncApiError::internal(format!("inv store_id: {e}")))?,
+                product_id: row
+                    .try_get("product_id")
+                    .map_err(|e| SyncApiError::internal(format!("inv product_id: {e}")))?,
+                stock_qty: row
+                    .try_get("stock_qty")
+                    .map_err(|e| SyncApiError::internal(format!("inv stock_qty: {e}")))?,
+                reserved_qty: row
+                    .try_get("reserved_qty")
+                    .map_err(|e| SyncApiError::internal(format!("inv reserved_qty: {e}")))?,
+                updated_at: row
+                    .try_get("updated_at")
+                    .map_err(|e| SyncApiError::internal(format!("inv updated_at: {e}")))?,
+            });
+        }
+
+        let layaway_rows = sqlx::query(
+            "SELECT l.id, l.store_id, l.client_id, l.client_name_snapshot,
+                    COALESCE(l.client_phone_snapshot, c.phone) AS client_phone,
+                    l.ticket_number, l.status, l.total_cents, l.paid_cents, l.remaining_cents,
+                    l.stock_already_deducted, l.opened_at, l.updated_at
+             FROM layaways l
+             LEFT JOIN clients c ON c.id = l.client_id
+             WHERE l.store_id = $1 AND l.status IN ('open', 'paid')
+             ORDER BY l.opened_at ASC, l.id ASC",
+        )
+        .bind(query.store_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| SyncApiError::internal(format!("archive layaways query failed: {e}")))?;
+
+        let mut layaway_ids = Vec::with_capacity(layaway_rows.len());
+        for row in &layaway_rows {
+            let id: Uuid = row
+                .try_get("id")
+                .map_err(|e| SyncApiError::internal(format!("layaway id: {e}")))?;
+            layaway_ids.push(id);
+        }
+
+        let mut layaway_items_map: HashMap<Uuid, Vec<ArchiveLayawayItemDto>> = HashMap::new();
+        if !layaway_ids.is_empty() {
+            let li_rows = sqlx::query(
+                "SELECT layaway_id, product_id, barcode_snapshot, product_name_snapshot,
+                        quantity, unit_price_cents, line_total_cents, size_snapshot, color_snapshot
+                 FROM layaway_items
+                 WHERE layaway_id = ANY($1)
+                 ORDER BY id ASC",
+            )
+            .bind(&layaway_ids)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(|e| {
+                SyncApiError::internal(format!("archive layaway items query failed: {e}"))
+            })?;
+            for row in li_rows {
+                let layaway_id: Uuid = row
+                    .try_get("layaway_id")
+                    .map_err(|e| SyncApiError::internal(format!("li layaway_id: {e}")))?;
+                layaway_items_map
+                    .entry(layaway_id)
+                    .or_default()
+                    .push(ArchiveLayawayItemDto {
+                        product_id: row
+                            .try_get("product_id")
+                            .map_err(|e| SyncApiError::internal(format!("li product_id: {e}")))?,
+                        barcode_snapshot: row
+                            .try_get("barcode_snapshot")
+                            .map_err(|e| SyncApiError::internal(format!("li barcode: {e}")))?,
+                        product_name_snapshot: row
+                            .try_get("product_name_snapshot")
+                            .map_err(|e| SyncApiError::internal(format!("li product_name: {e}")))?,
+                        quantity: row
+                            .try_get("quantity")
+                            .map_err(|e| SyncApiError::internal(format!("li quantity: {e}")))?,
+                        unit_price_cents: Money(
+                            row.try_get("unit_price_cents")
+                                .map_err(|e| SyncApiError::internal(format!("li unit_price: {e}")))?,
+                        ),
+                        line_total_cents: Money(
+                            row.try_get("line_total_cents")
+                                .map_err(|e| SyncApiError::internal(format!("li line_total: {e}")))?,
+                        ),
+                        size_snapshot: row
+                            .try_get("size_snapshot")
+                            .map_err(|e| SyncApiError::internal(format!("li size: {e}")))?,
+                        color_snapshot: row
+                            .try_get("color_snapshot")
+                            .map_err(|e| SyncApiError::internal(format!("li color: {e}")))?,
+                    });
+            }
+        }
+
+        let mut layaways = Vec::with_capacity(layaway_rows.len());
+        for row in layaway_rows {
+            let layaway_id: Uuid = row
+                .try_get("id")
+                .map_err(|e| SyncApiError::internal(format!("layaway id: {e}")))?;
+            let client_id: Option<Uuid> = row
+                .try_get("client_id")
+                .map_err(|e| SyncApiError::internal(format!("layaway client_id: {e}")))?;
+            layaways.push(ArchiveLayawayDto {
+                layaway_id,
+                store_id: row
+                    .try_get("store_id")
+                    .map_err(|e| SyncApiError::internal(format!("layaway store_id: {e}")))?,
+                client_id: client_id.unwrap_or_else(Uuid::nil),
+                client_name_snapshot: row
+                    .try_get("client_name_snapshot")
+                    .map_err(|e| SyncApiError::internal(format!("layaway client_name: {e}")))?,
+                client_phone: row
+                    .try_get("client_phone")
+                    .map_err(|e| SyncApiError::internal(format!("layaway client_phone: {e}")))?,
+                ticket_number: row
+                    .try_get("ticket_number")
+                    .map_err(|e| SyncApiError::internal(format!("layaway ticket_number: {e}")))?,
+                status: row
+                    .try_get("status")
+                    .map_err(|e| SyncApiError::internal(format!("layaway status: {e}")))?,
+                total_cents: Money(
+                    row.try_get("total_cents")
+                        .map_err(|e| SyncApiError::internal(format!("layaway total: {e}")))?,
+                ),
+                paid_cents: Money(
+                    row.try_get("paid_cents")
+                        .map_err(|e| SyncApiError::internal(format!("layaway paid: {e}")))?,
+                ),
+                remaining_cents: Money(
+                    row.try_get("remaining_cents")
+                        .map_err(|e| SyncApiError::internal(format!("layaway remaining: {e}")))?,
+                ),
+                stock_already_deducted: row
+                    .try_get("stock_already_deducted")
+                    .map_err(|e| SyncApiError::internal(format!("layaway stock flag: {e}")))?,
+                opened_at: row
+                    .try_get("opened_at")
+                    .map_err(|e| SyncApiError::internal(format!("layaway opened_at: {e}")))?,
+                updated_at: row
+                    .try_get("updated_at")
+                    .map_err(|e| SyncApiError::internal(format!("layaway updated_at: {e}")))?,
+                items: layaway_items_map.remove(&layaway_id).unwrap_or_default(),
+            });
+        }
+
+        (inventory, layaways)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    Ok(Json(ArchiveCatchupResponse {
+        store_id: query.store_id,
+        revision,
+        has_more,
+        next_cursor_sold_at,
+        next_cursor_ticket_id,
+        tickets,
+        inventory,
+        layaways,
     }))
 }
 
@@ -910,9 +1390,10 @@ async fn project_product_upserted(
         "INSERT INTO products (
             id, barcode, sku, name, label_text, department_id, group_id, size, color,
             cost_cents, price_cents, wholesale_cents, wholesale_min_qty,
-            tracks_inventory, min_stock, price_updated_at, price_updated_by_store_id, is_active
+            tracks_inventory, min_stock, price_updated_at, price_updated_by_store_id, is_active,
+            origin_type
          )
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
          ON CONFLICT (id) DO UPDATE SET
             barcode = EXCLUDED.barcode,
             sku = EXCLUDED.sku,
@@ -931,6 +1412,7 @@ async fn project_product_upserted(
             price_updated_at = EXCLUDED.price_updated_at,
             price_updated_by_store_id = EXCLUDED.price_updated_by_store_id,
             is_active = EXCLUDED.is_active,
+            origin_type = COALESCE(EXCLUDED.origin_type, products.origin_type),
             updated_at = NOW()",
     )
     .bind(p.product_id)
@@ -951,6 +1433,7 @@ async fn project_product_upserted(
     .bind(p.price_updated_at)
     .bind(p.price_updated_by_store_id)
     .bind(p.is_active)
+    .bind(p.origin_type.map(|o| o.as_str()))
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -1031,31 +1514,40 @@ async fn project_department_upserted(
     .bind(p.department_id)
     .fetch_optional(&mut **tx)
     .await?;
+    let explicit_origin = p.origin_type.map(|o| o.as_str());
+    let insert_origin = p
+        .origin_type
+        .unwrap_or_else(|| default_origin_for_category(&p.name))
+        .as_str();
     if let Some(existing_id) = name_conflict {
         sqlx::query(
             "UPDATE departments
-             SET updated_at = $1, deleted_at = $2
+             SET updated_at = $1, deleted_at = $2, origin_type = COALESCE($4, origin_type)
              WHERE id = $3",
         )
         .bind(p.updated_at)
         .bind(p.deleted_at)
         .bind(existing_id)
+        .bind(explicit_origin)
         .execute(&mut **tx)
         .await?;
         return Ok(());
     }
     sqlx::query(
-        "INSERT INTO departments (id, name, updated_at, deleted_at)
-         VALUES ($1, $2, $3, $4)
+        "INSERT INTO departments (id, name, updated_at, deleted_at, origin_type)
+         VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (id) DO UPDATE SET
             name = EXCLUDED.name,
             updated_at = EXCLUDED.updated_at,
-            deleted_at = EXCLUDED.deleted_at",
+            deleted_at = EXCLUDED.deleted_at,
+            origin_type = COALESCE($6, departments.origin_type)",
     )
     .bind(p.department_id)
     .bind(&p.name)
     .bind(p.updated_at)
     .bind(p.deleted_at)
+    .bind(insert_origin)
+    .bind(explicit_origin)
     .execute(&mut **tx)
     .await?;
     Ok(())

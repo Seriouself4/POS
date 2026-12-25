@@ -788,6 +788,8 @@ pub struct ProductStockDto {
     pub available_qty: i64,
     #[serde(default)]
     pub label_text: Option<String>,
+    #[serde(default)]
+    pub origin_type: Option<pos_core::catalog_normalize::OriginType>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -806,6 +808,8 @@ pub struct ProductUpsertInput {
     pub active: bool,
     #[serde(default)]
     pub label_text: Option<String>,
+    #[serde(default)]
+    pub origin_type: Option<pos_core::catalog_normalize::OriginType>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

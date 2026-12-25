@@ -2,11 +2,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
+use pos_core::catalog_normalize::OriginType;
 use pos_core::reports::{
-    sales_report_to_csv, split_legacy_name_and_size, RawSaleLine, ReportTimezone,
+    build_executive_summary, build_programacion_rows, format_whatsapp_summary,
+    sales_report_to_csv, split_legacy_name_and_size, BranchPeriodMetricDto,
+    BranchSalesAggregateInput, ProgramacionStockInput, RawSaleLine, ReportTimezone,
     ResetRestockQueueResponseDto, RestockQueueItemDto, RestockQueueResponseDto, SaleSourceType,
-    SalesGroupBy, SalesReportResponseDto,
+    SalesGroupBy, SalesReportResponseDto, StoreFreshnessDto,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -92,7 +95,102 @@ fn sales_group_by_param(group_by: SalesGroupBy) -> &'static str {
         SalesGroupBy::ProductColorSize => "product_color_size",
         SalesGroupBy::SkuDetail => "sku_detail",
         SalesGroupBy::BySale => "by_sale",
+        SalesGroupBy::Programacion => "programacion",
     }
+}
+
+fn parse_origin_type(raw: Option<String>) -> OriginType {
+    raw.as_deref()
+        .and_then(|s| s.parse::<OriginType>().ok())
+        .unwrap_or(OriginType::Manufactured)
+}
+
+fn shift_year_utc(dt: DateTime<Utc>, delta_years: i32) -> DateTime<Utc> {
+    let target_year = dt.year() + delta_years;
+    dt.with_year(target_year).unwrap_or_else(|| {
+        // Handle Feb 29 -> Feb 28 for non-leap years.
+        chrono::NaiveDate::from_ymd_opt(target_year, dt.month(), 28)
+            .and_then(|d| d.and_time(dt.time()).into())
+            .map(|ndt: chrono::NaiveDateTime| ndt.and_utc())
+            .unwrap_or(dt)
+    })
+}
+
+fn all_active_stores_archived(conn: &Connection) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM stores WHERE is_active = 1")
+        .map_err(|e| e.to_string())?;
+    let store_ids = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    if store_ids.is_empty() {
+        return Ok(false);
+    }
+    for sid in store_ids {
+        let key = format!("archive_rev:{sid}");
+        let rev: Option<i64> = conn
+            .query_row(
+                "SELECT value FROM sync_state WHERE key = ?1",
+                params![key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .and_then(|v| v.trim().parse::<i64>().ok());
+        if rev.unwrap_or(0) < 1 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn load_store_freshness_sqlite(
+    conn: &Connection,
+    store_id: Option<&str>,
+) -> Result<Vec<StoreFreshnessDto>, String> {
+    let stale_cutoff = Utc::now() - ChronoDuration::hours(2);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, code, name, last_sync_at
+             FROM stores
+             WHERE is_active = 1
+               AND (?1 IS NULL OR id = ?1)
+             ORDER BY code ASC, name ASC, id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![store_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (sid, code, name, last_sync_at) = row.map_err(|e| e.to_string())?;
+        let is_stale = match last_sync_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+        {
+            Some(ts) => ts < stale_cutoff,
+            None => true,
+        };
+        out.push(StoreFreshnessDto {
+            store_id: sid,
+            store_code: code,
+            store_name: name,
+            last_sync_at,
+            is_stale,
+        });
+    }
+    Ok(out)
 }
 
 fn load_remote_config(conn: &Connection) -> Result<(String, String, Option<String>), String> {
@@ -161,25 +259,7 @@ fn upsert_store_restock_cutoff(
     Ok(())
 }
 
-fn query_sales_report_sqlite(
-    conn: &Connection,
-    start_dt: DateTime<Utc>,
-    end_dt: DateTime<Utc>,
-    store_id: Option<&str>,
-    group_by: SalesGroupBy,
-    notice: String,
-    timezone: ReportTimezone,
-    include_approx: bool,
-) -> Result<SalesReportResponseDto, String> {
-    let store_name = match store_id {
-        Some(sid) => resolve_store_name_sqlite(conn, sid)?,
-        None => "Todas las sucursales".to_string(),
-    };
-
-    let start_str = start_dt.to_rfc3339();
-    let end_str = end_dt.to_rfc3339();
-
-    let sql = "
+const SALES_LINES_SQL: &str = "
         SELECT
             sti.product_id,
             p.barcode,
@@ -196,15 +276,16 @@ fn query_sales_report_sqlite(
             st.store_id,
             s.name AS store_name,
             st.sold_at AS occurred_at_utc,
-            st.is_readonly_archive AS is_readonly_archive
-        FROM sales_ticket_items sti
-        JOIN sales_tickets st ON st.id = sti.ticket_id
+            st.is_readonly_archive AS is_readonly_archive,
+            COALESCE(p.origin_type, d.origin_type, 'manufactured') AS origin_type
+        FROM sales_tickets st
+        JOIN sales_ticket_items sti ON sti.ticket_id = st.id
         JOIN products p ON p.id = sti.product_id
         JOIN stores s ON s.id = st.store_id
-        LEFT JOIN departments d ON d.id = p.department_id
+        LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
         WHERE st.status = 'completed'
-          AND julianday(st.sold_at) >= julianday(?1) - st.is_readonly_archive - (0.002 / 86400)
-          AND julianday(st.sold_at) < julianday(?2) + st.is_readonly_archive + (0.002 / 86400)
+          AND st.sold_at >= ?1
+          AND st.sold_at < ?2
           AND (?3 IS NULL OR st.store_id = ?3)
 
         UNION ALL
@@ -225,15 +306,16 @@ fn query_sales_report_sqlite(
             l.store_id,
             s.name AS store_name,
             COALESCE(l.paid_at, l.updated_at, l.opened_at) AS occurred_at_utc,
-            l.is_readonly_archive AS is_readonly_archive
+            l.is_readonly_archive AS is_readonly_archive,
+            COALESCE(p.origin_type, d.origin_type, 'manufactured') AS origin_type
         FROM layaway_items li
         JOIN layaways l ON l.id = li.layaway_id
         JOIN products p ON p.id = li.product_id
         JOIN stores s ON s.id = l.store_id
-        LEFT JOIN departments d ON d.id = p.department_id
+        LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
         WHERE l.status = 'paid'
-          AND julianday(COALESCE(l.paid_at, l.updated_at, l.opened_at)) >= julianday(?1) - (0.002 / 86400)
-          AND julianday(COALESCE(l.paid_at, l.updated_at, l.opened_at)) < julianday(?2) + (0.002 / 86400)
+          AND COALESCE(l.paid_at, l.updated_at, l.opened_at) >= ?1
+          AND COALESCE(l.paid_at, l.updated_at, l.opened_at) < ?2
           AND (?3 IS NULL OR l.store_id = ?3)
 
         UNION ALL
@@ -254,12 +336,13 @@ fn query_sales_report_sqlite(
             im.store_id,
             s.name AS store_name,
             COALESCE(ex.created_at, im.created_at) AS occurred_at_utc,
-            0 AS is_readonly_archive
+            0 AS is_readonly_archive,
+            COALESCE(p.origin_type, d.origin_type, 'manufactured') AS origin_type
         FROM inventory_movements im
         LEFT JOIN exchanges ex ON ex.id = im.reference_id AND ex.store_id = im.store_id
         JOIN products p ON p.id = im.product_id
         JOIN stores s ON s.id = im.store_id
-        LEFT JOIN departments d ON d.id = p.department_id
+        LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
         WHERE im.reason = 'exchange_out'
           AND im.delta < 0
           AND (
@@ -269,8 +352,8 @@ fn query_sales_report_sqlite(
                   SELECT 1 FROM sales_ticket_items sti WHERE sti.ticket_id = ex.new_ticket_id
               )
           )
-          AND julianday(COALESCE(ex.created_at, im.created_at)) >= julianday(?1) - (0.002 / 86400)
-          AND julianday(COALESCE(ex.created_at, im.created_at)) < julianday(?2) + (0.002 / 86400)
+          AND COALESCE(ex.created_at, im.created_at) >= ?1
+          AND COALESCE(ex.created_at, im.created_at) < ?2
           AND (?3 IS NULL OR im.store_id = ?3)
 
         UNION ALL
@@ -291,20 +374,32 @@ fn query_sales_report_sqlite(
             ex.store_id,
             s.name AS store_name,
             ex.created_at AS occurred_at_utc,
-            0 AS is_readonly_archive
+            0 AS is_readonly_archive,
+            COALESCE(p.origin_type, d.origin_type, 'manufactured') AS origin_type
         FROM exchange_returned_items eri
         JOIN exchanges ex ON ex.id = eri.exchange_id
         JOIN products p ON p.id = eri.product_id
         JOIN stores s ON s.id = ex.store_id
-        LEFT JOIN departments d ON d.id = p.department_id
-        WHERE julianday(ex.created_at) >= julianday(?1) - (0.002 / 86400)
-          AND julianday(ex.created_at) < julianday(?2) + (0.002 / 86400)
+        LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
+        WHERE ex.created_at >= ?1
+          AND ex.created_at < ?2
           AND (?3 IS NULL OR ex.store_id = ?3)
     ";
 
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+fn fetch_raw_sale_lines_sqlite(
+    conn: &Connection,
+    start_dt: DateTime<Utc>,
+    end_dt: DateTime<Utc>,
+    store_id: Option<&str>,
+    timezone: ReportTimezone,
+    include_approx: bool,
+) -> Result<Vec<RawSaleLine>, String> {
+    let pad_start = (start_dt - ChronoDuration::hours(24)).to_rfc3339();
+    let pad_end = (end_dt + ChronoDuration::hours(24)).to_rfc3339();
+
+    let mut stmt = conn.prepare(SALES_LINES_SQL).map_err(|e| e.to_string())?;
     let rows_iter = stmt
-        .query_map(params![start_str, end_str, store_id], |r| {
+        .query_map(params![pad_start, pad_end, store_id], |r| {
             let pid: String = r.get(0)?;
             Ok(RawSaleLine {
                 tx_id: canonical_transaction_id(r.get(9)?),
@@ -328,6 +423,7 @@ fn query_sales_report_sqlite(
                 size: r.get(6)?,
                 qty: r.get(7)?,
                 revenue_cents: r.get(8)?,
+                origin_type: parse_origin_type(r.get(16)?),
             })
         })
         .map_err(|e| e.to_string())?;
@@ -335,17 +431,267 @@ fn query_sales_report_sqlite(
     let mut raw_lines = Vec::new();
     for row in rows_iter {
         let line = row.map_err(|e| e.to_string())?;
-        if let Some(timestamp) = line
+        if !include_approx && line.is_readonly_archive {
+            continue;
+        }
+        if line.source_type == SaleSourceType::ArchiveSale {
+            if let Some(stored) = line
+                .occurred_at_utc
+                .as_deref()
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw.trim()).ok())
+            {
+                let Some(instant) = timezone.ticket_instant(stored.with_timezone(&Utc)) else {
+                    let local_start = timezone.local(start_dt).naive_local();
+                    let local_end = timezone.local(end_dt).naive_local();
+                    if !(local_start..local_end).contains(&stored.naive_utc()) {
+                        continue;
+                    }
+                    raw_lines.push(line);
+                    continue;
+                };
+                if instant < start_dt || instant >= end_dt {
+                    continue;
+                }
+            }
+        } else if let Some(timestamp) = line
             .occurred_at_utc
             .as_deref()
-            .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+            .and_then(|raw| DateTime::parse_from_rfc3339(raw.trim()).ok())
+            .map(|dt| dt.with_timezone(&Utc))
         {
-            if line.source_type != SaleSourceType::ArchiveSale && (timestamp < start_dt || timestamp >= end_dt) {
+            if timestamp < start_dt || timestamp >= end_dt {
                 continue;
             }
         }
         raw_lines.push(line);
     }
+    Ok(raw_lines)
+}
+
+fn load_programacion_stock_sqlite(
+    conn: &Connection,
+    store_id: Option<&str>,
+) -> Result<Vec<ProgramacionStockInput>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.id, s.code, s.name,
+                    COALESCE(d.name, 'General') AS category,
+                    p.name, p.color, p.size,
+                    COALESCE(p.origin_type, d.origin_type, 'manufactured') AS origin_type,
+                    COALESCE(si.quantity, 0) - COALESCE(holds.reserved, 0) AS available_qty
+             FROM store_inventory si
+             JOIN stores s ON s.id = si.store_id AND s.is_active = 1
+             JOIN products p ON p.id = si.product_id AND p.is_active = 1
+             LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
+             LEFT JOIN (
+                 SELECT l.store_id, li.product_id,
+                        SUM(CASE WHEN l.stock_already_deducted = 0 THEN li.quantity ELSE 0 END) AS reserved
+                 FROM layaway_items li
+                 JOIN layaways l ON l.id = li.layaway_id
+                 WHERE l.status = 'open'
+                 GROUP BY l.store_id, li.product_id
+             ) holds ON holds.store_id = si.store_id AND holds.product_id = si.product_id
+             WHERE (?1 IS NULL OR si.store_id = ?1)",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![store_id], |r| {
+            Ok(ProgramacionStockInput {
+                store_id: r.get(0)?,
+                store_code: r.get(1)?,
+                store_name: r.get(2)?,
+                category: r.get(3)?,
+                product_name: r.get(4)?,
+                color: r.get(5)?,
+                size: r.get(6)?,
+                origin_type: parse_origin_type(r.get(7)?),
+                available_qty: r.get(8)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+fn query_sales_report_sqlite(
+    conn: &Connection,
+    start_dt: DateTime<Utc>,
+    end_dt: DateTime<Utc>,
+    store_id: Option<&str>,
+    group_by: SalesGroupBy,
+    notice: String,
+    timezone: ReportTimezone,
+    include_approx: bool,
+) -> Result<SalesReportResponseDto, String> {
+    let store_name = match store_id {
+        Some(sid) => resolve_store_name_sqlite(conn, sid)?,
+        None => "Todas las sucursales".to_string(),
+    };
+
+    let start_str = start_dt.to_rfc3339();
+    let end_str = end_dt.to_rfc3339();
+
+    let raw_lines =
+        fetch_raw_sale_lines_sqlite(conn, start_dt, end_dt, store_id, timezone, include_approx)?;
+    let store_freshness = load_store_freshness_sqlite(conn, store_id)?;
+
+    let mut branch_totals: HashMap<String, (i64, i64)> = HashMap::new();
+    for line in &raw_lines {
+        let entry = branch_totals.entry(line.store_id.clone()).or_insert((0, 0));
+        entry.0 += line.revenue_cents;
+        entry.1 += line.qty;
+    }
+    let branch_columns: Vec<BranchPeriodMetricDto> = store_freshness
+        .iter()
+        .map(|s| {
+            let (revenue_cents, qty) = branch_totals.get(&s.store_id).copied().unwrap_or((0, 0));
+            BranchPeriodMetricDto {
+                store_id: s.store_id.clone(),
+                store_code: s.store_code.clone(),
+                store_name: s.store_name.clone(),
+                revenue_cents,
+                qty,
+            }
+        })
+        .collect();
+
+    let prior_start = shift_year_utc(start_dt, -1);
+    let prior_end = shift_year_utc(end_dt, -1);
+    let prior_year_lines = fetch_raw_sale_lines_sqlite(
+        conn,
+        prior_start,
+        prior_end,
+        store_id,
+        timezone,
+        include_approx,
+    )?;
+
+    let end_local = timezone.local(end_dt - ChronoDuration::seconds(1));
+    let start_local = timezone.local(start_dt);
+    let current_year = end_local.year();
+    let ytd_start = chrono::NaiveDate::from_ymd_opt(current_year, 1, 1)
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map(|ndt| ndt.and_utc())
+        .unwrap_or(start_dt);
+    let prior_year_start = shift_year_utc(ytd_start, -1);
+    let prior_ytd_end = shift_year_utc(end_dt, -1);
+
+    let ytd_lines =
+        fetch_raw_sale_lines_sqlite(conn, ytd_start, end_dt, store_id, timezone, include_approx)?;
+    let prior_full_lines = fetch_raw_sale_lines_sqlite(
+        conn,
+        prior_year_start,
+        ytd_start,
+        store_id,
+        timezone,
+        include_approx,
+    )?;
+    let prior_ytd_lines = fetch_raw_sale_lines_sqlite(
+        conn,
+        prior_year_start,
+        prior_ytd_end,
+        store_id,
+        timezone,
+        include_approx,
+    )?;
+
+    let mut ytd_by_store: HashMap<String, (i64, i64)> = HashMap::new();
+    for line in &ytd_lines {
+        let e = ytd_by_store.entry(line.store_id.clone()).or_insert((0, 0));
+        e.0 += line.revenue_cents;
+        e.1 += line.qty;
+    }
+    let mut prior_full_by_store: HashMap<String, i64> = HashMap::new();
+    for line in &prior_full_lines {
+        *prior_full_by_store
+            .entry(line.store_id.clone())
+            .or_insert(0) += line.revenue_cents;
+    }
+    let mut prior_ytd_by_store: HashMap<String, i64> = HashMap::new();
+    for line in &prior_ytd_lines {
+        *prior_ytd_by_store
+            .entry(line.store_id.clone())
+            .or_insert(0) += line.revenue_cents;
+    }
+    let mut open_layaways_by_store: HashMap<String, i64> = HashMap::new();
+    {
+        let mut lay_stmt = conn
+            .prepare(
+                "SELECT store_id, COALESCE(SUM(remaining_cents), 0)
+                 FROM layaways
+                 WHERE status = 'open'
+                   AND (?1 IS NULL OR store_id = ?1)
+                 GROUP BY store_id",
+            )
+            .map_err(|e| e.to_string())?;
+        let lay_rows = lay_stmt
+            .query_map(params![store_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        for row in lay_rows {
+            let (sid, cents) = row.map_err(|e| e.to_string())?;
+            open_layaways_by_store.insert(sid, cents);
+        }
+    }
+
+    let branch_agg_inputs: Vec<BranchSalesAggregateInput> = store_freshness
+        .iter()
+        .map(|s| {
+            let (ytd_revenue_cents, ytd_qty) =
+                ytd_by_store.get(&s.store_id).copied().unwrap_or((0, 0));
+            BranchSalesAggregateInput {
+                store_id: s.store_id.clone(),
+                store_code: s.store_code.clone(),
+                store_name: s.store_name.clone(),
+                ytd_revenue_cents,
+                ytd_qty,
+                prior_year_full_revenue_cents: prior_full_by_store
+                    .get(&s.store_id)
+                    .copied()
+                    .unwrap_or(0),
+                prior_year_ytd_revenue_cents: prior_ytd_by_store
+                    .get(&s.store_id)
+                    .copied()
+                    .unwrap_or(0),
+                open_layaways_cents: open_layaways_by_store
+                    .get(&s.store_id)
+                    .copied()
+                    .unwrap_or(0),
+            }
+        })
+        .collect();
+
+    let current_month_year = if start_local.year() == end_local.year()
+        && start_local.month() == end_local.month()
+    {
+        Some((start_local.year(), start_local.month()))
+    } else {
+        None
+    };
+    let now = Utc::now();
+    let remaining_days_in_period = if end_dt > now {
+        (end_dt - now).num_days().max(0) as u32
+    } else {
+        0
+    };
+
+    let programacion_rows = if group_by == SalesGroupBy::Programacion {
+        let stock_inputs = load_programacion_stock_sqlite(conn, store_id)?;
+        let store_tuples: Vec<(String, String, String)> = store_freshness
+            .iter()
+            .map(|s| {
+                (
+                    s.store_id.clone(),
+                    s.store_code.clone(),
+                    s.store_name.clone(),
+                )
+            })
+            .collect();
+        let period_weeks = ((end_dt - start_dt).num_seconds() as f64 / (7.0 * 86_400.0)).max(1.0 / 7.0);
+        build_programacion_rows(&raw_lines, &stock_inputs, &store_tuples, period_weeks)
+    } else {
+        Vec::new()
+    };
 
     let mut report = SalesReportResponseDto {
         start_utc: start_str,
@@ -364,8 +710,32 @@ fn query_sales_report_sqlite(
         approx_timestamp_count: 0,
         missing_timestamp_count: 0,
         resolved_timezone: String::new(),
+        executive_summary: None,
+        programacion_rows,
+        store_freshness,
+        whatsapp_summary_text: None,
+        branch_columns,
     };
+    let lines_for_exec = raw_lines.clone();
     report.populate_sales(raw_lines, start_dt, end_dt, timezone, include_approx);
+    report.executive_summary = Some(build_executive_summary(
+        &lines_for_exec,
+        &prior_year_lines,
+        branch_agg_inputs,
+        current_month_year,
+        timezone,
+        "año anterior",
+        remaining_days_in_period,
+        report.total_sale_transactions,
+        report.total_net_revenue_cents,
+        report.total_net_qty,
+    ));
+    let period_label = format!(
+        "{} al {}",
+        start_local.format("%Y-%m-%d"),
+        end_local.format("%Y-%m-%d")
+    );
+    report.whatsapp_summary_text = Some(format_whatsapp_summary(&report, &period_label));
     Ok(report)
 }
 
@@ -382,68 +752,80 @@ fn query_restock_queue_sqlite(
         None => today_start_dt,
     };
     let cutoff_str = effective_cutoff.to_rfc3339();
+    let pad_cutoff_str = (effective_cutoff - ChronoDuration::hours(24)).to_rfc3339();
 
     let net_sold_sql = "
-        SELECT product_id, SUM(qty) AS net_sold_qty
-        FROM (
-            SELECT sti.product_id, sti.quantity AS qty
-            FROM sales_ticket_items sti
-            JOIN sales_tickets st ON st.id = sti.ticket_id
-            WHERE st.store_id = ?1
-              AND st.status = 'completed'
-              AND julianday(st.sold_at) >= julianday(?2)
+        SELECT sti.product_id, sti.quantity AS qty, st.sold_at AS occurred_at_utc
+        FROM sales_tickets st
+        JOIN sales_ticket_items sti ON sti.ticket_id = st.id
+        WHERE st.store_id = ?1
+          AND st.status = 'completed'
+          AND st.sold_at >= ?2
 
-            UNION ALL
+        UNION ALL
 
-            SELECT li.product_id, li.quantity AS qty
-            FROM layaway_items li
-            JOIN layaways l ON l.id = li.layaway_id
-            WHERE l.store_id = ?1
-              AND l.status = 'paid'
-              AND julianday(COALESCE(l.paid_at, l.updated_at, l.opened_at)) >= julianday(?2)
+        SELECT li.product_id, li.quantity AS qty, COALESCE(l.paid_at, l.updated_at, l.opened_at) AS occurred_at_utc
+        FROM layaway_items li
+        JOIN layaways l ON l.id = li.layaway_id
+        WHERE l.store_id = ?1
+          AND l.status = 'paid'
+          AND COALESCE(l.paid_at, l.updated_at, l.opened_at) >= ?2
 
-            UNION ALL
+        UNION ALL
 
-            SELECT im.product_id, (-im.delta) AS qty
-            FROM inventory_movements im
-            LEFT JOIN exchanges ex ON ex.id = im.reference_id
-            WHERE im.store_id = ?1
-              AND im.reason = 'exchange_out'
-              AND im.delta < 0
-              AND (
-                  ex.id IS NULL
-                  OR ex.new_ticket_id IS NULL
-                  OR NOT EXISTS (
-                      SELECT 1 FROM sales_ticket_items sti WHERE sti.ticket_id = ex.new_ticket_id
-                  )
+        SELECT im.product_id, (-im.delta) AS qty, COALESCE(ex.created_at, im.created_at) AS occurred_at_utc
+        FROM inventory_movements im
+        LEFT JOIN exchanges ex ON ex.id = im.reference_id
+        WHERE im.store_id = ?1
+          AND im.reason = 'exchange_out'
+          AND im.delta < 0
+          AND (
+              ex.id IS NULL
+              OR ex.new_ticket_id IS NULL
+              OR NOT EXISTS (
+                  SELECT 1 FROM sales_ticket_items sti WHERE sti.ticket_id = ex.new_ticket_id
               )
-              AND julianday(COALESCE(ex.created_at, im.created_at)) >= julianday(?2)
+          )
+          AND COALESCE(ex.created_at, im.created_at) >= ?2
 
-            UNION ALL
+        UNION ALL
 
-            SELECT eri.product_id, (-eri.quantity) AS qty
-            FROM exchange_returned_items eri
-            JOIN exchanges ex ON ex.id = eri.exchange_id
-            WHERE ex.store_id = ?1
-              AND julianday(ex.created_at) >= julianday(?2)
-        ) sold_lines
-        GROUP BY product_id
+        SELECT eri.product_id, (-eri.quantity) AS qty, ex.created_at AS occurred_at_utc
+        FROM exchange_returned_items eri
+        JOIN exchanges ex ON ex.id = eri.exchange_id
+        WHERE ex.store_id = ?1
+          AND ex.created_at >= ?2
     ";
 
     let mut sold_stmt = conn.prepare(net_sold_sql).map_err(|e| e.to_string())?;
     let sold_rows = sold_stmt
-        .query_map(params![store_id, cutoff_str], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        .query_map(params![store_id, pad_cutoff_str], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
         })
         .map_err(|e| e.to_string())?;
 
-    let mut net_sold_by_product: HashMap<String, i64> = HashMap::new();
+    let mut raw_sold_totals: HashMap<String, i64> = HashMap::new();
     for row in sold_rows {
-        let (product_id, qty) = row.map_err(|e| e.to_string())?;
-        if qty > 0 {
-            net_sold_by_product.insert(product_id, qty);
+        let (product_id, qty, occurred_at_utc) = row.map_err(|e| e.to_string())?;
+        if let Some(ts) = occurred_at_utc
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+        {
+            if ts < effective_cutoff {
+                continue;
+            }
         }
+        *raw_sold_totals.entry(product_id).or_insert(0) += qty;
     }
+    let net_sold_by_product: HashMap<String, i64> = raw_sold_totals
+        .into_iter()
+        .filter(|(_, qty)| *qty > 0)
+        .collect();
 
     if net_sold_by_product.is_empty() {
         return Ok(RestockQueueResponseDto {
@@ -460,26 +842,38 @@ fn query_restock_queue_sqlite(
 
     let mut restocked_stmt = conn
         .prepare(
-            "SELECT product_id, COALESCE(SUM(delta), 0) AS master_restocked_qty
+            "SELECT product_id, delta, created_at
              FROM inventory_movements
              WHERE store_id = ?1
                AND reason = 'master_adjustment'
                AND delta > 0
-               AND julianday(created_at) >= julianday(?2)
-             GROUP BY product_id",
+               AND created_at >= ?2",
         )
         .map_err(|e| e.to_string())?;
 
     let restocked_rows = restocked_stmt
-        .query_map(params![store_id, cutoff_str], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        .query_map(params![store_id, pad_cutoff_str], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
         })
         .map_err(|e| e.to_string())?;
 
     let mut restocked_by_product: HashMap<String, i64> = HashMap::new();
     for row in restocked_rows {
-        let (product_id, qty) = row.map_err(|e| e.to_string())?;
-        restocked_by_product.insert(product_id, qty);
+        let (product_id, qty, created_at) = row.map_err(|e| e.to_string())?;
+        if let Some(ts) = created_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+        {
+            if ts < effective_cutoff {
+                continue;
+            }
+        }
+        *restocked_by_product.entry(product_id).or_insert(0) += qty;
     }
 
     let mut meta_stmt = conn
@@ -493,7 +887,7 @@ fn query_restock_queue_sqlite(
                  p.size,
                  COALESCE(si.quantity, 0) AS current_stock_qty
              FROM products p
-             LEFT JOIN departments d ON d.id = p.department_id
+             LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
              LEFT JOIN store_inventory si ON si.store_id = ?1 AND si.product_id = p.id
              WHERE p.id = ?2",
         )
@@ -597,7 +991,7 @@ pub async fn get_sales_report_with_timezone(
         tz_offset_minutes.unwrap_or_else(|| chrono::Local::now().offset().local_minus_utc() / 60);
     let timezone = ReportTimezone::new(tz_name.as_deref(), Some(tz_offset_minutes));
 
-    let (server_url, sync_token, session_token, session_offline, local_scope) = {
+    let (server_url, sync_token, session_token, session_offline, local_scope, serve_closed_local) = {
         let conn = state.conn()?;
         let (url, token, session_token) = load_remote_config(&conn)?;
         let session_offline = conn
@@ -609,22 +1003,38 @@ pub async fn get_sales_report_with_timezone(
             .unwrap_or(false);
         let local_only =
             crate::cashier::current(&conn)?.is_some_and(|s| !s.account.allows("reports"));
-        let local_scope = if local_only || session_offline {
+        let local_scope = if local_only {
             Some(crate::db::active_store_id(&conn)?)
         } else {
             None
         };
-        (url, token, session_token, session_offline, local_scope)
+        let today_start_utc = Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .map(|ndt| ndt.and_utc())
+            .unwrap_or_else(Utc::now);
+        let serve_closed_local =
+            end_dt <= today_start_utc && all_active_stores_archived(&conn).unwrap_or(false);
+        (
+            url,
+            token,
+            session_token,
+            session_offline,
+            local_scope,
+            serve_closed_local,
+        )
     };
     let normalized_store_id = local_scope.or(normalized_store_id);
 
-    let mut fallback_notice = if session_offline {
-        "Sesión sin conexión; mostrando datos de la tienda local.".to_string()
+    let mut fallback_notice = if serve_closed_local {
+        "Periodo histórico cerrado servido desde el archivo local.".to_string()
+    } else if session_offline {
+        "Sesión sin conexión; mostrando datos locales.".to_string()
     } else {
         "Modo local sin servidor maestro configurado; mostrando datos locales.".to_string()
     };
 
-    if !session_offline && !server_url.is_empty() {
+    if !serve_closed_local && !session_offline && !server_url.is_empty() {
         let endpoint = format!("{server_url}/api/v1/admin/reports/sales");
         let start_q = start_dt.to_rfc3339();
         let end_q = end_dt.to_rfc3339();
@@ -696,12 +1106,11 @@ pub async fn get_sales_report_with_timezone(
     }
 
     let conn = state.conn()?;
-    let local_store = crate::db::active_store_id(&conn)?;
     query_sales_report_sqlite(
         &conn,
         start_dt,
         end_dt,
-        Some(&local_store),
+        normalized_store_id.as_deref(),
         group_by,
         fallback_notice,
         timezone,
@@ -1111,4 +1520,149 @@ pub async fn export_sales_report_csv(
     .await?;
     expected_scope.check(report.store_id.as_deref(), report.offline_fallback)?;
     export_sales_report_csv_headless(&state, report, filename_hint, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_three_store_fixture() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        pos_core::db::sqlite::apply_migrations(&conn).unwrap();
+        let fresh_sync = Utc::now().to_rfc3339();
+        let stale_sync = (Utc::now() - ChronoDuration::hours(4)).to_rfc3339();
+        conn.execute(
+            "INSERT INTO stores (id, code, name, role, is_active, last_sync_at, created_at, updated_at) VALUES
+               ('s1', 'BL', 'Blanco', 'master', 1, ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+               ('s2', 'MR', 'Morelos', 'satellite', 1, ?2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+               ('s3', 'CT', 'Centro', 'satellite', 1, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            params![fresh_sync, stale_sync],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO sync_state (key, value, updated_at) VALUES
+               ('archive_rev:s1', '1', '2026-01-01T00:00:00Z'),
+               ('archive_rev:s2', '1', '2026-01-01T00:00:00Z'),
+               ('archive_rev:s3', '1', '2026-01-01T00:00:00Z');
+             INSERT INTO departments (id, name, origin_type, updated_at) VALUES
+               ('d_mfg', 'Pantalon', 'manufactured', '2026-01-01T00:00:00Z'),
+               ('d_srv', 'Bastillas', 'service', '2026-01-01T00:00:00Z'),
+               ('d_res', 'Camisas', 'resale', '2026-01-01T00:00:00Z');
+             INSERT INTO products (id, barcode, sku, name, department_id, color, size, price_cents, price_updated_at, price_updated_by_store_id, origin_type, created_at, updated_at) VALUES
+               ('p_mfg', 'B1', 'S1', 'Jeans Skinny', 'd_mfg', 'INDIGO', '30', 50000, '2026-01-01T00:00:00Z', 's1', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+               ('p_srv', 'B2', 'S2', 'Bastilla', 'd_srv', NULL, NULL, 8000, '2026-01-01T00:00:00Z', 's1', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+               ('p_res', 'B3', 'S3', 'Camisa Reventa', 'd_res', 'BLANCO', 'M', 35000, '2026-01-01T00:00:00Z', 's1', 'resale', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO store_inventory (store_id, product_id, quantity, min_stock, updated_at) VALUES
+               ('s1', 'p_mfg', 5, 1, '2026-01-01T00:00:00Z'),
+               ('s2', 'p_mfg', 2, 1, '2026-01-01T00:00:00Z'),
+               ('s3', 'p_mfg', 0, 1, '2026-01-01T00:00:00Z');
+             INSERT INTO sales_tickets (id, store_id, ticket_number, subtotal_cents, status, total_cents, sold_at, created_at, is_readonly_archive) VALUES
+               ('t1', 's1', 'F1', 50000, 'completed', 50000, '2026-05-10T15:00:00Z', '2026-05-10T15:00:00Z', 0),
+               ('t2', 's2', 'F2', 8000, 'completed', 8000, '2026-05-10T16:00:00Z', '2026-05-10T16:00:00Z', 0),
+               ('t3', 's3', 'F3', 35000, 'completed', 35000, '2026-05-10T17:00:00Z', '2026-05-10T17:00:00Z', 0),
+               ('t_prev', 's1', 'FP', 40000, 'completed', 40000, '2025-05-10T15:00:00Z', '2025-05-10T15:00:00Z', 0);
+             INSERT INTO sales_ticket_items (id, ticket_id, product_id, barcode_snapshot, product_name_snapshot, quantity, unit_price_cents, line_total_cents) VALUES
+               ('i1', 't1', 'p_mfg', 'B1', 'Jeans Skinny', 1, 50000, 50000),
+               ('i2', 't2', 'p_srv', 'B2', 'Bastilla', 1, 8000, 8000),
+               ('i3', 't3', 'p_res', 'B3', 'Camisa Reventa', 1, 35000, 35000),
+               ('ip', 't_prev', 'p_mfg', 'B1', 'Jeans Skinny', 1, 40000, 40000);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn offline_three_store_consolidation_and_archive_check() {
+        let conn = seed_three_store_fixture();
+        assert!(all_active_stores_archived(&conn).unwrap());
+
+        let start = DateTime::parse_from_rfc3339("2026-05-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let tz = ReportTimezone::new(Some("UTC"), Some(0));
+
+        let report = query_sales_report_sqlite(
+            &conn,
+            start,
+            end,
+            None,
+            SalesGroupBy::Category,
+            "local".into(),
+            tz,
+            true,
+        )
+        .unwrap();
+        assert_eq!(report.branch_columns.len(), 3);
+        assert_eq!(report.total_net_revenue_cents, 93000);
+        let exec = report.executive_summary.as_ref().expect("executive_summary");
+        assert_eq!(exec.origin_breakdown.manufactured_revenue_cents, 50000);
+        assert_eq!(exec.origin_breakdown.service_bastillas_revenue_cents, 8000);
+        assert_eq!(exec.origin_breakdown.resale_revenue_cents, 35000);
+        assert!(report
+            .whatsapp_summary_text
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()));
+        assert_eq!(report.store_freshness.len(), 3);
+        assert_eq!(
+            report
+                .store_freshness
+                .iter()
+                .filter(|s| s.is_stale)
+                .count(),
+            2
+        );
+
+        let prog = query_sales_report_sqlite(
+            &conn,
+            start,
+            end,
+            None,
+            SalesGroupBy::Programacion,
+            "local".into(),
+            tz,
+            true,
+        )
+        .unwrap();
+        assert_eq!(prog.programacion_rows.len(), 1);
+        assert_eq!(prog.programacion_rows[0].available_stock_3_stores, 7);
+    }
+
+    #[test]
+    fn sales_lines_query_plan_uses_indexes_without_scanning_items() {
+        let conn = seed_three_store_fixture();
+        let sql = "EXPLAIN QUERY PLAN
+            SELECT sti.product_id
+            FROM sales_tickets st
+            JOIN sales_ticket_items sti ON sti.ticket_id = st.id
+            WHERE st.status = 'completed'
+              AND st.sold_at >= ?1
+              AND st.sold_at < ?2
+              AND (?3 IS NULL OR st.store_id = ?3)";
+        let mut stmt = conn.prepare(sql).unwrap();
+        let details: Vec<String> = stmt
+            .query_map(
+                params!["2026-05-01T00:00:00Z", "2026-06-01T00:00:00Z", Option::<String>::None],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let joined = details.join(" | ");
+        assert!(
+            joined.contains("idx_sales_tickets_sold_at")
+                || joined.contains("idx_sales_tickets_store_sold"),
+            "expected sales_tickets date index, got: {joined}"
+        );
+        assert!(
+            joined.contains("idx_sales_ticket_items_ticket_id"),
+            "expected idx_sales_ticket_items_ticket_id, got: {joined}"
+        );
+        assert!(
+            !joined.contains("SCAN sales_ticket_items"),
+            "must not full-scan sales_ticket_items, got: {joined}"
+        );
+    }
 }

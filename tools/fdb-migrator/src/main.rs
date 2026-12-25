@@ -9,6 +9,7 @@ use fdb_migrator::loader::{
     apply_plan_sqlite_only_with_cleanup, apply_plan_with_cleanup, inspect_stores, parse_store_spec,
 };
 use fdb_migrator::reconcile_labels::{self, ReconcileArgs};
+use fdb_migrator::reconcile_store::{run_reconcile_store, ReconcileStoreOptions};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -93,6 +94,30 @@ enum Commands {
         /// Allow `--apply` to overwrite existing non-empty `label_text`.
         #[arg(long = "overwrite-existing", default_value_t = false)]
         overwrite_existing: bool,
+    },
+    /// Reconcile a staggered-cutover store's `.FDB` catch-up extract into PostgreSQL and optionally re-export SQLite.
+    ReconcileStore {
+        /// Store code in PostgreSQL `stores.code`.
+        #[arg(long = "store-code")]
+        store_code: String,
+        /// Path to the store's legacy Firebird `.FDB` file.
+        #[arg(long = "fdb")]
+        fdb: PathBuf,
+        /// Target PostgreSQL connection URL.
+        #[arg(long = "postgres-url")]
+        postgres_url: String,
+        /// Directory where `pos-<store_code>.db` SQLite database will be exported (skipped on `--dry-run`).
+        #[arg(long = "export-sqlite-dir")]
+        export_sqlite_dir: Option<PathBuf>,
+        /// Optional master server URL written to exported SQLite `app_settings`.
+        #[arg(long = "server-url")]
+        server_url: Option<String>,
+        /// Run inside a PostgreSQL transaction and roll back without writing changes.
+        #[arg(long = "dry-run", default_value_t = false)]
+        dry_run: bool,
+        /// Allow reconciling a store whose role is `master`.
+        #[arg(long = "allow-master", default_value_t = false)]
+        allow_master: bool,
     },
 }
 
@@ -188,6 +213,48 @@ async fn main() -> Result<()> {
                 summary.skipped_existing,
                 summary.skipped_empty_label,
                 summary.ocr_backend,
+            );
+        }
+        Commands::ReconcileStore {
+            store_code,
+            fdb,
+            postgres_url,
+            export_sqlite_dir,
+            server_url,
+            dry_run,
+            allow_master,
+        } => {
+            let report = run_reconcile_store(&ReconcileStoreOptions {
+                store_code,
+                fdb,
+                postgres_url,
+                export_sqlite_dir,
+                server_url,
+                dry_run,
+                allow_master,
+            })
+            .await?;
+            println!(
+                "ReconcileStore {} (store: {}, dry_run: {}, depts_inserted: {}, products_inserted: {}, stubs_created: {}, tickets_inserted: {}, cortes_inserted: {}, cash_movements_inserted: {}, inventory_updated: {}, inventory_movements_inserted: {}, clients_replaced: {}, layaways_replaced: {}, archive_revision: {}, sqlite: {})",
+                if report.dry_run { "dry-run complete" } else { "complete" },
+                report.store_code,
+                report.dry_run,
+                report.departments_inserted,
+                report.products_inserted,
+                report.stub_products_created,
+                report.sales_tickets_inserted,
+                report.cortes_inserted,
+                report.cash_movements_inserted,
+                report.inventory_updated,
+                report.inventory_movements_inserted,
+                report.clients_replaced,
+                report.layaways_replaced,
+                report.archive_revision,
+                report
+                    .sqlite_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(none)".to_string()),
             );
         }
     }

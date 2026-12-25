@@ -1,5 +1,6 @@
 import { useCan } from '../lib/session';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ORIGIN_LABELS } from '../lib/categories';
 import { downloadCsv, exportSalesReportCsv, getSalesReport } from '../lib/ipc';
 import { formatCents, todayLocalIso } from '../lib/format';
 import { numericErrorMessage, parseUint } from '../lib/numeric';
@@ -8,10 +9,15 @@ import { SalesHeatmap } from './SalesHeatmap';
 import { IsoWeekSelector } from './IsoWeekSelector';
 import { NumericInput } from './NumericInput';
 import type {
+  BranchPeriodMetricDto,
+  ExecutiveSummaryDto,
+  FixedWeekBucketDto,
+  ProgramacionRowDto,
   SalesGroupBy,
   SalesPeriodType,
   SalesReportResponseDto,
   StoreDto,
+  StoreFreshnessDto,
   StoreStatusDto,
 } from '../types/pos';
 
@@ -260,21 +266,44 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
       : storeOptions.find((s) => s.id === storeId)?.name ?? storeId;
 
   const activeGroupBy = report?.groupBy ?? groupBy;
+  const storeFreshness = report?.storeFreshness ?? [];
+  const executiveSummary = report?.executiveSummary ?? null;
+  const programacionRows = report?.programacionRows ?? [];
+  const whatsappSummaryText = report?.whatsappSummaryText ?? null;
+  const branchColumns = report?.branchColumns ?? [];
+
+  async function handleCopyWhatsapp() {
+    if (!whatsappSummaryText) return;
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Portapapeles no disponible');
+      }
+      await navigator.clipboard.writeText(whatsappSummaryText);
+      onNotify('Resumen copiado para WhatsApp');
+    } catch {
+      onNotify('No se pudo copiar el resumen para WhatsApp', true);
+    }
+  }
+
   const showOfflineCapabilities =
     Boolean(isOffline) || Boolean(report?.offlineFallback) || Boolean(error);
-  const consolidatedStatus =
-    isOffline || Boolean(error)
-      ? { label: 'Requiere conexión', tone: 'is-offline' }
-      : report?.offlineFallback
-        ? { label: 'Datos locales', tone: 'is-local' }
+  const hasConsolidatedArchive = multiStore && storeFreshness.length > 0;
+  const consolidatedStatus = hasConsolidatedArchive
+    ? { label: 'Archivo local consolidado', tone: 'is-local' }
+    : report?.offlineFallback
+      ? { label: 'Datos locales', tone: 'is-local' }
+      : isOffline || Boolean(error)
+        ? { label: 'Archivo local', tone: 'is-offline' }
         : { label: 'Disponible en red', tone: 'is-online' };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {storeFreshness.length > 0 && <StoreFreshnessBar items={storeFreshness} />}
+
       {report?.offlineFallback && (
         <div className="notice-warning" role="status">
           {report.offlineNotice ||
-            'Mostrando datos locales (sin conexión al servidor Master).'}
+            'Mostrando datos del archivo local SQLite (sin conexión al servidor Master).'}
         </div>
       )}
 
@@ -286,7 +315,9 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
           <div>
             <strong>Reportes consolidados / Ventas CSV:</strong>{' '}
             <span>
-              Mostrando datos locales de esta sucursal; los consolidados multi-sucursal requieren conexión con Master.
+              {hasConsolidatedArchive
+                ? 'Modo sin conexión usando el archivo local SQLite consolidado (multi-sucursal sincronizado en esta caja).'
+                : 'Modo sin conexión usando el archivo local SQLite de esta sucursal; los datos de otras tiendas se actualizan al sincronizar.'}
             </span>
           </div>
           <span className={`offline-cap-badge ${consolidatedStatus.tone}`}>
@@ -307,6 +338,23 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
               onClick={() => setCompactView((prev) => !prev)}
             >
               {compactView ? 'Vista completa' : 'Vista compacta'}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              data-testid="report-copy-whatsapp"
+              onClick={() => void handleCopyWhatsapp()}
+              disabled={!whatsappSummaryText}
+            >
+              Copiar resumen para WhatsApp
+            </button>
+            <button
+              type="button"
+              className="btn"
+              data-testid="report-print-btn"
+              onClick={() => window.print()}
+            >
+              Imprimir
             </button>
             <button
               type="button"
@@ -440,6 +488,7 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
                 Por producto, color y talla
               </option>
               <option value="sku_detail">Por código / SKU</option>
+              <option value="programacion">Programación (Taller)</option>
             </select>
           </div>
         </div>
@@ -462,6 +511,13 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
             <div className="kpi-value" data-testid="report-total-qty">
               {report?.totalNetQty ?? 0}
             </div>
+            {executiveSummary && (
+              <YoyBadge
+                deltaLabel={formatSignedInt(executiveSummary.yoyQtyDelta) + ' pzas'}
+                pct={executiveSummary.yoyQtyPct}
+                positive={executiveSummary.yoyQtyDelta >= 0}
+              />
+            )}
           </div>
           <div className="kpi-card">
             <div className="kpi-label">Venta neta</div>
@@ -472,6 +528,13 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
             >
               {formatCents(report?.totalNetRevenueCents ?? 0)}
             </div>
+            {executiveSummary && (
+              <YoyBadge
+                deltaLabel={formatSignedDeltaCents(executiveSummary.yoyRevenueDeltaCents)}
+                pct={executiveSummary.yoyRevenuePct}
+                positive={executiveSummary.yoyRevenueDeltaCents >= 0}
+              />
+            )}
           </div>
           <div className="kpi-card">
             <div className="kpi-label">Periodo y sucursal</div>
@@ -481,6 +544,14 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
             </div>
           </div>
         </div>
+
+        {executiveSummary && <ExecutiveSummaryStrip summary={executiveSummary} />}
+        {executiveSummary && executiveSummary.weeklyBuckets.length > 0 && (
+          <WeeklyBucketsTable
+            buckets={executiveSummary.weeklyBuckets}
+            branchColumns={branchColumns}
+          />
+        )}
 
         <div className="row report-preview-header">
           <h3>Vista previa para Excel (CSV)</h3>
@@ -511,6 +582,7 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
         )}
         <div className={compactView ? 'report-breakdown is-compact' : 'report-breakdown'}>
         {activeGroupBy === 'by_sale' ? <IndividualSales report={report} /> :
+        activeGroupBy === 'programacion' ? <ProgramacionTable rows={programacionRows} /> :
         <>
         <div className="pos-table-wrap">
           <table className="pos-table">
@@ -574,12 +646,22 @@ export const SalesReportPanel: React.FC<SalesReportPanelProps> = ({
                     {activeGroupBy === 'category' && (
                       <td style={{ fontWeight: 600 }}>
                         {row.category || row.label}
+                        {row.originType && (
+                          <span className={`report-origin-badge is-${row.originType}`}>
+                            {ORIGIN_LABELS[row.originType]}
+                          </span>
+                        )}
                       </td>
                     )}
                     {activeGroupBy === 'product_color' && (
                       <>
                         <td style={{ fontWeight: 600 }}>
                           {row.productName || row.label}
+                          {row.originType && (
+                            <span className={`report-origin-badge is-${row.originType}`}>
+                              {ORIGIN_LABELS[row.originType]}
+                            </span>
+                          )}
                         </td>
                         <td>{row.color || '-'}</td>
                         <td>{row.category || '-'}</td>
@@ -751,4 +833,391 @@ function IndividualSales({ report }: { report: SalesReportResponseDto }) {
       </div>
       </>}
   </section>;
+}
+
+function formatRelativeAge(iso: string | null): string {
+  if (!iso) return 'sin sync';
+  const parsed = Date.parse(iso);
+  if (Number.isNaN(parsed)) return 'sin sync';
+  const diffSec = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  if (diffSec < 60) return 'hace <1 min';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `hace ${diffMin} min`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `hace ${diffHours} h`;
+  const diffDays = Math.floor(diffHours / 24);
+  return `hace ${diffDays} d`;
+}
+
+function formatSignedDeltaCents(deltaCents: number): string {
+  return deltaCents > 0 ? `+${formatCents(deltaCents)}` : formatCents(deltaCents);
+}
+
+function formatSignedInt(value: number): string {
+  return value > 0 ? `+${value}` : String(value);
+}
+
+function formatSignedPct(pct: number | null | undefined): string | null {
+  if (pct === null || pct === undefined || !Number.isFinite(pct)) return null;
+  const sign = pct > 0 ? '+' : '';
+  return `${sign}${pct.toFixed(1)}%`;
+}
+
+function StoreFreshnessBar({ items }: { items: StoreFreshnessDto[] }) {
+  return (
+    <div
+      className="report-freshness-bar"
+      data-testid="report-freshness-bar"
+      role="status"
+    >
+      <span className="report-freshness-label">Actualizado:</span>
+      {items.map((item, idx) => {
+        const age = formatRelativeAge(item.lastSyncAt);
+        const stale = item.isStale || !item.lastSyncAt;
+        return (
+          <React.Fragment key={item.storeId}>
+            {idx > 0 && (
+              <span className="report-freshness-sep" aria-hidden="true">
+                ·
+              </span>
+            )}
+            <span className={`report-freshness-item ${stale ? 'is-stale' : ''}`}>
+              {item.storeName} ({age}
+              {stale ? ' ⚠️' : ''})
+            </span>
+          </React.Fragment>
+        );
+      })}
+    </div>
+  );
+}
+
+function YoyBadge({
+  deltaLabel,
+  pct,
+  positive,
+}: {
+  deltaLabel: string;
+  pct: number | null | undefined;
+  positive: boolean;
+}) {
+  const pctLabel = formatSignedPct(pct);
+  return (
+    <span className={`report-yoy-badge ${positive ? 'is-positive' : 'is-negative'}`}>
+      {deltaLabel}
+      {pctLabel ? ` (${pctLabel})` : ''} vs año ant.
+    </span>
+  );
+}
+
+function ExecutiveSummaryStrip({ summary }: { summary: ExecutiveSummaryDto }) {
+  const ob = summary.originBreakdown;
+  return (
+    <section
+      className="report-exec-section"
+      data-testid="report-executive-summary"
+      aria-label="Resumen ejecutivo"
+    >
+      <div className="report-exec-strip">
+        <div className="kpi-card">
+          <div className="kpi-label">Propio / Taller</div>
+          <div className="kpi-value">{formatCents(ob.propioTallerRevenueCents)}</div>
+          <div className="report-exec-sub">
+            Fabricado: {formatCents(ob.manufacturedRevenueCents)} ({ob.manufacturedQty} pzas) ·
+            Bastillas: {formatCents(ob.serviceBastillasRevenueCents)} ({ob.serviceBastillasQty} pzas)
+          </div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">Reventa</div>
+          <div className="kpi-value">{formatCents(ob.resaleRevenueCents)}</div>
+          <div className="report-exec-sub">{ob.resaleQty} pzas vendidas</div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">Ticket promedio</div>
+          <div className="kpi-value">{formatCents(summary.avgTicketCents)}</div>
+          <div className="report-exec-sub">
+            Piezas / ticket: {summary.piecesPerTicket.toFixed(2)}
+          </div>
+        </div>
+        <div className="kpi-card">
+          <div className="kpi-label">Apartados abiertos</div>
+          <div className="kpi-value">{formatCents(summary.openLayawaysTotalCents)}</div>
+          <div className="report-exec-sub">Saldo total pendiente</div>
+        </div>
+      </div>
+
+      <div className="report-ytd-banner" data-testid="report-ytd-banner">
+        <div className="report-ytd-main">
+          <strong>Acumulado YTD (1 ene):</strong>{' '}
+          <span>{formatCents(summary.ytdRevenueCents)}</span>{' '}
+          <span className="report-exec-sub">({summary.ytdQty} pzas)</span>
+          <span className="report-freshness-sep" aria-hidden="true">·</span>
+          <span>
+            Año anterior total: {formatCents(summary.priorYearFullRevenueCents)}
+            {summary.ytdAnnualProgressPct !== null &&
+              Number.isFinite(summary.ytdAnnualProgressPct) && (
+                <strong className="report-ytd-pct">
+                  {' '}({summary.ytdAnnualProgressPct.toFixed(1)}%)
+                </strong>
+              )}
+          </span>
+        </div>
+        {summary.paceBaselineLabel && (
+          <div className="report-ytd-pace">{summary.paceBaselineLabel}</div>
+        )}
+        {summary.branches.length > 0 && (
+          <div className="report-ytd-branches">
+            {summary.branches.map((b) => (
+              <div key={b.storeId} className="report-ytd-branch-chip">
+                <strong>{b.storeName}:</strong> {formatCents(b.ytdRevenueCents)}
+                {b.annualProgressPct !== null &&
+                  Number.isFinite(b.annualProgressPct) && (
+                    <span> ({b.annualProgressPct.toFixed(1)}%)</span>
+                  )}
+                {' · '}
+                <span>{b.branchSharePct.toFixed(1)}% part.</span>
+                {' · '}
+                <span>Apartados: {formatCents(b.openLayawaysCents)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function WeeklyBucketsTable({
+  buckets,
+  branchColumns,
+}: {
+  buckets: FixedWeekBucketDto[];
+  branchColumns: BranchPeriodMetricDto[];
+}) {
+  const branches = useMemo(() => {
+    if (branchColumns.length > 0) {
+      return branchColumns.map((b) => ({ storeId: b.storeId, storeName: b.storeName }));
+    }
+    const map = new Map<string, string>();
+    for (const bucket of buckets) {
+      for (const br of bucket.byBranch) {
+        if (!map.has(br.storeId)) map.set(br.storeId, br.storeName);
+      }
+    }
+    return Array.from(map, ([storeId, storeName]) => ({ storeId, storeName }));
+  }, [buckets, branchColumns]);
+
+  const showBranchCols = branches.length > 1;
+
+  return (
+    <section
+      className="report-weekly-section"
+      data-testid="report-weekly-buckets"
+      aria-label="Comparativo por semana del mes"
+    >
+      <h3>Comparativo semanal (días fijos del mes)</h3>
+      <div className="pos-table-wrap">
+        <table className="pos-table">
+          <thead>
+            <tr>
+              <th>Semana</th>
+              <th className="num">Actual ($ / pzas)</th>
+              <th className="num">Año anterior ($ / pzas)</th>
+              <th className="num">Var. YoY</th>
+              {showBranchCols &&
+                branches.map((br) => (
+                  <th key={br.storeId} className="num">
+                    {br.storeName}
+                  </th>
+                ))}
+            </tr>
+          </thead>
+          <tbody>
+            {buckets.map((bucket) => {
+              const positive = bucket.yoyDeltaCents >= 0;
+              const pctLabel = formatSignedPct(bucket.yoyPct);
+              return (
+                <tr key={bucket.bucketIndex}>
+                  <td style={{ fontWeight: 600 }}>{bucket.label}</td>
+                  <td className="num">
+                    {formatCents(bucket.currentRevenueCents)} / {bucket.currentQty}
+                  </td>
+                  <td className="num">
+                    {formatCents(bucket.priorYearRevenueCents)} / {bucket.priorYearQty}
+                  </td>
+                  <td className="num">
+                    <span
+                      className={`report-yoy-badge ${positive ? 'is-positive' : 'is-negative'}`}
+                    >
+                      {formatSignedDeltaCents(bucket.yoyDeltaCents)}
+                      {pctLabel ? ` (${pctLabel})` : ''}
+                    </span>
+                  </td>
+                  {showBranchCols &&
+                    branches.map((br) => {
+                      const metric = bucket.byBranch.find(
+                        (item) => item.storeId === br.storeId,
+                      );
+                      return (
+                        <td key={br.storeId} className="num">
+                          {metric
+                            ? `${formatCents(metric.revenueCents)} / ${metric.qty}`
+                            : '$0.00 / 0'}
+                        </td>
+                      );
+                    })}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+function ProgramacionTable({ rows }: { rows: ProgramacionRowDto[] }) {
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+
+  function toggleRow(groupKey: string) {
+    setExpandedKeys((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  }
+
+  return (
+    <>
+      <div className="pos-table-wrap">
+        <table className="pos-table" data-testid="report-programacion-table">
+          <thead>
+            <tr>
+              <th>Línea</th>
+              <th>Lavado</th>
+              <th className="num">Vendido (pzas)</th>
+              <th className="num">Venta ($)</th>
+              <th>Participación sucursales</th>
+              <th className="num">Disponible (3 tiendas)</th>
+              <th className="num">Semanas cobertura</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.length === 0 ? (
+              <tr>
+                <td
+                  colSpan={7}
+                  style={{
+                    textAlign: 'center',
+                    color: 'var(--text-muted)',
+                    padding: 18,
+                  }}
+                >
+                  Sin datos de programación en el periodo seleccionado.
+                </td>
+              </tr>
+            ) : (
+              rows.map((row) => {
+                const isExpanded = Boolean(expandedKeys[row.groupKey]);
+                const sharesText =
+                  row.branchShares.length > 0
+                    ? row.branchShares
+                        .map((s) => `${s.storeName}: ${s.sharePct.toFixed(0)}% (${s.qty})`)
+                        .join(' · ')
+                    : '-';
+                const coverText =
+                  row.weeksOfCover === null || !Number.isFinite(row.weeksOfCover)
+                    ? '—'
+                    : `${row.weeksOfCover.toFixed(1)} sem`;
+                return (
+                  <React.Fragment key={row.groupKey}>
+                    <tr>
+                      <td style={{ fontWeight: 600 }}>
+                        <button
+                          type="button"
+                          className="programacion-expand-btn"
+                          aria-expanded={isExpanded}
+                          aria-label={`${isExpanded ? 'Ocultar' : 'Mostrar'} curva de tallas de ${row.lineLabel} ${row.washLabel}`}
+                          onClick={() => toggleRow(row.groupKey)}
+                        >
+                          {isExpanded ? '▾' : '▸'}
+                        </button>{' '}
+                        {row.lineLabel}
+                      </td>
+                      <td>{row.washLabel || '-'}</td>
+                      <td className="num">{row.soldQty}</td>
+                      <td className="num" style={{ fontWeight: 700 }}>
+                        {formatCents(row.soldRevenueCents)}
+                      </td>
+                      <td>{sharesText}</td>
+                      <td className="num">{row.availableStock3Stores}</td>
+                      <td className="num">{coverText}</td>
+                    </tr>
+                    {isExpanded && (
+                      <tr className="programacion-curve-row">
+                        <td colSpan={7}>
+                          {row.sizeCurve.length === 0 ? (
+                            <span className="report-exec-sub">
+                              Sin desglose de tallas disponible.
+                            </span>
+                          ) : (
+                            <div className="programacion-size-grid">
+                              {row.sizeCurve.map((pt) => (
+                                <div key={pt.size} className="programacion-size-cell">
+                                  <div className="programacion-size-head">
+                                    <strong>Talla {pt.size}</strong>
+                                  </div>
+                                  <div>
+                                    Vendido: <strong>{pt.soldQty}</strong> · Disp.:{' '}
+                                    <strong>{pt.availableStockTotal}</strong>
+                                  </div>
+                                  {pt.byBranchStock.length > 0 && (
+                                    <div className="programacion-size-branches">
+                                      {pt.byBranchStock
+                                        .map((bs) => `${bs.storeName}: ${bs.availableQty}`)
+                                        .join(' · ')}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    )}
+                  </React.Fragment>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+      <div className="report-compact-cards" data-testid="report-compact-cards">
+        {rows.length === 0 ? (
+          <div className="report-compact-empty">
+            Sin datos de programación en el periodo seleccionado.
+          </div>
+        ) : (
+          rows.map((row) => (
+            <article key={row.groupKey} className="report-compact-card">
+              <div className="report-compact-card-head">
+                <strong className="report-compact-card-title">
+                  {row.lineLabel} · {row.washLabel || '-'}
+                </strong>
+                <span className="report-compact-card-revenue">
+                  {formatCents(row.soldRevenueCents)}
+                </span>
+              </div>
+              <div className="report-compact-card-meta">
+                <span>Vendido: {row.soldQty} pzas</span>
+                <span>Disp. (3 tiendas): {row.availableStock3Stores}</span>
+                <span>
+                  Cobertura:{' '}
+                  {row.weeksOfCover === null || !Number.isFinite(row.weeksOfCover)
+                    ? '—'
+                    : `${row.weeksOfCover.toFixed(1)} sem`}
+                </span>
+              </div>
+            </article>
+          ))
+        )}
+      </div>
+    </>
+  );
 }

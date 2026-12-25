@@ -7,6 +7,7 @@ pub mod firebird;
 pub mod layaway_reconcile;
 pub mod loader;
 pub mod reconcile_labels;
+pub mod reconcile_store;
 mod variant;
 mod outcomes;
 pub mod cleanup;

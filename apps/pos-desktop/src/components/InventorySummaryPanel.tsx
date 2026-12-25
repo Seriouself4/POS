@@ -1,4 +1,4 @@
-import { CATEGORY_PATHS } from '../lib/categories';
+import { CATEGORY_PATHS, ORIGIN_LABELS } from '../lib/categories';
 import { normalizeText } from '../lib/normalize';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -9,13 +9,73 @@ import {
 } from '../lib/ipc';
 import { useCan } from '../lib/session';
 import type {
+  BranchInventoryCellDto,
   InventoryGroupBy,
   InventorySummaryDto,
   InventorySummaryQuery,
   InventorySummaryTotals,
+  OriginType,
   StoreDto,
   StoreStatusDto,
 } from '../types/pos';
+
+const ALL_STORES_VALUE = '__all__';
+const FALLBACK_BRANCH_COLUMNS: Array<{ storeId: string; storeCode: string; storeName: string }> = [
+  { storeId: 'C', storeCode: 'C', storeName: 'Carranza' },
+  { storeId: 'B', storeCode: 'B', storeName: 'Blanco' },
+  { storeId: 'G', storeCode: 'G', storeName: 'Gómez' },
+];
+const BRANCH_SORT_ORDER: Record<string, number> = { c: 0, carranza: 0, b: 1, blanco: 1, g: 2, gomez: 2, gómez: 2 };
+
+function resolveBranchColumns(
+  rows: InventorySummaryDto['rows'],
+  isAllStores: boolean,
+): Array<{ storeId: string; storeCode: string; storeName: string }> {
+  const byId = new Map<string, { storeId: string; storeCode: string; storeName: string }>();
+  for (const row of rows) {
+    for (const cell of row.branchStocks ?? []) {
+      if (!byId.has(cell.storeId)) {
+        byId.set(cell.storeId, {
+          storeId: cell.storeId,
+          storeCode: cell.storeCode,
+          storeName: cell.storeName,
+        });
+      }
+    }
+    for (const item of row.items) {
+      for (const cell of item.branchStocks ?? []) {
+        if (!byId.has(cell.storeId)) {
+          byId.set(cell.storeId, {
+            storeId: cell.storeId,
+            storeCode: cell.storeCode,
+            storeName: cell.storeName,
+          });
+        }
+      }
+    }
+  }
+  if (byId.size > 0) {
+    return Array.from(byId.values()).sort((a, b) => {
+      const aRank = BRANCH_SORT_ORDER[a.storeCode.toLowerCase()] ?? BRANCH_SORT_ORDER[a.storeName.toLowerCase()] ?? 99;
+      const bRank = BRANCH_SORT_ORDER[b.storeCode.toLowerCase()] ?? BRANCH_SORT_ORDER[b.storeName.toLowerCase()] ?? 99;
+      return aRank !== bRank ? aRank - bRank : a.storeName.localeCompare(b.storeName, 'es');
+    });
+  }
+  return isAllStores ? FALLBACK_BRANCH_COLUMNS : [];
+}
+
+function findBranchCell(
+  cells: BranchInventoryCellDto[] | undefined,
+  col: { storeId: string; storeCode: string; storeName: string },
+): BranchInventoryCellDto | undefined {
+  if (!cells?.length) return undefined;
+  return cells.find(
+    (cell) =>
+      cell.storeId === col.storeId ||
+      cell.storeCode.toLowerCase() === col.storeCode.toLowerCase() ||
+      cell.storeName.toLowerCase() === col.storeName.toLowerCase(),
+  );
+}
 
 interface InventorySummaryPanelProps {
   storeStatus: StoreStatusDto;
@@ -159,20 +219,46 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
     };
   }, [allowed]);
 
-  const latestQuery = useMemo<InventorySummaryQuery>(() => ({
-    ...filters,
-    storeId: otherStock ? filters.storeId || storeStatus.storeId : storeStatus.storeId,
-  }), [filters, otherStock, storeStatus.storeId]);
+  const isAllStores = otherStock && filters.storeId === ALL_STORES_VALUE;
 
-  const query = useMemo<InventorySummaryQuery>(() => ({
-    ...appliedTextFilters,
-    estilo: filters.estilo,
-    size: filters.size,
-    category: filters.category,
-    groupBy: filters.groupBy,
-    stockFilter: filters.stockFilter,
-    storeId: otherStock ? filters.storeId || storeStatus.storeId : storeStatus.storeId,
-  }), [
+  const latestQuery = useMemo<InventorySummaryQuery>(() => {
+    const next: InventorySummaryQuery = {
+      ...filters,
+      storeId: isAllStores
+        ? ALL_STORES_VALUE
+        : otherStock
+          ? filters.storeId || storeStatus.storeId
+          : storeStatus.storeId,
+    };
+    if (isAllStores) {
+      next.allStores = true;
+    } else {
+      delete next.allStores;
+    }
+    if (!next.originFilter) {
+      delete next.originFilter;
+    }
+    return next;
+  }, [filters, isAllStores, otherStock, storeStatus.storeId]);
+
+  const query = useMemo<InventorySummaryQuery>(() => {
+    const next: InventorySummaryQuery = {
+      ...appliedTextFilters,
+      estilo: filters.estilo,
+      size: filters.size,
+      category: filters.category,
+      groupBy: filters.groupBy,
+      stockFilter: filters.stockFilter,
+      storeId: isAllStores
+        ? ALL_STORES_VALUE
+        : otherStock
+          ? filters.storeId || storeStatus.storeId
+          : storeStatus.storeId,
+    };
+    if (isAllStores) next.allStores = true;
+    if (filters.originFilter) next.originFilter = filters.originFilter;
+    return next;
+  }, [
     appliedTextFilters,
     filters.estilo,
     filters.size,
@@ -180,6 +266,8 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
     filters.groupBy,
     filters.stockFilter,
     filters.storeId,
+    filters.originFilter,
+    isAllStores,
     otherStock,
     storeStatus.storeId,
   ]);
@@ -275,6 +363,13 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
     );
   }
 
+  const branchColumns = useMemo(
+    () => resolveBranchColumns(report?.rows ?? [], isAllStores),
+    [report, isAllStores],
+  );
+  const showBranchColumns = branchColumns.length > 0;
+  const totalColSpan = TOTALS.length + 1 + (showBranchColumns ? branchColumns.length : 0);
+
   if (!allowed) return null;
   return (
     <section className="panel inventory-summary" aria-label="Conteo / Resumen">
@@ -282,6 +377,7 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
         <h2>Conteo / Resumen</h2>
         <div className="row">
           <button type="button" className="btn" onClick={() => { flushTextFilters(filtersRef.current); setRefresh((n) => n + 1); }} disabled={loading}>Actualizar</button>
+          <button type="button" className="btn" onClick={() => window.print()} disabled={loading || !report}>Imprimir</button>
           <button type="button" className="btn btn-primary" onClick={() => void exportCsv()} disabled={loading || !report || exporting}>
             {exporting ? 'Exportando...' : 'Exportar CSV'}
           </button>
@@ -291,6 +387,7 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
         {otherStock && (
           <label className="field">Sucursal
             <select value={query.storeId} onChange={(event) => updateFilter('storeId', event.target.value)}>
+              <option value={ALL_STORES_VALUE}>Todas (C / B / G)</option>
               {!stores.some((store) => store.id === storeStatus.storeId) && <option value={storeStatus.storeId}>{storeStatus.storeName}</option>}
               {stores.map((store) => <option key={store.id} value={store.id}>{store.name}</option>)}
             </select>
@@ -333,6 +430,26 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
             <option value="in_stock">Con existencia</option>
             <option value="zero_stock">Sin existencia</option>
             <option value="low_stock">Existencia baja</option>
+            <option value="with_layaways">Con apartados</option>
+            <option value="no_sales_60d">Sin venta 60+ días</option>
+          </select>
+        </label>
+        <label className="field" htmlFor="inventory-summary-filter-origin">Origen
+          <select
+            id="inventory-summary-filter-origin"
+            aria-label="Origen"
+            value={filters.originFilter ?? ''}
+            onChange={(event) =>
+              updateFilter(
+                'originFilter',
+                event.target.value ? (event.target.value as OriginType) : undefined,
+              )
+            }
+          >
+            <option value="">Todos</option>
+            <option value="manufactured">{ORIGIN_LABELS.manufactured}</option>
+            <option value="resale">{ORIGIN_LABELS.resale}</option>
+            <option value="service">{ORIGIN_LABELS.service}</option>
           </select>
         </label>
       </div>
@@ -352,32 +469,112 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
           </div>
           <div className="pos-table-wrap">
             <table className="pos-table">
-              <thead><tr>{sortHeader('label', GROUPINGS.find((group) => group.value === report.groupBy)?.label ?? 'Grupo')}{TOTALS.map(({ key, label }) => sortHeader(key, label))}</tr></thead>
+              <thead>
+                <tr>
+                  {sortHeader('label', GROUPINGS.find((group) => group.value === report.groupBy)?.label ?? 'Grupo')}
+                  {TOTALS.filter(({ key }) => !showBranchColumns || key !== 'availableQty').map(({ key, label }) => sortHeader(key, label))}
+                  {showBranchColumns && branchColumns.map((col) => (
+                    <th key={col.storeId} className="num">{col.storeName}</th>
+                  ))}
+                  {showBranchColumns && sortHeader('availableQty', 'Total')}
+                </tr>
+              </thead>
               <tbody>
-                {rows.map((row) => (
-                  <React.Fragment key={`${row.label}-${row.items[0]?.productId ?? ''}`}>
-                    <tr>
-                      <td><button type="button" className="btn inventory-drill-btn" aria-expanded={expanded === row} onClick={() => setExpanded(expanded === row ? null : row)}>{row.label}</button></td>
-                      {TOTALS.map(({ key }) => <td className="num" key={key}>{row.totals[key]}</td>)}
-                    </tr>
-                    {expanded === row && (
-                      <tr><td colSpan={TOTALS.length + 1}>
-                        <div className="pos-table-wrap inventory-summary-detail">
-                          <table className="pos-table" aria-label={`Detalle SKU: ${row.label}`}>
-                            <thead><tr><th>SKU / Código</th><th>Prenda / Estilo</th><th>Categoría</th><th>Color / Color tela</th><th>Talla</th><th className="num">Existencia física</th><th className="num">En apartados</th><th className="num">Reservados sin descontar</th><th className="num">Disponible para venta</th><th className="num">Mínimo</th></tr></thead>
-                            <tbody>{row.items.map((item) => (
-                              <tr key={`${item.storeId}-${item.productId}`}>
-                                <td>{item.sku}<br />{item.barcode}</td><td>{item.name}<br />{item.estilo}</td><td>{item.category}</td><td>{item.color}<br />{item.colorTela}</td><td>{item.size}</td>
-                                <td className="num">{item.stockQty}</td><td className="num">{item.apartadosQty}</td><td className="num">{item.reservedUnDeductedQty}</td><td className="num">{item.availableQty}</td><td className="num">{item.minStock}</td>
-                              </tr>
-                            ))}</tbody>
-                          </table>
-                        </div>
-                      </td></tr>
-                    )}
-                  </React.Fragment>
-                ))}
-                {rows.length === 0 && <tr><td colSpan={TOTALS.length + 1}>No hay prendas para los filtros seleccionados.</td></tr>}
+                {rows.map((row) => {
+                  const rowHasGap = Boolean(row.hasTransferGap) || row.items.some((i) => i.hasTransferGap);
+                  return (
+                    <React.Fragment key={`${row.label}-${row.items[0]?.productId ?? ''}`}>
+                      <tr className={rowHasGap ? 'inventory-row-transfer-gap' : undefined}>
+                        <td>
+                          <button type="button" className="btn inventory-drill-btn" aria-expanded={expanded === row} onClick={() => setExpanded(expanded === row ? null : row)}>{row.label}</button>
+                          {rowHasGap && (
+                            <span className="badge-transfer-gap" style={{ marginLeft: 8, fontSize: '0.78em', fontWeight: 600 }}>
+                              Brecha traspaso
+                            </span>
+                          )}
+                        </td>
+                        {TOTALS.filter(({ key }) => !showBranchColumns || key !== 'availableQty').map(({ key }) => (
+                          <td className="num" key={key}>{row.totals[key]}</td>
+                        ))}
+                        {showBranchColumns && branchColumns.map((col) => {
+                          const cell = findBranchCell(row.branchStocks, col);
+                          return (
+                            <td
+                              key={col.storeId}
+                              className="num"
+                              title={cell ? `Física: ${cell.stockQty} · Apartados: ${cell.apartadosQty}` : undefined}
+                            >
+                              {cell ? cell.availableQty : 0}
+                            </td>
+                          );
+                        })}
+                        {showBranchColumns && <td className="num">{row.totals.availableQty}</td>}
+                      </tr>
+                      {expanded === row && (
+                        <tr><td colSpan={totalColSpan}>
+                          <div className="pos-table-wrap inventory-summary-detail">
+                            <table className="pos-table" aria-label={`Detalle SKU: ${row.label}`}>
+                              <thead>
+                                <tr>
+                                  <th>SKU / Código</th>
+                                  <th>Prenda / Estilo</th>
+                                  <th>Categoría</th>
+                                  <th>Color / Color tela</th>
+                                  <th>Talla</th>
+                                  <th className="num">Existencia física</th>
+                                  <th className="num">En apartados</th>
+                                  <th className="num">Reservados sin descontar</th>
+                                  {showBranchColumns && branchColumns.map((col) => (
+                                    <th key={col.storeId} className="num">{col.storeName}</th>
+                                  ))}
+                                  <th className="num">{showBranchColumns ? 'Total' : 'Disponible para venta'}</th>
+                                  <th className="num">Mínimo</th>
+                                </tr>
+                              </thead>
+                              <tbody>{row.items.map((item) => (
+                                <tr key={`${item.storeId}-${item.productId}`} className={item.hasTransferGap ? 'inventory-row-transfer-gap' : undefined}>
+                                  <td>
+                                    {item.sku}<br />{item.barcode}
+                                    {item.hasTransferGap && (
+                                      <>
+                                        <br />
+                                        <span className="badge-transfer-gap" style={{ fontSize: '0.78em', fontWeight: 600 }}>
+                                          Brecha traspaso
+                                        </span>
+                                      </>
+                                    )}
+                                  </td>
+                                  <td>{item.name}<br />{item.estilo}</td>
+                                  <td>{item.category}</td>
+                                  <td>{item.color}<br />{item.colorTela}</td>
+                                  <td>{item.size}</td>
+                                  <td className="num">{item.stockQty}</td>
+                                  <td className="num">{item.apartadosQty}</td>
+                                  <td className="num">{item.reservedUnDeductedQty}</td>
+                                  {showBranchColumns && branchColumns.map((col) => {
+                                    const cell = findBranchCell(item.branchStocks, col);
+                                    return (
+                                      <td
+                                        key={col.storeId}
+                                        className="num"
+                                        title={cell ? `Física: ${cell.stockQty} · Apartados: ${cell.apartadosQty}` : undefined}
+                                      >
+                                        {cell ? cell.availableQty : 0}
+                                      </td>
+                                    );
+                                  })}
+                                  <td className="num">{item.availableQty}</td>
+                                  <td className="num">{item.minStock}</td>
+                                </tr>
+                              ))}</tbody>
+                            </table>
+                          </div>
+                        </td></tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+                {rows.length === 0 && <tr><td colSpan={totalColSpan}>No hay prendas para los filtros seleccionados.</td></tr>}
               </tbody>
             </table>
           </div>

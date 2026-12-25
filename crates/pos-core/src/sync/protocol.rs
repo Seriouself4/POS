@@ -1,12 +1,16 @@
 //! Multi-store synchronization event protocol and HTTP push/pull DTOs.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::catalog_normalize::OriginType;
 use crate::domain::exchange::ExchangeSettlementType;
 use crate::domain::inventory::StoreRole;
 use crate::money::Money;
+use crate::reports::StoreFreshnessDto;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncEnvelope {
@@ -83,6 +87,8 @@ pub struct ProductUpsertPayload {
     pub price_updated_at: DateTime<Utc>,
     pub price_updated_by_store_id: Uuid,
     pub is_active: bool,
+    #[serde(default)]
+    pub origin_type: Option<OriginType>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +109,8 @@ pub struct DepartmentUpsertPayload {
     pub name: String,
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub origin_type: Option<OriginType>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,6 +380,119 @@ pub struct PullEventsResponse {
     pub events: Vec<ServerSyncEvent>,
     pub latest_seq: i64,
     pub has_more: bool,
+    #[serde(default)]
+    pub archive_revisions: BTreeMap<Uuid, i64>,
+    #[serde(default)]
+    pub store_freshness: Vec<StoreFreshnessDto>,
+}
+
+// --- Multi-store archive catch-up DTOs ---
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveCatchupQuery {
+    pub store_id: Uuid,
+    #[serde(default)]
+    pub since_revision: i64,
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub cursor_sold_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub cursor_ticket_id: Option<Uuid>,
+    #[serde(default)]
+    pub include_snapshot: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveTicketItemDto {
+    pub product_id: Uuid,
+    pub barcode_snapshot: String,
+    pub product_name_snapshot: String,
+    pub quantity: i64,
+    pub unit_price_cents: Money,
+    pub discount_cents: Money,
+    pub line_total_cents: Money,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveMixedPaymentDto {
+    pub payment_method: String,
+    pub amount_cents: Money,
+    pub tendered_cents: Money,
+    pub change_cents: Money,
+    pub reference: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveTicketDto {
+    pub ticket_id: Uuid,
+    pub store_id: Uuid,
+    pub ticket_number: String,
+    pub subtotal_cents: Money,
+    pub discount_cents: Money,
+    pub total_cents: Money,
+    pub sold_at: DateTime<Utc>,
+    pub is_readonly_archive: bool,
+    pub items: Vec<ArchiveTicketItemDto>,
+    pub payments: Vec<ArchiveMixedPaymentDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveInventoryRowDto {
+    pub store_id: Uuid,
+    pub product_id: Uuid,
+    pub stock_qty: i64,
+    pub reserved_qty: i64,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveLayawayItemDto {
+    pub product_id: Uuid,
+    pub barcode_snapshot: String,
+    pub product_name_snapshot: String,
+    pub quantity: i64,
+    pub unit_price_cents: Money,
+    pub line_total_cents: Money,
+    #[serde(default)]
+    pub size_snapshot: Option<String>,
+    #[serde(default)]
+    pub color_snapshot: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveLayawayDto {
+    pub layaway_id: Uuid,
+    pub store_id: Uuid,
+    pub client_id: Uuid,
+    pub client_name_snapshot: String,
+    pub client_phone: Option<String>,
+    pub ticket_number: Option<String>,
+    pub status: String,
+    pub total_cents: Money,
+    pub paid_cents: Money,
+    pub remaining_cents: Money,
+    pub stock_already_deducted: bool,
+    pub opened_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub items: Vec<ArchiveLayawayItemDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchiveCatchupResponse {
+    pub store_id: Uuid,
+    pub revision: i64,
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor_sold_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub next_cursor_ticket_id: Option<Uuid>,
+    #[serde(default)]
+    pub tickets: Vec<ArchiveTicketDto>,
+    #[serde(default)]
+    pub inventory: Vec<ArchiveInventoryRowDto>,
+    #[serde(default)]
+    pub layaways: Vec<ArchiveLayawayDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -606,5 +727,124 @@ mod tests {
         let rt: SyncEvent =
             serde_json::from_str(&serde_json::to_string(&float_event).unwrap()).unwrap();
         assert_eq!(rt, float_event);
+    }
+
+    #[test]
+    fn legacy_pull_product_dept_deserialize_and_archive_catchup_roundtrip() {
+        let id = Uuid::nil();
+        let ts = "2026-01-01T12:00:00Z";
+
+        let prod_json = serde_json::json!({
+            "product_id": id,
+            "barcode": "7500001",
+            "sku": "SKU-1",
+            "name": "Jeans",
+            "department_id": null,
+            "department_name": "Caballero > Vaquero",
+            "group_id": null,
+            "size": "32",
+            "color": "Bleach",
+            "cost_cents": 10000,
+            "price_cents": 20000,
+            "wholesale_cents": 18000,
+            "wholesale_min_qty": 3,
+            "tracks_inventory": true,
+            "min_stock": 1,
+            "price_updated_at": ts,
+            "price_updated_by_store_id": id,
+            "is_active": true
+        });
+        let prod: ProductUpsertPayload = serde_json::from_value(prod_json).unwrap();
+        assert_eq!(prod.origin_type, None);
+
+        let dept_json = serde_json::json!({
+            "department_id": id,
+            "name": "Servicios > Bastillas",
+            "updated_at": ts,
+            "deleted_at": null
+        });
+        let dept: DepartmentUpsertPayload = serde_json::from_value(dept_json).unwrap();
+        assert_eq!(dept.origin_type, None);
+
+        let pull_json = serde_json::json!({
+            "events": [],
+            "latest_seq": 42,
+            "has_more": false
+        });
+        let pull: PullEventsResponse = serde_json::from_value(pull_json).unwrap();
+        assert!(pull.archive_revisions.is_empty());
+        assert!(pull.store_freshness.is_empty());
+
+        let now = Utc::now();
+        let store_id = Uuid::new_v4();
+        let product_id = Uuid::new_v4();
+        let catchup = ArchiveCatchupResponse {
+            store_id,
+            revision: 7,
+            has_more: false,
+            next_cursor_sold_at: None,
+            next_cursor_ticket_id: None,
+            tickets: vec![ArchiveTicketDto {
+                ticket_id: Uuid::new_v4(),
+                store_id,
+                ticket_number: "A-100".into(),
+                subtotal_cents: Money(20_000),
+                discount_cents: Money(0),
+                total_cents: Money(20_000),
+                sold_at: now,
+                is_readonly_archive: true,
+                items: vec![ArchiveTicketItemDto {
+                    product_id,
+                    barcode_snapshot: "7500001".into(),
+                    product_name_snapshot: "Vaquero 32".into(),
+                    quantity: 1,
+                    unit_price_cents: Money(20_000),
+                    discount_cents: Money(0),
+                    line_total_cents: Money(20_000),
+                }],
+                payments: vec![ArchiveMixedPaymentDto {
+                    payment_method: "cash".into(),
+                    amount_cents: Money(20_000),
+                    tendered_cents: Money(20_000),
+                    change_cents: Money(0),
+                    reference: None,
+                }],
+            }],
+            inventory: vec![ArchiveInventoryRowDto {
+                store_id,
+                product_id,
+                stock_qty: 5,
+                reserved_qty: 1,
+                updated_at: now,
+            }],
+            layaways: vec![ArchiveLayawayDto {
+                layaway_id: Uuid::new_v4(),
+                store_id,
+                client_id: Uuid::new_v4(),
+                client_name_snapshot: "Maria".into(),
+                client_phone: Some("555".into()),
+                ticket_number: Some("AP-9".into()),
+                status: "open".into(),
+                total_cents: Money(30_000),
+                paid_cents: Money(10_000),
+                remaining_cents: Money(20_000),
+                stock_already_deducted: true,
+                opened_at: now,
+                updated_at: now,
+                items: vec![ArchiveLayawayItemDto {
+                    product_id,
+                    barcode_snapshot: "7500001".into(),
+                    product_name_snapshot: "Vaquero 32".into(),
+                    quantity: 1,
+                    unit_price_cents: Money(30_000),
+                    line_total_cents: Money(30_000),
+                    size_snapshot: Some("32".into()),
+                    color_snapshot: Some("Bleach".into()),
+                }],
+            }],
+        };
+        let rt: ArchiveCatchupResponse =
+            serde_json::from_str(&serde_json::to_string(&catchup).unwrap()).unwrap();
+        assert_eq!(rt, catchup);
     }
 }

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::Utc;
+use pos_core::catalog_normalize::OriginType;
 use pos_core::epl::barcode::{
     classify_symbology, generate_next_upce, normalize_barcode_key, LabelSymbology,
 };
@@ -114,7 +115,8 @@ const PRODUCT_STOCK_SELECT: &str = "SELECT
           AND l.stock_already_deducted = 0
     ), 0) AS reserved_un_deducted_qty,
     CASE WHEN si.quantity IS NOT NULL THEN 1 ELSE 0 END AS stock_known,
-    p.label_text
+    p.label_text,
+    p.origin_type
  FROM products p
  LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
  LEFT JOIN store_inventory si ON si.product_id = p.id AND si.store_id = ?1";
@@ -175,6 +177,9 @@ fn map_product_stock_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProductStock
         available_qty,
         stock_known: stock_known_int != 0,
         label_text: r.get(14)?,
+        origin_type: r
+            .get::<_, Option<String>>(15)?
+            .and_then(|s| OriginType::parse(&s)),
     })
 }
 
@@ -243,6 +248,7 @@ pub(crate) struct CachedProduct {
     pub cost_cents: i64,
     pub active: bool,
     pub label_text: Option<String>,
+    pub origin_type: Option<OriginType>,
     pub doc: SearchDoc,
 }
 
@@ -307,7 +313,8 @@ impl CatalogSearchCache {
                     p.price_cents,
                     p.cost_cents,
                     p.is_active,
-                    p.label_text
+                    p.label_text,
+                    p.origin_type
                  FROM products p
                  LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
                  ORDER BY p.name ASC, p.id ASC",
@@ -326,6 +333,9 @@ impl CatalogSearchCache {
                 let cost_cents: i64 = r.get(8)?;
                 let active_int: i64 = r.get(9)?;
                 let label_text: Option<String> = r.get(10)?;
+                let origin_type: Option<OriginType> = r
+                    .get::<_, Option<String>>(11)?
+                    .and_then(|s| OriginType::parse(&s));
                 Ok((
                     id,
                     sku,
@@ -338,6 +348,7 @@ impl CatalogSearchCache {
                     cost_cents,
                     active_int != 0,
                     label_text,
+                    origin_type,
                 ))
             })
             .map_err(|e| e.to_string())?;
@@ -345,7 +356,7 @@ impl CatalogSearchCache {
         let mut entries = Vec::new();
         let mut active_indices = Vec::new();
         for row in rows {
-            let (id, sku, barcode, name, category, size, color, price_cents, cost_cents, active, label_text) =
+            let (id, sku, barcode, name, category, size, color, price_cents, cost_cents, active, label_text, origin_type) =
                 row.map_err(|e| e.to_string())?;
             let aliases = aliases_by_product.remove(&id).unwrap_or_default();
             let doc = SearchDoc::new(&barcode, &sku, &name, &category, &size, &color, aliases);
@@ -365,6 +376,7 @@ impl CatalogSearchCache {
                 cost_cents,
                 active,
                 label_text,
+                origin_type,
                 doc,
             });
         }
@@ -493,6 +505,7 @@ fn dto_from_cached(
         available_qty,
         stock_known,
         label_text: entry.label_text.clone(),
+        origin_type: entry.origin_type,
     }
 }
 
@@ -1165,6 +1178,7 @@ struct ExistingProductRow {
     price_cents: i64,
     cost_cents: i64,
     active: bool,
+    origin_type: Option<OriginType>,
     price_updated_at: String,
     price_updated_by_store_id: String,
 }
@@ -1187,7 +1201,8 @@ fn find_existing_product(
         p.is_active,
         COALESCE(p.price_updated_at, ''),
         COALESCE(p.price_updated_by_store_id, ''),
-        p.label_text
+        p.label_text,
+        p.origin_type
      FROM products p
      LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL";
 
@@ -1205,6 +1220,9 @@ fn find_existing_product(
             price_cents: r.get(7)?,
             cost_cents: r.get(8)?,
             active: active_int != 0,
+            origin_type: r
+                .get::<_, Option<String>>(13)?
+                .and_then(|s| OriginType::parse(&s)),
             price_updated_at: r.get(10)?,
             price_updated_by_store_id: r.get(11)?,
         })
@@ -1260,6 +1278,7 @@ struct NormalizedProductInput {
     price_cents: i64,
     cost_cents: i64,
     active: bool,
+    origin_type: Option<OriginType>,
 }
 
 fn normalize_product_input(input: ProductUpsertInput) -> Result<NormalizedProductInput, String> {
@@ -1307,6 +1326,7 @@ fn normalize_product_input(input: ProductUpsertInput) -> Result<NormalizedProduc
         price_cents,
         cost_cents,
         active: input.active,
+        origin_type: input.origin_type,
     })
 }
 
@@ -1333,7 +1353,8 @@ fn classify_upsert(
         || existing.size.trim() != norm.size
         || existing.color.trim() != norm.color
         || existing.cost_cents != norm.cost_cents
-        || existing.active != norm.active;
+        || existing.active != norm.active
+        || existing.origin_type != norm.origin_type;
     let price_changed = existing.price_cents != norm.price_cents;
     match (metadata_changed, price_changed) {
         (false, false) => UpsertKind::NoChange,
@@ -1443,13 +1464,14 @@ fn upsert_product_with_account(
 
     let dept_id = ensure_default_department(&tx, &norm.category)?;
     let is_active_int: i64 = if norm.active { 1 } else { 0 };
+    let origin_type_str = norm.origin_type.map(|o| o.as_str());
     tx.execute(
         "INSERT INTO products (
             id, department_id, sku, barcode, name, label_text, size, color,
             price_cents, cost_cents, price_updated_at, price_updated_by_store_id,
-            is_active, created_at, updated_at
+            is_active, origin_type, created_at, updated_at
          )
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
          ON CONFLICT(id) DO UPDATE SET
            department_id = excluded.department_id,
            sku = excluded.sku,
@@ -1463,6 +1485,7 @@ fn upsert_product_with_account(
            price_updated_at = excluded.price_updated_at,
            price_updated_by_store_id = excluded.price_updated_by_store_id,
            is_active = excluded.is_active,
+           origin_type = excluded.origin_type,
            updated_at = excluded.updated_at",
         params![
             product_id,
@@ -1478,6 +1501,7 @@ fn upsert_product_with_account(
             price_updated_at,
             price_updated_by_store_id,
             is_active_int,
+            origin_type_str,
             now
         ],
     )
@@ -1512,6 +1536,7 @@ fn upsert_product_with_account(
         "priceUpdatedAt": price_updated_at,
         "priceUpdatedByStoreId": price_updated_by_store_id,
         "active": norm.active,
+        "originType": norm.origin_type,
     });
     enqueue_outbox(&tx, &store_id, "product", &product_id, "upsert", &payload)?;
     tx.commit().map_err(|e| e.to_string())?;
@@ -1973,6 +1998,7 @@ mod tests {
                 cost_cents: 5_000,
                 active: true,
                 label_text: None,
+                origin_type: None,
             },
         )
         .expect("upsert_product_headless")

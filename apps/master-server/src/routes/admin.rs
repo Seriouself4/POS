@@ -456,70 +456,105 @@ pub async fn get_inventory_summary(
     State(state): State<AppState>,
     Query(query): Query<pos_core::inventory_report::InventorySummaryQuery>,
 ) -> Result<Json<pos_core::inventory_report::InventorySummaryResponse>, AdminError> {
+    use pos_core::catalog_normalize::OriginType;
     use pos_core::inventory_report::{aggregate_inventory, InventoryItem};
-    let own = admin
-        .store
-        .as_ref()
-        .ok_or(AdminError {
-            status: StatusCode::FORBIDDEN,
-            message: "Sesión requerida".into(),
-        })?
-        .store_id;
-    let target = query
-        .store_id
-        .as_deref()
-        .map(str::parse::<Uuid>)
-        .transpose()
-        .map_err(|e| AdminError {
-            status: StatusCode::BAD_REQUEST,
-            message: e.to_string(),
-        })?
-        .unwrap_or(own);
-    restrict_stock(&admin, target)?;
-    let grant = if target == own {
-        "stock_local"
+    let is_all_stores = query.all_stores || query.store_id.as_deref() == Some("__all__");
+    let target_opt: Option<Uuid> = if is_all_stores {
+        if !admin.account.as_ref().is_some_and(|a| a.allows("stock_other")) {
+            return Err(AdminError {
+                status: StatusCode::FORBIDDEN,
+                message: "Sin acceso al inventario".into(),
+            });
+        }
+        None
     } else {
-        "stock_other"
+        let own = admin
+            .store
+            .as_ref()
+            .ok_or(AdminError {
+                status: StatusCode::FORBIDDEN,
+                message: "Sesión requerida".into(),
+            })?
+            .store_id;
+        let target = query
+            .store_id
+            .as_deref()
+            .map(str::parse::<Uuid>)
+            .transpose()
+            .map_err(|e| AdminError {
+                status: StatusCode::BAD_REQUEST,
+                message: e.to_string(),
+            })?
+            .unwrap_or(own);
+        restrict_stock(&admin, target)?;
+        let grant = if target == own {
+            "stock_local"
+        } else {
+            "stock_other"
+        };
+        if !admin.account.as_ref().is_some_and(|a| a.allows(grant)) {
+            return Err(AdminError {
+                status: StatusCode::FORBIDDEN,
+                message: "Sin acceso al inventario".into(),
+            });
+        }
+        Some(target)
     };
-    if !admin.account.as_ref().is_some_and(|a| a.allows(grant)) {
-        return Err(AdminError {
-            status: StatusCode::FORBIDDEN,
-            message: "Sin acceso al inventario".into(),
-        });
-    }
     let db_error = |e: sqlx::Error| AdminError {
         status: StatusCode::INTERNAL_SERVER_ERROR,
         message: e.to_string(),
     };
-    let store_name: String = sqlx::query_scalar("SELECT name FROM stores WHERE id=$1")
-        .bind(target)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(db_error)?
-        .ok_or(AdminError {
-            status: StatusCode::NOT_FOUND,
-            message: "Sucursal no encontrada".into(),
-        })?;
+    let store_name: String = match target_opt {
+        None => "Todas las sucursales".into(),
+        Some(target) => sqlx::query_scalar("SELECT name FROM stores WHERE id=$1")
+            .bind(target)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_error)?
+            .ok_or(AdminError {
+                status: StatusCode::NOT_FOUND,
+                message: "Sucursal no encontrada".into(),
+            })?,
+    };
     let rows = sqlx::query(
         "SELECT p.id,p.sku,p.barcode,p.name,COALESCE(pg.name,'') estilo,COALESCE(d.name,'General') category,
-                COALESCE(p.color,'') color,COALESCE(p.size,'') size,COALESCE(si.quantity,0) stock_qty,
+                COALESCE(p.color,'') color,COALESCE(p.size,'') size,
+                COALESCE(p.origin_type,d.origin_type,'manufactured') origin_type,
+                s.id store_id,s.code store_code,s.name store_name,
+                COALESCE(si.quantity,0) stock_qty,
                 COALESCE(holds.apartados,0)::bigint apartados_qty,COALESCE(holds.reserved,0)::bigint reserved_qty,
-                COALESCE(si.min_stock,p.min_stock)::bigint min_stock
+                COALESCE(si.min_stock,p.min_stock)::bigint min_stock,
+                last_sale.last_sold_at
          FROM products p
+         CROSS JOIN stores s
          LEFT JOIN product_groups pg ON pg.id=p.group_id
          LEFT JOIN departments d ON d.id=p.department_id AND d.deleted_at IS NULL
-         LEFT JOIN store_inventory si ON si.product_id=p.id AND si.store_id=$1
+         LEFT JOIN store_inventory si ON si.product_id=p.id AND si.store_id=s.id
          LEFT JOIN (
-             SELECT li.product_id,SUM(li.quantity) apartados,
+             SELECT li.product_id,l.store_id,SUM(li.quantity) apartados,
                     SUM(CASE WHEN NOT l.stock_already_deducted THEN li.quantity ELSE 0 END) reserved
              FROM layaway_items li JOIN layaways l ON l.id=li.layaway_id
-             WHERE l.status='open' AND l.store_id=$1 GROUP BY li.product_id
-         ) holds ON holds.product_id=p.id
-         WHERE p.is_active"
-    ).bind(target).fetch_all(&state.pool).await.map_err(db_error)?;
+             WHERE l.status='open' AND ($1::UUID IS NULL OR l.store_id=$1)
+             GROUP BY li.product_id,l.store_id
+         ) holds ON holds.product_id=p.id AND holds.store_id=s.id
+         LEFT JOIN (
+             SELECT sti.product_id,MAX(st.sold_at) last_sold_at
+             FROM sales_ticket_items sti JOIN sales_tickets st ON st.id=sti.ticket_id
+             WHERE st.status='completed' AND ($1::UUID IS NULL OR st.store_id=$1)
+             GROUP BY sti.product_id
+         ) last_sale ON last_sale.product_id=p.id
+         WHERE p.is_active AND (($1::UUID IS NULL AND s.is_active) OR s.id=$1)",
+    )
+    .bind(target_opt)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_error)?;
+    let now = chrono::Utc::now();
     let items = rows
         .iter()
         .map(|r| {
+            let origin_raw: Option<String> = r.try_get("origin_type")?;
+            let last_sold_dt: Option<chrono::DateTime<chrono::Utc>> = r.try_get("last_sold_at")?;
             Ok(InventoryItem {
                 product_id: r.try_get::<Uuid, _>("id")?.to_string(),
                 sku: r.try_get("sku")?,
@@ -529,21 +564,32 @@ pub async fn get_inventory_summary(
                 category: r.try_get("category")?,
                 color: r.try_get("color")?,
                 size: r.try_get("size")?,
+                origin_type: origin_raw
+                    .as_deref()
+                    .and_then(OriginType::parse)
+                    .unwrap_or_default(),
                 stock_qty: r.try_get("stock_qty")?,
                 apartados_qty: r.try_get("apartados_qty")?,
                 reserved_un_deducted_qty: r.try_get("reserved_qty")?,
                 min_stock: r.try_get("min_stock")?,
-                store_id: target.to_string(),
-                store_name: store_name.clone(),
+                store_id: r.try_get::<Uuid, _>("store_id")?.to_string(),
+                store_code: r.try_get("store_code")?,
+                store_name: r.try_get("store_name")?,
+                last_sold_at: last_sold_dt.map(|t| t.to_rfc3339()),
+                days_since_last_sale: last_sold_dt.map(|t| (now - t).num_days().max(0)),
                 ..Default::default()
             })
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()
         .map_err(db_error)?;
+    let response_store_id = match target_opt {
+        None => "__all__".into(),
+        Some(target) => target.to_string(),
+    };
     Ok(Json(aggregate_inventory(
         items,
         &query,
-        target.to_string(),
+        response_store_id,
         store_name,
         false,
     )))

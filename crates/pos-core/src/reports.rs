@@ -1,13 +1,15 @@
 //! Shared sales reporting, restock queue DTOs, legacy size normalization, and CSV export.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Datelike, FixedOffset, SecondsFormat, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, SecondsFormat, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::catalog_normalize::OriginType;
+use crate::fabric_color::extract_wash_group;
 use crate::Money;
 
 /// Supported aggregation levels for Master sales reports.
@@ -19,6 +21,7 @@ pub enum SalesGroupBy {
     ProductColorSize,
     SkuDetail,
     BySale,
+    Programacion,
 }
 
 /// Normalized net-sales line item before report aggregation.
@@ -41,6 +44,8 @@ pub struct RawSaleLine {
     pub size: Option<String>,
     pub qty: i64,
     pub revenue_cents: i64,
+    #[serde(default)]
+    pub origin_type: OriginType,
 }
 
 /// Aggregated row in a Master sales report.
@@ -57,10 +62,184 @@ pub struct SalesReportRowDto {
     pub sku: Option<String>,
     pub net_qty: i64,
     pub net_revenue_cents: i64,
+    #[serde(default)]
+    pub origin_type: OriginType,
+}
+
+/// Per-store sync freshness indicator surfaced in reports and sync responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreFreshnessDto {
+    pub store_id: String,
+    pub store_code: String,
+    pub store_name: String,
+    pub last_sync_at: Option<String>,
+    pub is_stale: bool,
+}
+
+/// Per-branch revenue and piece count for a period or week bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchPeriodMetricDto {
+    pub store_id: String,
+    pub store_code: String,
+    pub store_name: String,
+    pub revenue_cents: i64,
+    pub qty: i64,
+}
+
+/// Fixed calendar-day week bucket (1–7, 8–14, 15–21, 22–28, optional 29/29–30/29–31).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FixedWeekBucketDto {
+    pub bucket_index: u8,
+    pub label: String,
+    pub start_day: u32,
+    pub end_day: u32,
+    pub current_revenue_cents: i64,
+    pub current_qty: i64,
+    pub prior_year_revenue_cents: i64,
+    pub prior_year_qty: i64,
+    pub yoy_delta_cents: i64,
+    pub yoy_pct: Option<f64>,
+    pub by_branch: Vec<BranchPeriodMetricDto>,
+}
+
+/// Revenue and unit separation across workshop manufactured, Bastillas services, and resale.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OriginBreakdownDto {
+    pub propio_taller_revenue_cents: i64,
+    pub manufactured_revenue_cents: i64,
+    pub manufactured_qty: i64,
+    pub service_bastillas_revenue_cents: i64,
+    pub service_bastillas_qty: i64,
+    pub resale_revenue_cents: i64,
+    pub resale_qty: i64,
+}
+
+/// Branch-level YTD progress against prior full year and open layaways.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchYtdProgressDto {
+    pub store_id: String,
+    pub store_code: String,
+    pub store_name: String,
+    pub ytd_revenue_cents: i64,
+    pub ytd_qty: i64,
+    pub prior_year_full_revenue_cents: i64,
+    pub prior_year_ytd_revenue_cents: i64,
+    pub annual_progress_pct: Option<f64>,
+    pub branch_share_pct: f64,
+    pub open_layaways_cents: i64,
+}
+
+/// Owner executive summary metrics for sales reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutiveSummaryDto {
+    pub prior_year_period_revenue_cents: i64,
+    pub prior_year_period_qty: i64,
+    pub yoy_revenue_delta_cents: i64,
+    pub yoy_revenue_pct: Option<f64>,
+    pub yoy_qty_delta: i64,
+    pub yoy_qty_pct: Option<f64>,
+    pub ytd_revenue_cents: i64,
+    pub ytd_qty: i64,
+    pub prior_year_full_revenue_cents: i64,
+    pub ytd_annual_progress_pct: Option<f64>,
+    pub remaining_to_match_prior_cents: i64,
+    pub remaining_days_in_period: u32,
+    pub daily_pace_needed_cents: i64,
+    pub pace_baseline_label: String,
+    pub avg_ticket_cents: i64,
+    pub pieces_per_ticket: f64,
+    pub open_layaways_total_cents: i64,
+    pub branches: Vec<BranchYtdProgressDto>,
+    pub origin_breakdown: OriginBreakdownDto,
+    pub weekly_buckets: Vec<FixedWeekBucketDto>,
+}
+
+/// Compact per-branch available stock entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchStockMiniDto {
+    pub store_id: String,
+    pub store_code: String,
+    pub store_name: String,
+    pub available_qty: i64,
+}
+
+/// Branch share of sold quantity and revenue for a Programación row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchShareDto {
+    pub store_id: String,
+    pub store_code: String,
+    pub store_name: String,
+    pub qty: i64,
+    pub revenue_cents: i64,
+    pub share_pct: f64,
+}
+
+/// Size curve point joining sold qty with available stock across branches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SizeCurvePointDto {
+    pub size: String,
+    pub sold_qty: i64,
+    pub available_stock_total: i64,
+    pub by_branch_stock: Vec<BranchStockMiniDto>,
+}
+
+/// Production planning ("Programación") matrix row for manufactured garments only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramacionRowDto {
+    pub group_key: String,
+    pub line_label: String,
+    pub wash_label: String,
+    pub sold_qty: i64,
+    pub sold_revenue_cents: i64,
+    pub branch_shares: Vec<BranchShareDto>,
+    pub available_stock_3_stores: i64,
+    pub by_branch_stock: Vec<BranchStockMiniDto>,
+    pub weekly_run_rate: f64,
+    pub weeks_of_cover: Option<f64>,
+    pub size_curve: Vec<SizeCurvePointDto>,
+}
+
+/// Stock cross-reference input for `build_programacion_rows`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramacionStockInput {
+    pub store_id: String,
+    pub store_code: String,
+    pub store_name: String,
+    pub category: String,
+    pub product_name: String,
+    pub color: Option<String>,
+    pub size: Option<String>,
+    pub origin_type: OriginType,
+    pub available_qty: i64,
+}
+
+/// Branch aggregate metadata, YTD sales, and open layaways for `build_executive_summary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchSalesAggregateInput {
+    pub store_id: String,
+    pub store_code: String,
+    pub store_name: String,
+    pub ytd_revenue_cents: i64,
+    pub ytd_qty: i64,
+    pub prior_year_full_revenue_cents: i64,
+    pub prior_year_ytd_revenue_cents: i64,
+    pub open_layaways_cents: i64,
 }
 
 /// Response payload for Master sales reports.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SalesReportResponseDto {
     pub start_utc: String,
@@ -79,6 +258,16 @@ pub struct SalesReportResponseDto {
     pub approx_timestamp_count: i64,
     pub missing_timestamp_count: i64,
     pub resolved_timezone: String,
+    #[serde(default)]
+    pub executive_summary: Option<ExecutiveSummaryDto>,
+    #[serde(default)]
+    pub programacion_rows: Vec<ProgramacionRowDto>,
+    #[serde(default)]
+    pub store_freshness: Vec<StoreFreshnessDto>,
+    #[serde(default)]
+    pub whatsapp_summary_text: Option<String>,
+    #[serde(default)]
+    pub branch_columns: Vec<BranchPeriodMetricDto>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -162,7 +351,7 @@ impl ReportTimezone {
         Self::Fixed(offset)
     }
 
-    fn local(self, utc: DateTime<Utc>) -> DateTime<FixedOffset> {
+    pub fn local(self, utc: DateTime<Utc>) -> DateTime<FixedOffset> {
         match self {
             Self::Named(tz) => utc.with_timezone(&tz).fixed_offset(),
             Self::Fixed(offset) => utc.with_timezone(&offset),
@@ -171,7 +360,7 @@ impl ReportTimezone {
 
     // Firebird VENDIDO_EN is a wall clock value stored by the importer with a UTC tag.
     // Only archived tickets have this convention. Migrated payoff times are real instants.
-    fn ticket_instant(self, stored: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    pub fn ticket_instant(self, stored: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let clock = stored.naive_utc();
         match self {
             Self::Named(tz) => tz
@@ -606,6 +795,613 @@ fn join_non_empty_parts(parts: &[Option<&str>]) -> String {
         .join(" - ")
 }
 
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    NaiveDate::from_ymd_opt(next_year, next_month, 1)
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day())
+        .unwrap_or(30)
+}
+
+/// Returns fixed calendar-day week buckets for a given `(year, month)`.
+///
+/// Always emits `1–7`, `8–14`, `15–21`, `22–28`, plus a 5th bucket when `days_in_month > 28`
+/// (`"29"`, `"29–30"`, or `"29–31"`).
+pub fn fixed_month_week_buckets(year: i32, month: u32) -> Vec<(u8, u32, u32, String)> {
+    let dim = days_in_month(year, month);
+    let mut buckets = vec![
+        (1, 1, 7, "1–7".to_string()),
+        (2, 8, 14, "8–14".to_string()),
+        (3, 15, 21, "15–21".to_string()),
+        (4, 22, 28, "22–28".to_string()),
+    ];
+    if dim == 29 {
+        buckets.push((5, 29, 29, "29".to_string()));
+    } else if dim == 30 {
+        buckets.push((5, 29, 30, "29–30".to_string()));
+    } else if dim >= 31 {
+        buckets.push((5, 29, dim, format!("29–{dim}")));
+    }
+    buckets
+}
+
+/// Computes revenue and unit breakdown by origin type.
+///
+/// `propio_taller_revenue_cents` sums manufactured and Bastillas service revenue,
+/// while `manufactured_qty` strictly excludes `OriginType::Service`.
+pub fn build_origin_breakdown(lines: &[RawSaleLine]) -> OriginBreakdownDto {
+    let mut out = OriginBreakdownDto::default();
+    for line in lines {
+        match line.origin_type {
+            OriginType::Manufactured => {
+                out.manufactured_revenue_cents += line.revenue_cents;
+                out.manufactured_qty += line.qty;
+            }
+            OriginType::Service => {
+                out.service_bastillas_revenue_cents += line.revenue_cents;
+                out.service_bastillas_qty += line.qty;
+            }
+            OriginType::Resale => {
+                out.resale_revenue_cents += line.revenue_cents;
+                out.resale_qty += line.qty;
+            }
+        }
+    }
+    out.propio_taller_revenue_cents =
+        out.manufactured_revenue_cents + out.service_bastillas_revenue_cents;
+    out
+}
+
+fn pct_change(current: i64, prior: i64) -> Option<f64> {
+    if prior > 0 {
+        Some(((current - prior) as f64 / prior as f64) * 100.0)
+    } else {
+        None
+    }
+}
+
+fn line_local_day(line: &RawSaleLine, tz: ReportTimezone) -> Option<u32> {
+    let stored = line
+        .occurred_at_utc
+        .as_deref()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))?;
+    if line.source_type == SaleSourceType::ArchiveSale {
+        return Some(tz.ticket_instant(stored).map_or_else(|| stored.day(), |u| tz.local(u).day()));
+    }
+    Some(tz.local(stored).day())
+}
+
+/// Builds the owner executive summary comparing current lines against prior-year lines and YTD targets.
+#[allow(clippy::too_many_arguments)]
+pub fn build_executive_summary(
+    current_lines: &[RawSaleLine],
+    prior_year_lines: &[RawSaleLine],
+    branches: Vec<BranchSalesAggregateInput>,
+    current_month_year: Option<(i32, u32)>,
+    tz: ReportTimezone,
+    prior_period_label: &str,
+    remaining_days_in_period: u32,
+    ticket_count: i64,
+    total_revenue_cents: i64,
+    total_qty: i64,
+) -> ExecutiveSummaryDto {
+    let prior_year_period_revenue_cents: i64 =
+        prior_year_lines.iter().map(|l| l.revenue_cents).sum();
+    let prior_year_period_qty: i64 = prior_year_lines.iter().map(|l| l.qty).sum();
+    let yoy_revenue_delta_cents = total_revenue_cents - prior_year_period_revenue_cents;
+    let yoy_revenue_pct = pct_change(total_revenue_cents, prior_year_period_revenue_cents);
+    let yoy_qty_delta = total_qty - prior_year_period_qty;
+    let yoy_qty_pct = pct_change(total_qty, prior_year_period_qty);
+
+    let ytd_revenue_cents: i64 = branches.iter().map(|b| b.ytd_revenue_cents).sum();
+    let ytd_qty: i64 = branches.iter().map(|b| b.ytd_qty).sum();
+    let prior_year_full_revenue_cents: i64 =
+        branches.iter().map(|b| b.prior_year_full_revenue_cents).sum();
+    let ytd_annual_progress_pct = if prior_year_full_revenue_cents > 0 {
+        Some((ytd_revenue_cents as f64 / prior_year_full_revenue_cents as f64) * 100.0)
+    } else {
+        None
+    };
+
+    let raw_remaining = prior_year_period_revenue_cents - total_revenue_cents;
+    let remaining_to_match_prior_cents = raw_remaining.max(0);
+    let daily_pace_needed_cents =
+        if remaining_to_match_prior_cents > 0 && remaining_days_in_period > 0 {
+            let days = remaining_days_in_period as i64;
+            (remaining_to_match_prior_cents + days - 1) / days
+        } else {
+            0
+        };
+    let pace_baseline_label = if remaining_to_match_prior_cents > 0 {
+        format!("Falta para igualar {prior_period_label}")
+    } else {
+        format!("Meta {prior_period_label} superada")
+    };
+
+    let avg_ticket_cents = if ticket_count > 0 {
+        total_revenue_cents / ticket_count
+    } else {
+        0
+    };
+    let pieces_per_ticket = if ticket_count > 0 {
+        total_qty as f64 / ticket_count as f64
+    } else {
+        0.0
+    };
+    let open_layaways_total_cents: i64 = branches.iter().map(|b| b.open_layaways_cents).sum();
+
+    let branch_meta: BTreeMap<String, (String, String)> = branches
+        .iter()
+        .map(|b| (b.store_id.clone(), (b.store_code.clone(), b.store_name.clone())))
+        .collect();
+
+    let mut branch_dtos: Vec<BranchYtdProgressDto> = branches
+        .into_iter()
+        .map(|b| {
+            let annual_progress_pct = if b.prior_year_full_revenue_cents > 0 {
+                Some((b.ytd_revenue_cents as f64 / b.prior_year_full_revenue_cents as f64) * 100.0)
+            } else {
+                None
+            };
+            let branch_share_pct = if ytd_revenue_cents > 0 {
+                (b.ytd_revenue_cents as f64 / ytd_revenue_cents as f64) * 100.0
+            } else {
+                0.0
+            };
+            BranchYtdProgressDto {
+                store_id: b.store_id,
+                store_code: b.store_code,
+                store_name: b.store_name,
+                ytd_revenue_cents: b.ytd_revenue_cents,
+                ytd_qty: b.ytd_qty,
+                prior_year_full_revenue_cents: b.prior_year_full_revenue_cents,
+                prior_year_ytd_revenue_cents: b.prior_year_ytd_revenue_cents,
+                annual_progress_pct,
+                branch_share_pct,
+                open_layaways_cents: b.open_layaways_cents,
+            }
+        })
+        .collect();
+    branch_dtos.sort_by(|a, b| {
+        a.store_code
+            .cmp(&b.store_code)
+            .then_with(|| a.store_name.cmp(&b.store_name))
+            .then_with(|| a.store_id.cmp(&b.store_id))
+    });
+
+    let origin_breakdown = build_origin_breakdown(current_lines);
+
+    let weekly_buckets = if let Some((year, month)) = current_month_year {
+        let defs = fixed_month_week_buckets(year, month);
+        let mut buckets: Vec<FixedWeekBucketDto> = defs
+            .into_iter()
+            .map(|(bucket_index, start_day, end_day, label)| FixedWeekBucketDto {
+                bucket_index,
+                label,
+                start_day,
+                end_day,
+                current_revenue_cents: 0,
+                current_qty: 0,
+                prior_year_revenue_cents: 0,
+                prior_year_qty: 0,
+                yoy_delta_cents: 0,
+                yoy_pct: None,
+                by_branch: Vec::new(),
+            })
+            .collect();
+        let mut branch_maps: Vec<BTreeMap<String, BranchPeriodMetricDto>> =
+            vec![BTreeMap::new(); buckets.len()];
+
+        for line in current_lines {
+            if let Some(day) = line_local_day(line, tz) {
+                if let Some(idx) = buckets
+                    .iter()
+                    .position(|b| day >= b.start_day && day <= b.end_day)
+                {
+                    buckets[idx].current_revenue_cents += line.revenue_cents;
+                    buckets[idx].current_qty += line.qty;
+                    let (code, name) = branch_meta
+                        .get(&line.store_id)
+                        .cloned()
+                        .unwrap_or_else(|| (line.store_id.clone(), line.store_name.clone()));
+                    let entry = branch_maps[idx]
+                        .entry(line.store_id.clone())
+                        .or_insert_with(|| BranchPeriodMetricDto {
+                            store_id: line.store_id.clone(),
+                            store_code: code,
+                            store_name: name,
+                            revenue_cents: 0,
+                            qty: 0,
+                        });
+                    entry.revenue_cents += line.revenue_cents;
+                    entry.qty += line.qty;
+                }
+            }
+        }
+        for line in prior_year_lines {
+            if let Some(day) = line_local_day(line, tz) {
+                if let Some(idx) = buckets
+                    .iter()
+                    .position(|b| day >= b.start_day && day <= b.end_day)
+                {
+                    buckets[idx].prior_year_revenue_cents += line.revenue_cents;
+                    buckets[idx].prior_year_qty += line.qty;
+                }
+            }
+        }
+        for (bucket, map) in buckets.iter_mut().zip(branch_maps.into_iter()) {
+            bucket.yoy_delta_cents = bucket.current_revenue_cents - bucket.prior_year_revenue_cents;
+            bucket.yoy_pct = pct_change(bucket.current_revenue_cents, bucket.prior_year_revenue_cents);
+            let mut by_branch: Vec<BranchPeriodMetricDto> = map.into_values().collect();
+            by_branch.sort_by(|a, b| {
+                a.store_code
+                    .cmp(&b.store_code)
+                    .then_with(|| a.store_name.cmp(&b.store_name))
+                    .then_with(|| a.store_id.cmp(&b.store_id))
+            });
+            bucket.by_branch = by_branch;
+        }
+        buckets
+    } else {
+        Vec::new()
+    };
+
+    ExecutiveSummaryDto {
+        prior_year_period_revenue_cents,
+        prior_year_period_qty,
+        yoy_revenue_delta_cents,
+        yoy_revenue_pct,
+        yoy_qty_delta,
+        yoy_qty_pct,
+        ytd_revenue_cents,
+        ytd_qty,
+        prior_year_full_revenue_cents,
+        ytd_annual_progress_pct,
+        remaining_to_match_prior_cents,
+        remaining_days_in_period,
+        daily_pace_needed_cents,
+        pace_baseline_label,
+        avg_ticket_cents,
+        pieces_per_ticket,
+        open_layaways_total_cents,
+        branches: branch_dtos,
+        origin_breakdown,
+        weekly_buckets,
+    }
+}
+
+fn size_sort_key(size: &str) -> (u8, u32, String) {
+    let trimmed = size.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("sin talla") {
+        return (2, u32::MAX, String::new());
+    }
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() {
+        if let Ok(n) = digits.parse::<u32>() {
+            return (0, n, trimmed.to_ascii_lowercase());
+        }
+    }
+    let alpha_rank = match trimmed.to_ascii_uppercase().as_str() {
+        "XXS" => 10,
+        "XS" | "ECH" => 20,
+        "S" | "CH" => 30,
+        "M" | "MD" => 40,
+        "L" | "GD" => 50,
+        "XL" | "EG" => 60,
+        "XXL" | "2XL" | "EEG" => 70,
+        "XXXL" | "3XL" => 80,
+        "UNI" | "UNITALLA" => 90,
+        _ => 100,
+    };
+    (1, alpha_rank, trimmed.to_ascii_lowercase())
+}
+
+/// Builds the Programación production-planning matrix strictly from `OriginType::Manufactured` rows.
+pub fn build_programacion_rows(
+    lines: &[RawSaleLine],
+    stock_inputs: &[ProgramacionStockInput],
+    stores: &[(String, String, String)],
+    period_weeks: f64,
+) -> Vec<ProgramacionRowDto> {
+    struct Accum {
+        line_label: String,
+        wash_label: String,
+        sold_qty: i64,
+        sold_revenue_cents: i64,
+        branch_sales: BTreeMap<String, (i64, i64)>,
+        branch_stock: BTreeMap<String, i64>,
+        size_sold: BTreeMap<String, i64>,
+        size_stock: BTreeMap<String, BTreeMap<String, i64>>,
+    }
+
+    let mut groups: BTreeMap<String, Accum> = BTreeMap::new();
+
+    for line in lines {
+        if line.origin_type != OriginType::Manufactured {
+            continue;
+        }
+        let line_label = trim_non_empty(line.department_name.as_deref())
+            .unwrap_or_else(|| "Sin categoría".to_string());
+        let wash_label = extract_wash_group(line.color.as_deref(), &line.name);
+        let group_key = format!("{}::{}", line_label.to_lowercase(), wash_label.to_lowercase());
+        let (_, size_opt) = split_legacy_name_and_size(&line.name, line.size.as_deref());
+        let size_label = size_opt.unwrap_or_else(|| "Sin talla".to_string());
+
+        let acc = groups.entry(group_key).or_insert_with(|| Accum {
+            line_label,
+            wash_label,
+            sold_qty: 0,
+            sold_revenue_cents: 0,
+            branch_sales: BTreeMap::new(),
+            branch_stock: BTreeMap::new(),
+            size_sold: BTreeMap::new(),
+            size_stock: BTreeMap::new(),
+        });
+        acc.sold_qty += line.qty;
+        acc.sold_revenue_cents += line.revenue_cents;
+        let bs = acc.branch_sales.entry(line.store_id.clone()).or_insert((0, 0));
+        bs.0 += line.qty;
+        bs.1 += line.revenue_cents;
+        *acc.size_sold.entry(size_label).or_insert(0) += line.qty;
+    }
+
+    for stock in stock_inputs {
+        if stock.origin_type != OriginType::Manufactured {
+            continue;
+        }
+        let line_label = trim_non_empty(Some(&stock.category))
+            .unwrap_or_else(|| "Sin categoría".to_string());
+        let wash_label = extract_wash_group(stock.color.as_deref(), &stock.product_name);
+        let group_key = format!("{}::{}", line_label.to_lowercase(), wash_label.to_lowercase());
+        let (_, size_opt) =
+            split_legacy_name_and_size(&stock.product_name, stock.size.as_deref());
+        let size_label = size_opt.unwrap_or_else(|| "Sin talla".to_string());
+
+        let acc = groups.entry(group_key).or_insert_with(|| Accum {
+            line_label,
+            wash_label,
+            sold_qty: 0,
+            sold_revenue_cents: 0,
+            branch_sales: BTreeMap::new(),
+            branch_stock: BTreeMap::new(),
+            size_sold: BTreeMap::new(),
+            size_stock: BTreeMap::new(),
+        });
+        let avail = stock.available_qty.max(0);
+        *acc.branch_stock.entry(stock.store_id.clone()).or_insert(0) += avail;
+        *acc.size_stock
+            .entry(size_label)
+            .or_default()
+            .entry(stock.store_id.clone())
+            .or_insert(0) += avail;
+    }
+
+    let mut rows: Vec<ProgramacionRowDto> = groups
+        .into_iter()
+        .filter(|(_, acc)| acc.sold_qty != 0 || acc.sold_revenue_cents != 0 || acc.branch_stock.values().sum::<i64>() > 0)
+        .map(|(group_key, acc)| {
+            let branch_shares: Vec<BranchShareDto> = stores
+                .iter()
+                .map(|(id, code, name)| {
+                    let (qty, rev) = acc.branch_sales.get(id).copied().unwrap_or((0, 0));
+                    let share_pct = if acc.sold_qty > 0 {
+                        (qty as f64 / acc.sold_qty as f64) * 100.0
+                    } else {
+                        0.0
+                    };
+                    BranchShareDto {
+                        store_id: id.clone(),
+                        store_code: code.clone(),
+                        store_name: name.clone(),
+                        qty,
+                        revenue_cents: rev,
+                        share_pct,
+                    }
+                })
+                .collect();
+
+            let by_branch_stock: Vec<BranchStockMiniDto> = stores
+                .iter()
+                .map(|(id, code, name)| BranchStockMiniDto {
+                    store_id: id.clone(),
+                    store_code: code.clone(),
+                    store_name: name.clone(),
+                    available_qty: acc.branch_stock.get(id).copied().unwrap_or(0),
+                })
+                .collect();
+
+            let available_stock_3_stores: i64 =
+                by_branch_stock.iter().map(|b| b.available_qty).sum();
+            let weekly_run_rate = if period_weeks > 0.0 && acc.sold_qty > 0 {
+                acc.sold_qty as f64 / period_weeks
+            } else {
+                0.0
+            };
+            let weeks_of_cover = if weekly_run_rate > 0.0 {
+                Some(available_stock_3_stores as f64 / weekly_run_rate)
+            } else {
+                None
+            };
+
+            let mut all_sizes: Vec<String> = acc
+                .size_sold
+                .keys()
+                .chain(acc.size_stock.keys())
+                .cloned()
+                .collect();
+            all_sizes.sort_by_key(|s| size_sort_key(s));
+            all_sizes.dedup();
+
+            let size_curve: Vec<SizeCurvePointDto> = all_sizes
+                .into_iter()
+                .map(|size| {
+                    let sold_qty = acc.size_sold.get(&size).copied().unwrap_or(0);
+                    let stock_map = acc.size_stock.get(&size);
+                    let sz_branch_stock: Vec<BranchStockMiniDto> = stores
+                        .iter()
+                        .map(|(id, code, name)| BranchStockMiniDto {
+                            store_id: id.clone(),
+                            store_code: code.clone(),
+                            store_name: name.clone(),
+                            available_qty: stock_map
+                                .and_then(|m| m.get(id))
+                                .copied()
+                                .unwrap_or(0),
+                        })
+                        .collect();
+                    let available_stock_total: i64 =
+                        sz_branch_stock.iter().map(|b| b.available_qty).sum();
+                    SizeCurvePointDto {
+                        size,
+                        sold_qty,
+                        available_stock_total,
+                        by_branch_stock: sz_branch_stock,
+                    }
+                })
+                .collect();
+
+            ProgramacionRowDto {
+                group_key,
+                line_label: acc.line_label,
+                wash_label: acc.wash_label,
+                sold_qty: acc.sold_qty,
+                sold_revenue_cents: acc.sold_revenue_cents,
+                branch_shares,
+                available_stock_3_stores,
+                by_branch_stock,
+                weekly_run_rate,
+                weeks_of_cover,
+                size_curve,
+            }
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        b.sold_qty
+            .cmp(&a.sold_qty)
+            .then_with(|| a.line_label.cmp(&b.line_label))
+            .then_with(|| a.wash_label.cmp(&b.wash_label))
+    });
+    rows
+}
+
+fn fmt_mxn(cents: i64) -> String {
+    let sign = if cents < 0 { "-" } else { "" };
+    let abs = cents.unsigned_abs();
+    let pesos = abs / 100;
+    let rem = abs % 100;
+    let digits = pesos.to_string();
+    let mut with_commas = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (digits.len() - idx) % 3 == 0 {
+            with_commas.push(',');
+        }
+        with_commas.push(ch);
+    }
+    format!("{sign}${with_commas}.{rem:02}")
+}
+
+/// Formats a concise Spanish WhatsApp summary for the store owner.
+pub fn format_whatsapp_summary(report: &SalesReportResponseDto, period_label: &str) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        &mut out,
+        "*FerSal — Resumen {period_label}* ({})",
+        report.store_name
+    );
+    let _ = write!(
+        &mut out,
+        "Venta total: {} ({} piezas)",
+        fmt_mxn(report.total_net_revenue_cents),
+        report.total_net_qty
+    );
+    if let Some(exec) = &report.executive_summary {
+        if let Some(pct) = exec.yoy_revenue_pct {
+            let sign = if pct >= 0.0 { "+" } else { "" };
+            let _ = write!(&mut out, " | YoY: {sign}{pct:.1}%");
+        }
+        let _ = writeln!(&mut out);
+
+        if !report.branch_columns.is_empty() {
+            let _ = writeln!(&mut out, "\n*Por sucursal:*");
+            let total_rev = report.total_net_revenue_cents;
+            for b in &report.branch_columns {
+                let share = if total_rev > 0 {
+                    (b.revenue_cents as f64 / total_rev as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let _ = writeln!(
+                    &mut out,
+                    "• {}: {} ({} pzas, {share:.1}%)",
+                    b.store_name,
+                    fmt_mxn(b.revenue_cents),
+                    b.qty
+                );
+            }
+        }
+
+        let ob = &exec.origin_breakdown;
+        let _ = writeln!(&mut out, "\n*Origen:*");
+        let _ = writeln!(
+            &mut out,
+            "• Propio / Taller: {} ({} pzas prenda)",
+            fmt_mxn(ob.propio_taller_revenue_cents),
+            ob.manufactured_qty
+        );
+        if ob.service_bastillas_revenue_cents != 0 || ob.service_bastillas_qty != 0 {
+            let _ = writeln!(
+                &mut out,
+                "• Bastillas: {} ({} servicios)",
+                fmt_mxn(ob.service_bastillas_revenue_cents),
+                ob.service_bastillas_qty
+            );
+        }
+        let _ = writeln!(
+            &mut out,
+            "• Reventa: {} ({} pzas)",
+            fmt_mxn(ob.resale_revenue_cents),
+            ob.resale_qty
+        );
+
+        let _ = write!(
+            &mut out,
+            "\n*Acumulado año (YTD):* {}",
+            fmt_mxn(exec.ytd_revenue_cents)
+        );
+        if let Some(prog) = exec.ytd_annual_progress_pct {
+            let _ = write!(&mut out, " ({prog:.1}% del año anterior)");
+        }
+        let _ = writeln!(&mut out);
+
+        if exec.remaining_to_match_prior_cents > 0 {
+            let _ = writeln!(
+                &mut out,
+                "{}: {} | Ritmo diario necesario: {}",
+                exec.pace_baseline_label,
+                fmt_mxn(exec.remaining_to_match_prior_cents),
+                fmt_mxn(exec.daily_pace_needed_cents)
+            );
+        } else {
+            let _ = writeln!(&mut out, "{}", exec.pace_baseline_label);
+        }
+
+        let _ = writeln!(
+            &mut out,
+            "Apartados abiertos: {}",
+            fmt_mxn(exec.open_layaways_total_cents)
+        );
+    } else {
+        let _ = writeln!(&mut out);
+    }
+    out.trim_end().to_string()
+}
+
 /// Aggregates normalized net-sales lines according to `group_by`, filtering zero-net rows
 /// and sorting descending by `net_qty`, then ascending by `label`.
 pub fn aggregate_sales_lines(
@@ -618,6 +1414,9 @@ pub fn aggregate_sales_lines(
     let mut grouped: HashMap<String, SalesReportRowDto> = HashMap::new();
 
     for line in lines {
+        if group_by == SalesGroupBy::Programacion && line.origin_type != OriginType::Manufactured {
+            continue;
+        }
         let category = trim_non_empty(line.department_name.as_deref());
         let color = trim_non_empty(line.color.as_deref());
         let (base_name, resolved_size) =
@@ -625,6 +1424,30 @@ pub fn aggregate_sales_lines(
 
         let (group_key, template) = match group_by {
             SalesGroupBy::BySale => unreachable!(),
+            SalesGroupBy::Programacion => {
+                let line_label = category
+                    .clone()
+                    .unwrap_or_else(|| "Sin categoría".to_string());
+                let wash = extract_wash_group(line.color.as_deref(), &line.name);
+                let key = format!("{}::{}", line_label.to_lowercase(), wash.to_lowercase());
+                let label = format!("{line_label} — {wash}");
+                (
+                    key.clone(),
+                    SalesReportRowDto {
+                        group_key: key,
+                        label,
+                        category: Some(line_label),
+                        product_name: None,
+                        color: Some(wash),
+                        size: None,
+                        barcode: None,
+                        sku: None,
+                        net_qty: 0,
+                        net_revenue_cents: 0,
+                        origin_type: OriginType::Manufactured,
+                    },
+                )
+            }
             SalesGroupBy::Category => {
                 let key = category
                     .as_deref()
@@ -646,6 +1469,7 @@ pub fn aggregate_sales_lines(
                         sku: None,
                         net_qty: 0,
                         net_revenue_cents: 0,
+                        origin_type: line.origin_type,
                     },
                 )
             }
@@ -669,6 +1493,7 @@ pub fn aggregate_sales_lines(
                         sku: None,
                         net_qty: 0,
                         net_revenue_cents: 0,
+                        origin_type: line.origin_type,
                     },
                 )
             }
@@ -700,6 +1525,7 @@ pub fn aggregate_sales_lines(
                         sku: None,
                         net_qty: 0,
                         net_revenue_cents: 0,
+                        origin_type: line.origin_type,
                     },
                 )
             }
@@ -724,6 +1550,7 @@ pub fn aggregate_sales_lines(
                         sku: trim_non_empty(Some(&line.sku)),
                         net_qty: 0,
                         net_revenue_cents: 0,
+                        origin_type: line.origin_type,
                     },
                 )
             }
@@ -783,8 +1610,89 @@ fn push_csv_row(out: &mut String, fields: &[&str]) {
 /// RFC-4180 quoting, MXN decimal amounts, and a summary totals row.
 pub fn sales_report_to_csv(report: &SalesReportResponseDto) -> String {
     let mut out = String::from("\u{FEFF}");
+    let multi_branch = report.store_id.is_none() && report.branch_columns.len() > 1;
 
     match report.group_by {
+        SalesGroupBy::Programacion => {
+            let store_names: Vec<String> = if !report.branch_columns.is_empty() {
+                report
+                    .branch_columns
+                    .iter()
+                    .map(|b| b.store_name.clone())
+                    .collect()
+            } else {
+                report
+                    .programacion_rows
+                    .first()
+                    .map(|r| r.by_branch_stock.iter().map(|b| b.store_name.clone()).collect())
+                    .unwrap_or_default()
+            };
+            let mut headers: Vec<&str> = vec![
+                "Línea",
+                "Lavado",
+                "Vendido (pzas)",
+                "Venta ($)",
+                "Disponible (3 tiendas)",
+                "Semanas cobertura",
+            ];
+            for name in &store_names {
+                headers.push(name.as_str());
+            }
+            push_csv_row(&mut out, &headers);
+            let mut total_sold: i64 = 0;
+            let mut total_rev: i64 = 0;
+            let mut total_stock: i64 = 0;
+            for row in &report.programacion_rows {
+                total_sold += row.sold_qty;
+                total_rev += row.sold_revenue_cents;
+                total_stock += row.available_stock_3_stores;
+                let sold = row.sold_qty.to_string();
+                let rev = Money::from_cents(row.sold_revenue_cents).to_decimal_string();
+                let avail = row.available_stock_3_stores.to_string();
+                let woc = row
+                    .weeks_of_cover
+                    .map(|w| format!("{w:.1}"))
+                    .unwrap_or_default();
+                let mut fields: Vec<String> = vec![
+                    row.line_label.clone(),
+                    row.wash_label.clone(),
+                    sold,
+                    rev,
+                    avail,
+                    woc,
+                ];
+                for name in &store_names {
+                    let qty = row
+                        .branch_shares
+                        .iter()
+                        .find(|b| &b.store_name == name)
+                        .map(|b| b.qty)
+                        .unwrap_or(0);
+                    fields.push(qty.to_string());
+                }
+                let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+                push_csv_row(&mut out, &refs);
+            }
+            let mut totals = vec![
+                "Total".to_string(),
+                String::new(),
+                total_sold.to_string(),
+                Money::from_cents(total_rev).to_decimal_string(),
+                total_stock.to_string(),
+                String::new(),
+            ];
+            for name in &store_names {
+                let qty = report
+                    .branch_columns
+                    .iter()
+                    .find(|b| &b.store_name == name)
+                    .map(|b| b.qty)
+                    .unwrap_or(0);
+                totals.push(qty.to_string());
+            }
+            let refs: Vec<&str> = totals.iter().map(String::as_str).collect();
+            push_csv_row(&mut out, &refs);
+        }
         SalesGroupBy::BySale => {
             push_csv_row(
                 &mut out,
@@ -858,54 +1766,85 @@ pub fn sales_report_to_csv(report: &SalesReportResponseDto) -> String {
             );
         }
         SalesGroupBy::Category => {
-            push_csv_row(
-                &mut out,
-                &["Categoría", "Cantidad neta", "Venta neta (MXN)"],
-            );
+            let mut headers = vec!["Categoría", "Cantidad neta", "Venta neta (MXN)"];
+            if multi_branch {
+                for b in &report.branch_columns {
+                    headers.push(b.store_name.as_str());
+                }
+            }
+            push_csv_row(&mut out, &headers);
             for row in &report.rows {
                 let qty = row.net_qty.to_string();
                 let rev = Money::from_cents(row.net_revenue_cents).to_decimal_string();
-                push_csv_row(&mut out, &[&row.label, &qty, &rev]);
+                let mut fields = vec![row.label.as_str(), qty.as_str(), rev.as_str()];
+                if multi_branch {
+                    fields.extend(std::iter::repeat_n("", report.branch_columns.len()));
+                }
+                push_csv_row(&mut out, &fields);
             }
             let total_qty = report.total_net_qty.to_string();
             let total_rev = Money::from_cents(report.total_net_revenue_cents).to_decimal_string();
-            push_csv_row(&mut out, &["Total", &total_qty, &total_rev]);
+            let mut totals = vec!["Total".to_string(), total_qty, total_rev];
+            if multi_branch {
+                for b in &report.branch_columns {
+                    totals.push(Money::from_cents(b.revenue_cents).to_decimal_string());
+                }
+            }
+            let refs: Vec<&str> = totals.iter().map(String::as_str).collect();
+            push_csv_row(&mut out, &refs);
         }
         SalesGroupBy::ProductColor => {
-            push_csv_row(
-                &mut out,
-                &[
-                    "Producto",
-                    "Color",
-                    "Categoría",
-                    "Cantidad neta",
-                    "Venta neta (MXN)",
-                ],
-            );
+            let mut headers = vec![
+                "Producto",
+                "Color",
+                "Categoría",
+                "Cantidad neta",
+                "Venta neta (MXN)",
+            ];
+            if multi_branch {
+                for b in &report.branch_columns {
+                    headers.push(b.store_name.as_str());
+                }
+            }
+            push_csv_row(&mut out, &headers);
             for row in &report.rows {
                 let product = row.product_name.as_deref().unwrap_or(&row.label);
                 let color = row.color.as_deref().unwrap_or("");
                 let category = row.category.as_deref().unwrap_or("");
                 let qty = row.net_qty.to_string();
                 let rev = Money::from_cents(row.net_revenue_cents).to_decimal_string();
-                push_csv_row(&mut out, &[product, color, category, &qty, &rev]);
+                let mut fields = vec![product, color, category, qty.as_str(), rev.as_str()];
+                if multi_branch {
+                    fields.extend(std::iter::repeat_n("", report.branch_columns.len()));
+                }
+                push_csv_row(&mut out, &fields);
             }
             let total_qty = report.total_net_qty.to_string();
             let total_rev = Money::from_cents(report.total_net_revenue_cents).to_decimal_string();
-            push_csv_row(&mut out, &["Total", "", "", &total_qty, &total_rev]);
+            let mut totals = vec!["Total".to_string(), String::new(), String::new(), total_qty, total_rev];
+            if multi_branch {
+                for b in &report.branch_columns {
+                    totals.push(Money::from_cents(b.revenue_cents).to_decimal_string());
+                }
+            }
+            let refs: Vec<&str> = totals.iter().map(String::as_str).collect();
+            push_csv_row(&mut out, &refs);
         }
         SalesGroupBy::ProductColorSize => {
-            push_csv_row(
-                &mut out,
-                &[
-                    "Producto",
-                    "Color",
-                    "Talla",
-                    "Categoría",
-                    "Cantidad neta",
-                    "Venta neta (MXN)",
-                ],
-            );
+            let mut headers = vec![
+                "Producto",
+                "Color",
+                "Talla",
+                "Categoría",
+                "Cantidad neta",
+                "Venta neta (MXN)",
+            ];
+            if multi_branch {
+                for b in &report.branch_columns {
+                    headers.push(b.store_name.as_str());
+                }
+            }
+            push_csv_row(&mut out, &headers);
             for row in &report.rows {
                 let product = row.product_name.as_deref().unwrap_or(&row.label);
                 let color = row.color.as_deref().unwrap_or("");
@@ -913,26 +1852,47 @@ pub fn sales_report_to_csv(report: &SalesReportResponseDto) -> String {
                 let category = row.category.as_deref().unwrap_or("");
                 let qty = row.net_qty.to_string();
                 let rev = Money::from_cents(row.net_revenue_cents).to_decimal_string();
-                push_csv_row(&mut out, &[product, color, size, category, &qty, &rev]);
+                let mut fields = vec![product, color, size, category, qty.as_str(), rev.as_str()];
+                if multi_branch {
+                    fields.extend(std::iter::repeat_n("", report.branch_columns.len()));
+                }
+                push_csv_row(&mut out, &fields);
             }
             let total_qty = report.total_net_qty.to_string();
             let total_rev = Money::from_cents(report.total_net_revenue_cents).to_decimal_string();
-            push_csv_row(&mut out, &["Total", "", "", "", &total_qty, &total_rev]);
+            let mut totals = vec![
+                "Total".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                total_qty,
+                total_rev,
+            ];
+            if multi_branch {
+                for b in &report.branch_columns {
+                    totals.push(Money::from_cents(b.revenue_cents).to_decimal_string());
+                }
+            }
+            let refs: Vec<&str> = totals.iter().map(String::as_str).collect();
+            push_csv_row(&mut out, &refs);
         }
         SalesGroupBy::SkuDetail => {
-            push_csv_row(
-                &mut out,
-                &[
-                    "Código de barras",
-                    "SKU",
-                    "Producto",
-                    "Color",
-                    "Talla",
-                    "Categoría",
-                    "Cantidad neta",
-                    "Venta neta (MXN)",
-                ],
-            );
+            let mut headers = vec![
+                "Código de barras",
+                "SKU",
+                "Producto",
+                "Color",
+                "Talla",
+                "Categoría",
+                "Cantidad neta",
+                "Venta neta (MXN)",
+            ];
+            if multi_branch {
+                for b in &report.branch_columns {
+                    headers.push(b.store_name.as_str());
+                }
+            }
+            push_csv_row(&mut out, &headers);
             for row in &report.rows {
                 let barcode = row.barcode.as_deref().unwrap_or("");
                 let sku = row.sku.as_deref().unwrap_or("");
@@ -942,19 +1902,42 @@ pub fn sales_report_to_csv(report: &SalesReportResponseDto) -> String {
                 let category = row.category.as_deref().unwrap_or("");
                 let qty = row.net_qty.to_string();
                 let rev = Money::from_cents(row.net_revenue_cents).to_decimal_string();
-                push_csv_row(
-                    &mut out,
-                    &[barcode, sku, product, color, size, category, &qty, &rev],
-                );
+                let mut fields = vec![
+                    barcode,
+                    sku,
+                    product,
+                    color,
+                    size,
+                    category,
+                    qty.as_str(),
+                    rev.as_str(),
+                ];
+                if multi_branch {
+                    fields.extend(std::iter::repeat_n("", report.branch_columns.len()));
+                }
+                push_csv_row(&mut out, &fields);
             }
             let total_qty = report.total_net_qty.to_string();
             let total_rev = Money::from_cents(report.total_net_revenue_cents).to_decimal_string();
             let mut summary = String::new();
             let _ = write!(&mut summary, "{total_qty}");
-            push_csv_row(
-                &mut out,
-                &["Total", "", "", "", "", "", &summary, &total_rev],
-            );
+            let mut totals = vec![
+                "Total".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                summary,
+                total_rev,
+            ];
+            if multi_branch {
+                for b in &report.branch_columns {
+                    totals.push(Money::from_cents(b.revenue_cents).to_decimal_string());
+                }
+            }
+            let refs: Vec<&str> = totals.iter().map(String::as_str).collect();
+            push_csv_row(&mut out, &refs);
         }
     }
 
@@ -991,6 +1974,7 @@ mod tests {
             size: size.map(str::to_string),
             qty,
             revenue_cents,
+            origin_type: OriginType::Manufactured,
         }
     }
 
@@ -1279,6 +2263,11 @@ mod tests {
             approx_timestamp_count: 0,
             missing_timestamp_count: 0,
             resolved_timezone: "UTC".into(),
+            executive_summary: None,
+            programacion_rows: Vec::new(),
+            store_freshness: Vec::new(),
+            whatsapp_summary_text: None,
+            branch_columns: Vec::new(),
             rows: vec![SalesReportRowDto {
                 group_key: "pantalon".to_string(),
                 label: "Pantalón \"Slim\", Corte".to_string(),
@@ -1290,6 +2279,7 @@ mod tests {
                 sku: None,
                 net_qty: 1,
                 net_revenue_cents: -1250,
+                origin_type: OriginType::Manufactured,
             }],
         };
 
@@ -1330,5 +2320,240 @@ mod tests {
         assert!(json.contains("\"cutoffUtc\""));
         assert!(json.contains("\"offlineFallback\""));
         assert!(json.contains("\"offlineNotice\""));
+    }
+
+    #[test]
+    fn fixed_month_week_buckets_handle_28_29_30_and_31_days() {
+        let feb26 = fixed_month_week_buckets(2026, 2);
+        assert_eq!(feb26.len(), 4);
+        assert_eq!(feb26[3], (4, 22, 28, "22–28".to_string()));
+
+        let feb24 = fixed_month_week_buckets(2024, 2);
+        assert_eq!(feb24.len(), 5);
+        assert_eq!(feb24[4], (5, 29, 29, "29".to_string()));
+
+        let apr26 = fixed_month_week_buckets(2026, 4);
+        assert_eq!(apr26.len(), 5);
+        assert_eq!(apr26[4], (5, 29, 30, "29–30".to_string()));
+
+        let dec26 = fixed_month_week_buckets(2026, 12);
+        assert_eq!(dec26.len(), 5);
+        assert_eq!(dec26[4], (5, 29, 31, "29–31".to_string()));
+    }
+
+    #[test]
+    fn executive_summary_origin_breakdown_pace_and_whatsapp_summary() {
+        let tz = ReportTimezone::new(Some("UTC"), Some(0));
+        let mut jeans = sample_line(1, "Vaquero Bleach 32", Some("Caballero > Vaquero"), Some("Bleach"), Some("32"), 4, 200_000);
+        jeans.store_id = "s1".into();
+        jeans.store_name = "Blanco".into();
+        jeans.occurred_at_utc = Some("2026-12-03T12:00:00Z".into());
+
+        let mut bastilla = sample_line(2, "Bastillas", Some("Servicios > Bastillas"), None, None, 3, 15_000);
+        bastilla.store_id = "s1".into();
+        bastilla.store_name = "Blanco".into();
+        bastilla.origin_type = OriginType::Service;
+        bastilla.occurred_at_utc = Some("2026-12-10T12:00:00Z".into());
+
+        let mut camisa = sample_line(3, "Camisa", Some("Reventa > Camisas"), Some("Negro"), Some("M"), 2, 80_000);
+        camisa.store_id = "s2".into();
+        camisa.store_name = "Allende".into();
+        camisa.origin_type = OriginType::Resale;
+        camisa.occurred_at_utc = Some("2026-12-29T12:00:00Z".into());
+
+        let mut prior = sample_line(4, "Vaquero 32", Some("Caballero > Vaquero"), Some("Bleach"), Some("32"), 10, 400_000);
+        prior.store_id = "s1".into();
+        prior.store_name = "Blanco".into();
+        prior.occurred_at_utc = Some("2025-12-05T12:00:00Z".into());
+
+        let branches = vec![
+            BranchSalesAggregateInput {
+                store_id: "s1".into(),
+                store_code: "BL".into(),
+                store_name: "Blanco".into(),
+                ytd_revenue_cents: 600_000,
+                ytd_qty: 20,
+                prior_year_full_revenue_cents: 1_000_000,
+                prior_year_ytd_revenue_cents: 500_000,
+                open_layaways_cents: 50_000,
+            },
+            BranchSalesAggregateInput {
+                store_id: "s2".into(),
+                store_code: "AL".into(),
+                store_name: "Allende".into(),
+                ytd_revenue_cents: 400_000,
+                ytd_qty: 10,
+                prior_year_full_revenue_cents: 1_000_000,
+                prior_year_ytd_revenue_cents: 450_000,
+                open_layaways_cents: 25_000,
+            },
+        ];
+
+        let cur = vec![jeans, bastilla, camisa];
+        let exec = build_executive_summary(
+            &cur,
+            &[prior.clone()],
+            branches.clone(),
+            Some((2026, 12)),
+            tz,
+            "dic 2025",
+            5,
+            3,
+            295_000,
+            9,
+        );
+        assert_eq!(exec.origin_breakdown.manufactured_revenue_cents, 200_000);
+        assert_eq!(exec.origin_breakdown.manufactured_qty, 4);
+        assert_eq!(exec.origin_breakdown.service_bastillas_revenue_cents, 15_000);
+        assert_eq!(exec.origin_breakdown.service_bastillas_qty, 3);
+        assert_eq!(exec.origin_breakdown.propio_taller_revenue_cents, 215_000);
+        assert_eq!(exec.origin_breakdown.resale_revenue_cents, 80_000);
+        assert_eq!(exec.origin_breakdown.resale_qty, 2);
+
+        assert_eq!(exec.yoy_revenue_delta_cents, -105_000);
+        assert_eq!(exec.remaining_to_match_prior_cents, 105_000);
+        assert_eq!(exec.daily_pace_needed_cents, 21_000);
+        assert!(exec.pace_baseline_label.contains("Falta para igualar"));
+        assert!((exec.ytd_annual_progress_pct.unwrap() - 50.0).abs() < 0.01);
+        assert_eq!(exec.open_layaways_total_cents, 75_000);
+        assert_eq!(exec.weekly_buckets.len(), 5);
+        assert_eq!(exec.weekly_buckets[0].current_revenue_cents, 200_000);
+        assert_eq!(exec.weekly_buckets[0].prior_year_revenue_cents, 400_000);
+        assert_eq!(exec.weekly_buckets[4].current_revenue_cents, 80_000);
+
+        let met = build_executive_summary(
+            &cur,
+            &[prior],
+            branches,
+            Some((2026, 12)),
+            tz,
+            "dic 2025",
+            5,
+            3,
+            500_000,
+            12,
+        );
+        assert_eq!(met.remaining_to_match_prior_cents, 0);
+        assert_eq!(met.daily_pace_needed_cents, 0);
+        assert!(met.pace_baseline_label.contains("superada"));
+
+        let report = SalesReportResponseDto {
+            start_utc: "2026-12-01T00:00:00Z".into(),
+            end_utc: "2027-01-01T00:00:00Z".into(),
+            store_id: None,
+            store_name: "Todas las tiendas".into(),
+            group_by: SalesGroupBy::Category,
+            total_net_qty: 9,
+            total_net_revenue_cents: 295_000,
+            offline_fallback: false,
+            offline_notice: None,
+            rows: Vec::new(),
+            individual_sales: Vec::new(),
+            heatmap: SalesHeatmapDto::default(),
+            total_sale_transactions: 3,
+            approx_timestamp_count: 0,
+            missing_timestamp_count: 0,
+            resolved_timezone: "UTC".into(),
+            executive_summary: Some(exec),
+            programacion_rows: Vec::new(),
+            store_freshness: Vec::new(),
+            whatsapp_summary_text: None,
+            branch_columns: vec![
+                BranchPeriodMetricDto {
+                    store_id: "s1".into(),
+                    store_code: "BL".into(),
+                    store_name: "Blanco".into(),
+                    revenue_cents: 215_000,
+                    qty: 7,
+                },
+                BranchPeriodMetricDto {
+                    store_id: "s2".into(),
+                    store_code: "AL".into(),
+                    store_name: "Allende".into(),
+                    revenue_cents: 80_000,
+                    qty: 2,
+                },
+            ],
+        };
+        let wa = format_whatsapp_summary(&report, "Diciembre 2026");
+        assert!(wa.contains("$2,950.00"));
+        assert!(wa.contains("9 piezas"));
+        assert!(wa.contains("Propio / Taller"));
+        assert!(wa.contains("Bastillas"));
+        assert!(wa.contains("Reventa"));
+        assert!(wa.contains("Apartados abiertos"));
+    }
+
+    #[test]
+    fn programacion_rows_exclude_service_resale_and_sort_sizes_numerically() {
+        let mut l1 = sample_line(1, "Vaquero Bleach 38", Some("Caballero > Vaquero"), Some("Bleach"), Some("38"), 2, 100_000);
+        l1.store_id = "s1".into();
+        let mut l2 = sample_line(2, "Vaquero Bleach 28", Some("Caballero > Vaquero"), Some("Bleach"), Some("28"), 6, 300_000);
+        l2.store_id = "s2".into();
+        let mut bastilla = sample_line(3, "Bastillas", Some("Servicios > Bastillas"), None, None, 10, 50_000);
+        bastilla.origin_type = OriginType::Service;
+        bastilla.store_id = "s1".into();
+        let mut camisa = sample_line(4, "Camisa", Some("Reventa > Camisas"), Some("Bleach"), Some("32"), 5, 120_000);
+        camisa.origin_type = OriginType::Resale;
+        camisa.store_id = "s1".into();
+
+        let stock = vec![
+            ProgramacionStockInput {
+                store_id: "s1".into(),
+                store_code: "BL".into(),
+                store_name: "Blanco".into(),
+                category: "Caballero > Vaquero".into(),
+                product_name: "Vaquero Bleach 38".into(),
+                color: Some("Bleach".into()),
+                size: Some("38".into()),
+                origin_type: OriginType::Manufactured,
+                available_qty: 12,
+            },
+            ProgramacionStockInput {
+                store_id: "s2".into(),
+                store_code: "AL".into(),
+                store_name: "Allende".into(),
+                category: "Caballero > Vaquero".into(),
+                product_name: "Vaquero Bleach 28".into(),
+                color: Some("Bleach".into()),
+                size: Some("28".into()),
+                origin_type: OriginType::Manufactured,
+                available_qty: 4,
+            },
+            ProgramacionStockInput {
+                store_id: "s1".into(),
+                store_code: "BL".into(),
+                store_name: "Blanco".into(),
+                category: "Servicios > Bastillas".into(),
+                product_name: "Bastillas".into(),
+                color: None,
+                size: None,
+                origin_type: OriginType::Service,
+                available_qty: 99,
+            },
+        ];
+        let stores = vec![
+            ("s1".into(), "BL".into(), "Blanco".into()),
+            ("s2".into(), "AL".into(), "Allende".into()),
+            ("s3".into(), "AC".into(), "Acuña".into()),
+        ];
+
+        let rows = build_programacion_rows(&[l1, l2, bastilla, camisa], &stock, &stores, 4.0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].line_label, "Caballero > Vaquero");
+        assert_eq!(rows[0].wash_label, "Bleach");
+        assert_eq!(rows[0].sold_qty, 8);
+        assert_eq!(rows[0].available_stock_3_stores, 16);
+        assert!((rows[0].weekly_run_rate - 2.0).abs() < 0.001);
+        assert!((rows[0].weeks_of_cover.unwrap() - 8.0).abs() < 0.001);
+        assert!((rows[0].branch_shares[0].share_pct - 25.0).abs() < 0.01);
+        assert!((rows[0].branch_shares[1].share_pct - 75.0).abs() < 0.01);
+        assert_eq!(rows[0].size_curve.len(), 2);
+        assert_eq!(rows[0].size_curve[0].size, "28");
+        assert_eq!(rows[0].size_curve[1].size, "38");
+        assert_eq!(
+            serde_json::to_string(&SalesGroupBy::Programacion).unwrap(),
+            "\"programacion\""
+        );
     }
 }

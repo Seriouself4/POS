@@ -74,6 +74,77 @@ pub fn classify_fabric_color(raw_color: Option<&str>) -> FabricColorClassificati
     }
 }
 
+/// Extracts a reporting wash group label from `raw_color` and/or `product_name`.
+pub fn extract_wash_group(raw_color: Option<&str>, product_name: &str) -> String {
+    let color_norm = normalize_color(raw_color.unwrap_or_default());
+    let name_norm = normalize_color(product_name);
+    let color_tokens: Vec<&str> = color_norm.split_whitespace().collect();
+    let name_tokens: Vec<&str> = name_norm.split_whitespace().collect();
+
+    let has_hs_in = |tokens: &[&str]| {
+        tokens
+            .iter()
+            .any(|t| matches!(*t, "hs" | "handsand" | "hsstone" | "hsbleach" | "hssuav" | "hssuavizado"))
+            || tokens.windows(2).any(|p| p == ["hand", "sand"])
+    };
+    let has_hs = has_hs_in(&color_tokens) || has_hs_in(&name_tokens);
+
+    let detect = |norm: &str, tokens: &[&str]| -> Option<&'static str> {
+        let has = |choices: &[&str]| tokens.iter().any(|t| choices.contains(t));
+        if norm.contains("acid wash") || has(&["acid", "deslavado"]) {
+            return Some("Acid Wash");
+        }
+        if norm.contains("dark stone")
+            || norm.contains("stone dark")
+            || norm.contains("stone obscuro")
+            || norm.contains("stone oscuro")
+        {
+            return Some("Dark Stone");
+        }
+        if norm.contains("sky blue") || has(&["skyblue"]) {
+            return Some("Sky Blue");
+        }
+        if has(&["dirthy", "dirty", "dirthi", "derty"]) {
+            return Some("Dirthy");
+        }
+        if has(&["bleach", "blich", "blech", "blch", "bleac", "hsbleach"]) {
+            return Some(if has_hs { "HS Bleach" } else { "Bleach" });
+        }
+        if has(&["stone", "ston", "damstone", "hsstone"]) {
+            return Some(if has_hs { "HS Stone" } else { "Stone" });
+        }
+        if has(&[
+            "suavizado",
+            "suav",
+            "suavisado",
+            "suabisado",
+            "suvizado",
+            "siavizado",
+            "hssuav",
+            "hssuavizado",
+        ]) {
+            return Some(if has_hs { "HS Suavizado" } else { "Suavizado" });
+        }
+        if has(&["black", "negro", "negra"]) {
+            return Some("Black");
+        }
+        if has(&["indigo", "azul", "mezclilla"]) {
+            return Some("Indigo");
+        }
+        if has(&[
+            "khaki", "kaki", "kaqui", "khaky", "caqui", "beige", "arena", "camel", "crema", "hueso",
+        ]) {
+            return Some("Khaki / Beige");
+        }
+        None
+    };
+
+    detect(&color_norm, &color_tokens)
+        .or_else(|| detect(&name_norm, &name_tokens))
+        .unwrap_or("Otro")
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +166,26 @@ mod tests {
             assert_eq!(classify_fabric_color(Some(input)).color_tela, expected);
         }
         assert!(classify_fabric_color(Some("stone_str hand-sand")).has_hand_sand);
+    }
+
+    #[test]
+    fn wash_group_extraction() {
+        assert_eq!(extract_wash_group(Some("Bleach"), "Bleach Vaquero 32"), "Bleach");
+        assert_eq!(extract_wash_group(Some("HS Bleach"), "HS Bleach 32"), "HS Bleach");
+        assert_eq!(extract_wash_group(None, "Damstone 34"), "Stone");
+        assert_eq!(extract_wash_group(Some("Stone"), "HS Stone Vaquero 32"), "HS Stone");
+        assert_eq!(extract_wash_group(Some("Dark Stone"), "Vaquero 32"), "Dark Stone");
+        assert_eq!(extract_wash_group(None, "Siavizado Vaquero 32"), "Suavizado");
+        assert_eq!(
+            extract_wash_group(None, "HS Suavizado Vaquero 12 Oz 40"),
+            "HS Suavizado"
+        );
+        assert_eq!(extract_wash_group(Some("dirthi"), "Vaquero 32"), "Dirthy");
+        assert_eq!(extract_wash_group(Some("acid wash"), "Vaquero"), "Acid Wash");
+        assert_eq!(extract_wash_group(Some("sky blue"), "Vaquero"), "Sky Blue");
+        assert_eq!(extract_wash_group(Some("negro"), "Vaquero"), "Black");
+        assert_eq!(extract_wash_group(Some("indigo"), "Vaquero"), "Indigo");
+        assert_eq!(extract_wash_group(Some("khaki"), "Gabardina"), "Khaki / Beige");
+        assert_eq!(extract_wash_group(None, "Chamarra"), "Otro");
     }
 }

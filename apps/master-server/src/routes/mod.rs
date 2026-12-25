@@ -90,6 +90,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/sync/push", post(sync::push_events))
         .route("/api/v1/sync/pull", get(sync::pull_events))
         .route(
+            "/api/v1/sync/archive-catchup",
+            get(sync::archive_catchup),
+        )
+        .route(
             "/api/v1/admin/stores",
             get(admin::list_stores).post(admin::upsert_store),
         )

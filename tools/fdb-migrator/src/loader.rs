@@ -227,6 +227,7 @@ struct StoreRow {
 struct DepartmentRow {
     id: Uuid,
     name: String,
+    origin_type: String,
     updated_at: DateTime<Utc>,
 }
 
@@ -238,6 +239,7 @@ struct ProductRow {
     barcode: String,
     name: String,
     department_id: Option<Uuid>,
+    origin_type: Option<String>,
     cost_cents: i64,
     price_cents: i64,
     wholesale_cents: i64,
@@ -419,7 +421,7 @@ struct MigrationBundle {
     cash_movements: Vec<CashMovementRow>,
 }
 
-fn normalize_payment_method(raw: &str) -> String {
+pub(crate) fn normalize_payment_method(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "cash" | "card" | "transfer" | "voucher" | "credit_applied" => {
             raw.trim().to_ascii_lowercase()
@@ -428,7 +430,7 @@ fn normalize_payment_method(raw: &str) -> String {
     }
 }
 
-fn normalize_movement_type(raw: &str) -> String {
+pub(crate) fn normalize_movement_type(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "in" | "out" | "layaway_payment" => raw.trim().to_ascii_lowercase(),
         _ => "in".to_string(),
@@ -534,10 +536,18 @@ fn build_migration_bundle(
             return;
         }
         let key = trimmed.to_lowercase();
-        let row = dept_by_norm.entry(key).or_insert_with(|| DepartmentRow {
-            id: deterministic_uuid("department", &trimmed.to_lowercase()),
-            name: trimmed.to_string(),
-            updated_at: now,
+        let row = dept_by_norm.entry(key).or_insert_with(|| {
+            let origin = if pos_core::catalog_normalize::CANONICAL_CATEGORIES.contains(&trimmed) {
+                pos_core::catalog_normalize::default_origin_for_category(trimmed)
+            } else {
+                pos_core::catalog_normalize::classify_category_and_origin("", Some(trimmed)).1
+            };
+            DepartmentRow {
+                id: deterministic_uuid("department", &trimmed.to_lowercase()),
+                name: trimmed.to_string(),
+                origin_type: origin.as_str().to_string(),
+                updated_at: now,
+            }
         });
         dept_id_by_raw_name.insert(trimmed.to_string(), row.id);
     };
@@ -553,6 +563,10 @@ fn build_migration_bundle(
         }
     }
     let departments: Vec<DepartmentRow> = dept_by_norm.into_values().collect();
+    let dept_origin_by_id: HashMap<Uuid, &str> = departments
+        .iter()
+        .map(|d| (d.id, d.origin_type.as_str()))
+        .collect();
 
     // Canonical products + alias barcode index + initial store inventory
     let mut products = Vec::with_capacity(dedup.canonical_products.len());
@@ -579,6 +593,19 @@ fn build_migration_bundle(
             .unwrap_or(master_store_id);
         let min_stock = cp.min_stock.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
 
+        let prod_origin = pos_core::catalog_normalize::classify_category_and_origin(
+            &cp.name,
+            cp.department_name.as_deref(),
+        )
+        .1
+        .as_str();
+        let dept_origin = department_id.and_then(|id| dept_origin_by_id.get(&id).copied());
+        let origin_type = if dept_origin == Some(prod_origin) {
+            None
+        } else {
+            Some(prod_origin.to_string())
+        };
+
         products.push(ProductRow {
             id: prod_id,
             barcode: cp.barcode.clone(),
@@ -586,6 +613,7 @@ fn build_migration_bundle(
             size: cp.size.clone(),
             color: cp.color.clone(),
             department_id,
+            origin_type,
             cost_cents: cp.cost_cents.cents(),
             price_cents: cp.price_cents.cents(),
             wholesale_cents: cp.wholesale_cents.cents(),
@@ -654,6 +682,7 @@ fn build_migration_bundle(
                 size: None,
                 color: None,
                 department_id: None,
+                origin_type: None,
                 cost_cents: 0,
                 price_cents: unit_price_cents,
                 wholesale_cents: 0,
@@ -940,10 +969,11 @@ async fn load_postgres(
         let token = generate_store_bearer_token();
         let token_hash = pos_core::crypto::sha256_hex(token.as_bytes());
         sqlx::query(
-            "INSERT INTO stores (id, code, name, role, api_token_hash, is_active, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $6)
+            "INSERT INTO stores (id, code, name, role, api_token_hash, is_active, last_sync_at, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $6, $6)
              ON CONFLICT (id) DO UPDATE
              SET api_token_hash = EXCLUDED.api_token_hash,
+                 last_sync_at = EXCLUDED.last_sync_at,
                  updated_at = EXCLUDED.updated_at",
         )
         .bind(s.id)
@@ -954,17 +984,28 @@ async fn load_postgres(
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        sqlx::query(
+            "INSERT INTO app_settings (store_id, key, value_json, updated_at)
+             VALUES ($1, 'archive_revision', $2, $3)
+             ON CONFLICT (store_id, key) DO NOTHING",
+        )
+        .bind(s.id)
+        .bind(serde_json::json!(1))
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
         store_tokens.insert(s.id, token);
     }
 
     for d in &bundle.departments {
         sqlx::query(
-            "INSERT INTO departments (id, name, updated_at, deleted_at)
-             VALUES ($1, $2, $3, NULL)
+            "INSERT INTO departments (id, name, origin_type, updated_at, deleted_at)
+             VALUES ($1, $2, $3, $4, NULL)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(d.id)
         .bind(&d.name)
+        .bind(&d.origin_type)
         .bind(d.updated_at)
         .execute(&mut *tx)
         .await?;
@@ -973,16 +1014,17 @@ async fn load_postgres(
     for p in &bundle.products {
         sqlx::query(
             "INSERT INTO products (
-                id, barcode, name, department_id, cost_cents, price_cents, wholesale_cents,
+                id, barcode, name, department_id, origin_type, cost_cents, price_cents, wholesale_cents,
                 wholesale_min_qty, tracks_inventory, min_stock, price_updated_at,
                 price_updated_by_store_id, is_active, created_at, updated_at, size, color
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
              ON CONFLICT (id) DO NOTHING",
         )
         .bind(p.id)
         .bind(&p.barcode)
         .bind(&p.name)
         .bind(p.department_id)
+        .bind(&p.origin_type)
         .bind(p.cost_cents)
         .bind(p.price_cents)
         .bind(p.wholesale_cents)
@@ -1256,8 +1298,8 @@ fn export_store_sqlite(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO stores (id, code, name, role, is_active, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
+            "INSERT INTO stores (id, code, name, role, is_active, last_sync_at, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5, ?5)",
         )?;
         for s in &bundle.stores {
             stmt.execute(params![s.id.to_string(), s.code, s.name, s.role, now_str,])?;
@@ -1266,21 +1308,26 @@ fn export_store_sqlite(
 
     {
         let mut stmt = tx.prepare(
-            "INSERT INTO departments (id, name, updated_at, deleted_at)
-             VALUES (?1, ?2, ?3, NULL)",
+            "INSERT INTO departments (id, name, origin_type, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?4, NULL)",
         )?;
         for d in &bundle.departments {
-            stmt.execute(params![d.id.to_string(), d.name, d.updated_at.to_rfc3339(),])?;
+            stmt.execute(params![
+                d.id.to_string(),
+                d.name,
+                d.origin_type,
+                d.updated_at.to_rfc3339(),
+            ])?;
         }
     }
 
     {
         let mut stmt = tx.prepare(
             "INSERT INTO products (
-                id, barcode, name, department_id, cost_cents, price_cents, wholesale_cents,
+                id, barcode, name, department_id, origin_type, cost_cents, price_cents, wholesale_cents,
                 wholesale_min_qty, tracks_inventory, min_stock, price_updated_at,
                 price_updated_by_store_id, is_active, created_at, updated_at, size, color
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         )?;
         for p in &bundle.products {
             stmt.execute(params![
@@ -1288,6 +1335,7 @@ fn export_store_sqlite(
                 p.barcode,
                 p.name,
                 p.department_id.map(|u| u.to_string()),
+                p.origin_type,
                 p.cost_cents,
                 p.price_cents,
                 p.wholesale_cents,
@@ -1331,11 +1379,7 @@ fn export_store_sqlite(
             "INSERT INTO store_inventory (store_id, product_id, quantity, min_stock, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for inv in bundle
-            .inventory
-            .iter()
-            .filter(|r| r.store_id == target_store_id)
-        {
+        for inv in &bundle.inventory {
             stmt.execute(params![
                 inv.store_id.to_string(),
                 inv.product_id.to_string(),
@@ -1394,6 +1438,7 @@ fn export_store_sqlite(
         }
     }
 
+    let mut included_layaway_ids = HashSet::new();
     {
         let mut stmt = tx.prepare(
             "INSERT INTO layaways (
@@ -1405,12 +1450,14 @@ fn export_store_sqlite(
         for l in bundle
             .layaways
             .iter()
-            .filter(|r| r.store_id == target_store_id)
+            .filter(|r| r.store_id == target_store_id || r.status == "open" || r.status == "paid")
         {
+            let is_local = l.store_id == target_store_id;
+            included_layaway_ids.insert(l.id);
             stmt.execute(params![
                 l.id.to_string(),
                 l.store_id.to_string(),
-                l.client_id.to_string(),
+                is_local.then(|| l.client_id.to_string()),
                 l.client_name_snapshot,
                 l.ticket_number,
                 l.status,
@@ -1420,7 +1467,11 @@ fn export_store_sqlite(
                 i32::from(l.stock_already_deducted),
                 l.opened_at.to_rfc3339(),
                 l.paid_at.map(|t| t.to_rfc3339()),
-                i32::from(l.is_readonly_archive),
+                if is_local {
+                    i32::from(l.is_readonly_archive)
+                } else {
+                    1
+                },
                 l.updated_at.to_rfc3339(),
             ])?;
         }
@@ -1436,7 +1487,7 @@ fn export_store_sqlite(
         for item in bundle
             .layaway_items
             .iter()
-            .filter(|r| r.store_id == target_store_id)
+            .filter(|r| included_layaway_ids.contains(&r.layaway_id))
         {
             stmt.execute(params![
                 item.id.to_string(),
@@ -1481,11 +1532,7 @@ fn export_store_sqlite(
                 total_cents, status, is_readonly_archive, sold_at, created_at
              ) VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
-        for t in bundle
-            .sales_tickets
-            .iter()
-            .filter(|r| r.store_id == target_store_id)
-        {
+        for t in &bundle.sales_tickets {
             stmt.execute(params![
                 t.id.to_string(),
                 t.store_id.to_string(),
@@ -1494,7 +1541,11 @@ fn export_store_sqlite(
                 t.discount_cents,
                 t.total_cents,
                 t.status,
-                i32::from(t.is_readonly_archive),
+                if t.store_id == target_store_id {
+                    i32::from(t.is_readonly_archive)
+                } else {
+                    1
+                },
                 t.sold_at.to_rfc3339(),
                 t.created_at.to_rfc3339(),
             ])?;
@@ -1508,11 +1559,7 @@ fn export_store_sqlite(
                 quantity, unit_price_cents, discount_cents, line_total_cents, used_wholesale
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
-        for item in bundle
-            .sales_ticket_items
-            .iter()
-            .filter(|r| r.store_id == target_store_id)
-        {
+        for item in &bundle.sales_ticket_items {
             stmt.execute(params![
                 item.id.to_string(),
                 item.ticket_id.to_string(),
@@ -1534,11 +1581,7 @@ fn export_store_sqlite(
                 id, ticket_id, payment_method, amount_cents, tendered_cents, change_cents, reference
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
-        for pm in bundle
-            .sales_mixed_payments
-            .iter()
-            .filter(|r| r.store_id == target_store_id)
-        {
+        for pm in &bundle.sales_mixed_payments {
             stmt.execute(params![
                 pm.id.to_string(),
                 pm.ticket_id.to_string(),
@@ -1615,6 +1658,14 @@ fn export_store_sqlite(
          VALUES (?1, '0', ?2)",
         params![sync_state_key, now_str],
     )?;
+    for s in &bundle.stores {
+        let rev_key = format!("archive_rev:{}", s.id);
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_state (key, value, updated_at)
+             VALUES (?1, '1', ?2)",
+            params![rev_key, now_str],
+        )?;
+    }
 
     let store_id_str = target_store_id.to_string();
     let app_settings = [
@@ -1920,5 +1971,310 @@ mod tests {
         };
         assert_eq!(get_setting("server_url"), "\"\"");
         assert_eq!(get_setting("sync_token"), "\"\"");
+    }
+
+    #[test]
+    fn export_bundle_writes_multi_store_archive_with_valid_foreign_keys() {
+        let dir = TempDir::new().unwrap();
+        let now = Utc::now();
+        let master_id = deterministic_uuid("store", "master");
+        let negro_id = deterministic_uuid("store", "negro");
+        let dept_id = deterministic_uuid("department", "reventa > camisas");
+        let prod_id = deterministic_uuid("product", "CAM1");
+        let client_negro = deterministic_uuid("client", "negro:1");
+        let lay_open = deterministic_uuid("layaway", "negro:1");
+        let lay_paid = deterministic_uuid("layaway", "negro:2");
+        let lay_cancelled = deterministic_uuid("layaway", "negro:3");
+        let ticket_negro = deterministic_uuid("sales_ticket", "negro:1");
+        let corte_negro = deterministic_uuid("corte", "negro:1");
+
+        let bundle = MigrationBundle {
+            cleaned: false,
+            outcomes: vec![],
+            stores: vec![
+                StoreRow {
+                    id: master_id,
+                    code: "master".to_string(),
+                    name: "Matriz".to_string(),
+                    role: "master".to_string(),
+                },
+                StoreRow {
+                    id: negro_id,
+                    code: "negro".to_string(),
+                    name: "Negro".to_string(),
+                    role: "satellite".to_string(),
+                },
+            ],
+            departments: vec![DepartmentRow {
+                id: dept_id,
+                name: "Reventa > Camisas".to_string(),
+                origin_type: "resale".to_string(),
+                updated_at: now,
+            }],
+            products: vec![ProductRow {
+                id: prod_id,
+                barcode: "CAM1".to_string(),
+                name: "Camisa Vaquera".to_string(),
+                size: None,
+                color: None,
+                department_id: Some(dept_id),
+                origin_type: None,
+                cost_cents: 1000,
+                price_cents: 2000,
+                wholesale_cents: 1800,
+                wholesale_min_qty: 1,
+                tracks_inventory: true,
+                min_stock: 0,
+                price_updated_at: now,
+                price_updated_by_store_id: master_id,
+                is_active: true,
+                created_at: now,
+                updated_at: now,
+            }],
+            stub_products_created: 0,
+            inventory: vec![InventoryRow {
+                store_id: negro_id,
+                product_id: prod_id,
+                quantity: 7,
+                min_stock: 1,
+                updated_at: now,
+            }],
+            inventory_movements: vec![InventoryMovementRow {
+                id: deterministic_uuid("inv_movement", "negro:CAM1"),
+                event_id: deterministic_uuid("inv_movement_event", "negro:CAM1"),
+                store_id: negro_id,
+                product_id: prod_id,
+                delta: 7,
+                reason: "master_adjustment".to_string(),
+                authorized_by_store_id: master_id,
+                created_at: now,
+            }],
+            clients: vec![ClientRow {
+                id: client_negro,
+                store_id: negro_id,
+                full_name: "Cliente Negro".to_string(),
+                phone: None,
+                address: None,
+                notes: None,
+                created_at: now,
+                updated_at: now,
+            }],
+            layaways: vec![
+                LayawayRow {
+                    id: lay_open,
+                    store_id: negro_id,
+                    client_id: client_negro,
+                    client_name_snapshot: "Cliente Abierto".to_string(),
+                    ticket_number: Some("LEG-1".to_string()),
+                    status: "open".to_string(),
+                    total_cents: 2000,
+                    paid_cents: 500,
+                    remaining_cents: 1500,
+                    stock_already_deducted: true,
+                    opened_at: now,
+                    paid_at: None,
+                    is_readonly_archive: false,
+                    updated_at: now,
+                },
+                LayawayRow {
+                    id: lay_paid,
+                    store_id: negro_id,
+                    client_id: client_negro,
+                    client_name_snapshot: "Cliente Pagado".to_string(),
+                    ticket_number: Some("LEG-2".to_string()),
+                    status: "paid".to_string(),
+                    total_cents: 2000,
+                    paid_cents: 2000,
+                    remaining_cents: 0,
+                    stock_already_deducted: true,
+                    opened_at: now,
+                    paid_at: Some(now),
+                    is_readonly_archive: false,
+                    updated_at: now,
+                },
+                LayawayRow {
+                    id: lay_cancelled,
+                    store_id: negro_id,
+                    client_id: client_negro,
+                    client_name_snapshot: "Cliente Cancelado".to_string(),
+                    ticket_number: Some("LEG-3".to_string()),
+                    status: "cancelled".to_string(),
+                    total_cents: 2000,
+                    paid_cents: 0,
+                    remaining_cents: 0,
+                    stock_already_deducted: true,
+                    opened_at: now,
+                    paid_at: None,
+                    is_readonly_archive: false,
+                    updated_at: now,
+                },
+            ],
+            layaway_items: vec![
+                LayawayItemRow {
+                    id: deterministic_uuid("layaway_item", "negro:1:0"),
+                    layaway_id: lay_open,
+                    store_id: negro_id,
+                    product_id: prod_id,
+                    barcode_snapshot: "CAM1".to_string(),
+                    product_name_snapshot: "Camisa Vaquera".to_string(),
+                    quantity: 1,
+                    unit_price_cents: 2000,
+                    line_total_cents: 2000,
+                },
+                LayawayItemRow {
+                    id: deterministic_uuid("layaway_item", "negro:3:0"),
+                    layaway_id: lay_cancelled,
+                    store_id: negro_id,
+                    product_id: prod_id,
+                    barcode_snapshot: "CAM1".to_string(),
+                    product_name_snapshot: "Camisa Vaquera".to_string(),
+                    quantity: 1,
+                    unit_price_cents: 2000,
+                    line_total_cents: 2000,
+                },
+            ],
+            layaway_payments: vec![],
+            layaways_written_off: 0,
+            sales_tickets: vec![SalesTicketRow {
+                id: ticket_negro,
+                store_id: negro_id,
+                ticket_number: "T-1".to_string(),
+                subtotal_cents: 2000,
+                discount_cents: 0,
+                total_cents: 2000,
+                status: "completed".to_string(),
+                is_readonly_archive: false,
+                sold_at: now,
+                created_at: now,
+            }],
+            sales_ticket_items: vec![SalesTicketItemRow {
+                id: deterministic_uuid("sales_ticket_item", "negro:1:0"),
+                ticket_id: ticket_negro,
+                store_id: negro_id,
+                product_id: prod_id,
+                barcode_snapshot: "CAM1".to_string(),
+                product_name_snapshot: "Camisa Vaquera".to_string(),
+                quantity: 1,
+                unit_price_cents: 2000,
+                discount_cents: 0,
+                line_total_cents: 2000,
+                used_wholesale: false,
+            }],
+            sales_mixed_payments: vec![SalesMixedPaymentRow {
+                id: deterministic_uuid("sales_mixed_payment", "negro:1:0"),
+                ticket_id: ticket_negro,
+                store_id: negro_id,
+                payment_method: "cash".to_string(),
+                amount_cents: 2000,
+                tendered_cents: 2000,
+                change_cents: 0,
+                reference: None,
+            }],
+            cortes: vec![CorteRow {
+                id: corte_negro,
+                store_id: negro_id,
+                opened_at: now,
+                closed_at: Some(now),
+                opening_cash_cents: 0,
+                cash_sales_cents: 2000,
+                card_sales_cents: 0,
+                other_sales_cents: 0,
+                layaway_payments_cents: 0,
+                cash_in_cents: 0,
+                cash_out_cents: 0,
+                expected_cash_cents: 2000,
+                counted_cash_cents: 2000,
+                difference_cents: 0,
+                is_readonly_archive: true,
+                notes: None,
+            }],
+            cash_movements: vec![CashMovementRow {
+                id: deterministic_uuid("cash_movement", "negro:1"),
+                store_id: negro_id,
+                corte_id: Some(corte_negro),
+                movement_type: "in".to_string(),
+                amount_cents: 500,
+                reason: "fondo".to_string(),
+                created_at: now,
+            }],
+        };
+
+        export_bundle_sqlite_dir(&bundle, now, dir.path(), "", None).unwrap();
+
+        let conn = Connection::open(dir.path().join("pos-master.db")).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        let fk_errors: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_errors, 0);
+
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("store_inventory"), 1);
+        assert_eq!(count("sales_tickets"), 1);
+        assert_eq!(count("sales_ticket_items"), 1);
+        assert_eq!(count("sales_mixed_payments"), 1);
+        assert_eq!(count("layaways"), 2);
+        assert_eq!(count("layaway_items"), 1);
+        assert_eq!(count("clients"), 0);
+        assert_eq!(count("cortes"), 0);
+        assert_eq!(count("cash_movements"), 0);
+        assert_eq!(count("inventory_movements"), 0);
+
+        let (cid, cash_id, readonly, snap): (Option<String>, Option<String>, i64, String) = conn
+            .query_row(
+                "SELECT client_id, cashier_id, is_readonly_archive, client_name_snapshot
+                 FROM layaways WHERE id = ?1",
+                params![lay_open.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(cid, None);
+        assert_eq!(cash_id, None);
+        assert_eq!(readonly, 1);
+        assert_eq!(snap, "Cliente Abierto");
+
+        let (t_cash_id, t_readonly): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT cashier_id, is_readonly_archive FROM sales_tickets WHERE id = ?1",
+                params![ticket_negro.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(t_cash_id, None);
+        assert_eq!(t_readonly, 1);
+
+        let last_sync: Option<String> = conn
+            .query_row(
+                "SELECT last_sync_at FROM stores WHERE id = ?1",
+                params![negro_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(last_sync.is_some());
+
+        let origin: String = conn
+            .query_row(
+                "SELECT origin_type FROM departments WHERE id = ?1",
+                params![dept_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(origin, "resale");
+
+        for sid in [master_id, negro_id] {
+            let rev: String = conn
+                .query_row(
+                    "SELECT value FROM sync_state WHERE key = ?1",
+                    params![format!("archive_rev:{sid}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(rev, "1");
+        }
     }
 }

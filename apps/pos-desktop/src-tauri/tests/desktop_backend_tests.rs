@@ -123,6 +123,7 @@ fn seed_product(state: &AppState, sku: &str, name: &str, price_cents: i64, stock
             cost_cents: price_cents / 2,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .expect("upsert_product");
@@ -434,6 +435,7 @@ async fn test_satellite_rejects_master_inventory_and_catalog_mutations() {
             cost_cents: 500,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -454,6 +456,7 @@ async fn test_satellite_rejects_master_inventory_and_catalog_mutations() {
             cost_cents: 40_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -474,6 +477,7 @@ async fn test_satellite_rejects_master_inventory_and_catalog_mutations() {
             cost_cents: 40_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -565,6 +569,7 @@ fn test_catalog_only_upsert_preserves_price_updated_at() {
             cost_cents: 25_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -762,6 +767,7 @@ fn test_upsert_product_without_sku_and_barcode_lookup() {
             cost_cents: 30_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -782,6 +788,7 @@ fn test_upsert_product_without_sku_and_barcode_lookup() {
             cost_cents: 32_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -1718,6 +1725,11 @@ async fn test_reports_satellite_rejection_all_commands() {
         approx_timestamp_count: 0,
         missing_timestamp_count: 0,
         resolved_timezone: "UTC".into(),
+        executive_summary: None,
+        programacion_rows: Vec::new(),
+        store_freshness: Vec::new(),
+        whatsapp_summary_text: None,
+        branch_columns: Vec::new(),
     };
     assert!(export_sales_report_csv_headless(
         &state,
@@ -1771,6 +1783,7 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
             cost_cents: 25_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -1788,6 +1801,7 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
             cost_cents: 25_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -1805,6 +1819,7 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
             cost_cents: 10_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -1915,7 +1930,7 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
 
     assert!(report_pc.offline_fallback);
     assert!(report_pc.offline_notice.is_some());
-    assert_eq!(report_pc.store_id.as_deref(), Some(DEFAULT_STORE_ID));
+    assert_eq!(report_pc.store_id, None);
     // Net: 2 (sale-00000000-0000-0000-0000-000000000001) + 1 (lay-00000000-0000-0000-0000-000000000002) + 1 (t-ex-new) - 1 (eri-1) = 3
     assert_eq!(report_pc.total_net_qty, 3);
     assert_eq!(report_pc.total_net_revenue_cents, 150_000);
@@ -1926,14 +1941,27 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
     );
     assert_eq!(report_pc.rows[0].color.as_deref(), Some("Azul"));
 
-    let individual = get_sales_report_headless(
+    let other_store_err = get_sales_report_headless(
         &state,
         "2026-06-10T00:00:00Z".into(),
         "2026-06-11T00:00:00Z".into(),
         Some("another-store".into()),
         pos_core::reports::SalesGroupBy::BySale,
-    ).await.unwrap();
-    assert_eq!(individual.store_id.as_deref(), Some(DEFAULT_STORE_ID));
+    )
+    .await
+    .unwrap_err();
+    assert!(other_store_err.contains("another-store"));
+
+    let individual = get_sales_report_headless(
+        &state,
+        "2026-06-10T00:00:00Z".into(),
+        "2026-06-11T00:00:00Z".into(),
+        None,
+        pos_core::reports::SalesGroupBy::BySale,
+    )
+    .await
+    .unwrap();
+    assert_eq!(individual.store_id, None);
     assert_eq!(individual.total_net_qty, report_pc.total_net_qty);
     assert_eq!(individual.individual_sales, report_pc.individual_sales);
     for key in [
@@ -1991,6 +2019,7 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
         sku: None,
         net_qty: 1,
         net_revenue_cents: 10_000,
+        origin_type: pos_core::catalog_normalize::OriginType::default(),
     });
 
     let export = export_sales_report_csv_headless(
@@ -2043,6 +2072,32 @@ async fn test_reports_offline_sales_aggregation_and_timestamps() {
             assert!(pos_core::reports::sales_report_to_csv(&local).contains(&format!(",{clock}:00,")));
         }
     }
+
+    // A reports_local-only actor remains strictly pinned to the local store offline.
+    install_local_session(&state, &["reports_local"], 1, "");
+    let pinned_other = get_sales_report_headless(
+        &state,
+        "2026-06-10T00:00:00Z".into(),
+        "2026-06-11T00:00:00Z".into(),
+        Some("another-store".into()),
+        pos_core::reports::SalesGroupBy::BySale,
+    )
+    .await
+    .unwrap();
+    assert!(pinned_other.offline_fallback);
+    assert_eq!(pinned_other.store_id.as_deref(), Some(DEFAULT_STORE_ID));
+
+    let pinned_all = get_sales_report_headless(
+        &state,
+        "2026-06-10T00:00:00Z".into(),
+        "2026-06-11T00:00:00Z".into(),
+        None,
+        pos_core::reports::SalesGroupBy::BySale,
+    )
+    .await
+    .unwrap();
+    assert!(pinned_all.offline_fallback);
+    assert_eq!(pinned_all.store_id.as_deref(), Some(DEFAULT_STORE_ID));
 }
 
 #[tokio::test]
@@ -2250,6 +2305,7 @@ fn test_query_product_stock_size_color_and_stock_known() {
             cost_cents: 10_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2267,6 +2323,7 @@ fn test_query_product_stock_size_color_and_stock_known() {
             cost_cents: 12_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2331,6 +2388,7 @@ fn test_outbox_persists_actor_grant_version_and_hmac_auth_json() {
             cost_cents: 45_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2415,6 +2473,7 @@ async fn test_sync_once_v2_quarantined_and_426_upgrade_required() {
             cost_cents: 5_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2504,6 +2563,7 @@ async fn test_sync_once_v2_quarantined_and_426_upgrade_required() {
             cost_cents: 8_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2559,6 +2619,7 @@ async fn test_non_uuid_legacy_outbox_event_quarantined_without_stalling_batch() 
                 cost_cents: 6_000,
                 active: true,
                 label_text: None,
+                origin_type: None,
             },
         )
         .unwrap();
@@ -2671,6 +2732,7 @@ fn test_label_text_crud_clamping_diff_classification_and_price_update_preserves(
             cost_cents: 8_000,
             active: true,
             label_text: Some("  Playera   con   texto   muy   largo  ".to_string()),
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2692,6 +2754,7 @@ fn test_label_text_crud_clamping_diff_classification_and_price_update_preserves(
             cost_cents: 8_000,
             active: true,
             label_text: created.label_text.clone(),
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2723,6 +2786,7 @@ fn test_label_text_crud_clamping_diff_classification_and_price_update_preserves(
             cost_cents: 8_000,
             active: true,
             label_text: Some("PLAYERA CORTA".to_string()),
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2753,6 +2817,7 @@ fn test_label_text_crud_clamping_diff_classification_and_price_update_preserves(
             cost_cents: 8_000,
             active: true,
             label_text: Some("   ".to_string()),
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2784,6 +2849,7 @@ async fn test_label_text_roundtrip_via_sync_snapshot_and_pull() {
             cost_cents: 20_000,
             active: true,
             label_text: Some("SUDADERA AZUL".to_string()),
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2801,6 +2867,7 @@ async fn test_label_text_roundtrip_via_sync_snapshot_and_pull() {
             cost_cents: 20_000,
             active: true,
             label_text: Some("SUDADERA AZUL".to_string()),
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2868,6 +2935,8 @@ async fn test_label_text_roundtrip_via_sync_snapshot_and_pull() {
         events: pull_events,
         latest_seq: 2,
         has_more: false,
+        archive_revisions: Default::default(),
+        store_freshness: Vec::new(),
     })
     .unwrap();
     let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2920,6 +2989,7 @@ fn test_generate_product_barcode_headless_unique_and_collision_safe() {
             cost_cents: 5_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2943,6 +3013,7 @@ fn test_generate_product_barcode_headless_unique_and_collision_safe() {
             cost_cents: 5_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -2970,6 +3041,7 @@ async fn test_print_product_label_headless_validation_grant_and_sink_isolation()
             cost_cents: 15_000,
             active: true,
             label_text: Some("PANT STRETCH 32".to_string()),
+            origin_type: None,
         },
     )
     .unwrap();
@@ -3282,6 +3354,7 @@ fn test_catalog_parse_vocab_evidence_based_models() {
             cost_cents: 20_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -3300,6 +3373,7 @@ fn test_catalog_parse_vocab_evidence_based_models() {
             cost_cents: 7_000,
             active: true,
             label_text: None,
+            origin_type: None,
         },
     )
     .unwrap();
@@ -4288,6 +4362,7 @@ fn seed_variant(
             cost_cents: 22_000,
             active,
             label_text: None,
+            origin_type: None,
         },
     )
     .expect("upsert_variant");

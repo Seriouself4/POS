@@ -314,7 +314,7 @@ describe('CatalogView Opción A layout, description parsing provenance, and gran
   it('requires a matching subcategory, resets it on department change and saves the full path', async () => {
     const onNotify = vi.fn();
     mockedIpc.upsertProduct.mockResolvedValueOnce({
-      ...ZERO_LEAD_PRODUCT, category: 'Dama > Cintura / Clásico',
+      ...ZERO_LEAD_PRODUCT, category: 'Dama > Clásico',
     });
     const { container } = render(
       <Grants.Provider value={ALL_GRANTS}>
@@ -335,13 +335,13 @@ describe('CatalogView Opción A layout, description parsing provenance, and gran
     fireEvent.submit(container.querySelector('form')!);
     expect(onNotify).toHaveBeenCalledWith(expect.stringMatching(/subcategoría/), true);
     expect(mockedIpc.upsertProduct).not.toHaveBeenCalled();
-    fireEvent.change(child, { target: { value: 'Cintura / Clásico' } });
+    fireEvent.change(child, { target: { value: 'Clásico' } });
     fireEvent.submit(container.querySelector('form')!);
     expect(mockedIpc.upsertProduct).toHaveBeenCalledWith({ input: expect.objectContaining({
-      category: 'Dama > Cintura / Clásico',
+      category: 'Dama > Clásico',
     }) });
     await waitFor(() => expect(container.querySelector('#prod-barcode')).toHaveValue(ZERO_LEAD_PRODUCT.barcode));
-    expect(child).toHaveValue('Cintura / Clásico');
+    expect(child).toHaveValue('Clásico');
   });
 
   it('keeps Talla/Color popovers closed after loading a product with Enter and renders store-stock-table with numeric headers', async () => {

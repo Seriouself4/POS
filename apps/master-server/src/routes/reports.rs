@@ -1,15 +1,18 @@
 //! Master-only admin reporting & live restock ("Por surtir") endpoints.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Offset, Utc};
+use pos_core::catalog_normalize::OriginType;
 use pos_core::reports::{
-    split_legacy_name_and_size, RawSaleLine, ReportTimezone, ResetRestockQueueResponseDto,
+    build_executive_summary, build_programacion_rows, format_whatsapp_summary,
+    split_legacy_name_and_size, BranchPeriodMetricDto, BranchSalesAggregateInput,
+    ProgramacionStockInput, RawSaleLine, ReportTimezone, ResetRestockQueueResponseDto,
     RestockQueueItemDto, RestockQueueResponseDto, SaleSourceType, SalesGroupBy,
-    SalesReportResponseDto,
+    SalesReportResponseDto, StoreFreshnessDto,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -79,204 +82,190 @@ pub struct ResetRestockQueueRequest {
     pub cutoff_utc: Option<DateTime<Utc>>,
 }
 
-/// `GET /api/v1/admin/reports/sales`
-pub async fn get_sales_report(
-    admin: AdminPrincipal,
-    State(state): State<AppState>,
-    Query(mut query): Query<SalesReportQuery>,
-) -> Result<Json<SalesReportResponseDto>, AdminError> {
-    if !admin.account.as_ref().is_some_and(|a| a.allows("reports")) {
-        query.store_id = Some(
-            admin
-                .store
-                .as_ref()
-                .ok_or_else(|| AdminError {
-                    status: StatusCode::FORBIDDEN,
-                    message: "Falta la tienda".into(),
-                })?
-                .store_id,
-        );
-    }
-    if query.end_utc <= query.start_utc {
-        return Err(AdminError {
-            status: StatusCode::BAD_REQUEST,
-            message: "end_utc must be strictly greater than start_utc".to_string(),
-        });
-    }
-
-    let store_name = match query.store_id {
-        Some(sid) => resolve_store_name(&state, sid).await?,
-        None => "Todas las sucursales".to_string(),
-    };
-    let mut conn = state
-        .pool
-        .acquire()
-        .await
-        .map_err(|e| internal_error("acquire audit conn failed", e))?;
-    crate::routes::accounts::audit(
-        &mut conn,
-        admin.actor,
-        admin.store.as_ref().map(|s| s.store_id).or(query.store_id),
-        "reports_sales",
-        query.store_id,
+const SALES_LINES_SQL: &str = "
+    -- Older exchange projections use server receipt time. Use the first
+    -- accepted event for this store and exchange, never a disputed event.
+    WITH exchange_times AS (
+        SELECT DISTINCT ON (origin_store_id, payload_json #>> '{data,exchange_id}')
+            origin_store_id, payload_json #>> '{data,exchange_id}' AS exchange_id, occurred_at
+        FROM sync_events
+        WHERE event_type = 'exchange_completed'
+          AND ($3::UUID IS NULL OR origin_store_id = $3)
+        ORDER BY origin_store_id, payload_json #>> '{data,exchange_id}', server_seq
+    ), report_exchanges AS (
+        SELECT e.id, e.store_id, e.new_ticket_id,
+               COALESCE(t.occurred_at, e.created_at) AS created_at
+        FROM exchanges e
+        LEFT JOIN exchange_times t
+          ON t.origin_store_id = e.store_id AND t.exchange_id = e.id::text
+        WHERE ($3::UUID IS NULL OR e.store_id = $3)
     )
-    .await
-    .map_err(|e| AdminError {
-        status: e.status,
-        message: e.message,
-    })?;
-    drop(conn);
+    SELECT
+        sti.product_id,
+        p.barcode,
+        COALESCE(p.sku, '') AS sku,
+        p.name,
+        d.name AS department_name,
+        p.color,
+        p.size,
+        COALESCE(p.origin_type, d.origin_type, 'manufactured') AS origin_type,
+        sti.quantity::BIGINT AS qty,
+        sti.line_total_cents::BIGINT AS revenue_cents,
+        'sale:' || st.id AS tx_id,
+        CASE WHEN st.is_readonly_archive THEN 'archive_sale' ELSE 'sale' END AS source_type,
+        st.ticket_number AS folio,
+        st.store_id,
+        s.name AS store_name,
+        st.sold_at AS occurred_at_utc,
+        st.is_readonly_archive AS is_readonly_archive
+    FROM sales_ticket_items sti
+    JOIN sales_tickets st ON st.id = sti.ticket_id
+    JOIN products p ON p.id = sti.product_id
+    JOIN stores s ON s.id = st.store_id
+    LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
+    WHERE st.status = 'completed'
+      AND st.sold_at >= $1::timestamptz - CASE WHEN st.is_readonly_archive THEN interval '24 hours' ELSE interval '0' END
+      AND st.sold_at < $2::timestamptz + CASE WHEN st.is_readonly_archive THEN interval '24 hours' ELSE interval '0' END
+      AND ($3::UUID IS NULL OR st.store_id = $3)
 
-    let sql = "
-        -- Older exchange projections use server receipt time. Use the first
-        -- accepted event for this store and exchange, never a disputed event.
-        WITH exchange_times AS (
-            SELECT DISTINCT ON (origin_store_id, payload_json #>> '{data,exchange_id}')
-                origin_store_id, payload_json #>> '{data,exchange_id}' AS exchange_id, occurred_at
-            FROM sync_events
-            WHERE event_type = 'exchange_completed'
-              AND ($3::UUID IS NULL OR origin_store_id = $3)
-            ORDER BY origin_store_id, payload_json #>> '{data,exchange_id}', server_seq
-        ), report_exchanges AS (
-            SELECT e.id, e.store_id, e.new_ticket_id,
-                   COALESCE(t.occurred_at, e.created_at) AS created_at
-            FROM exchanges e
-            LEFT JOIN exchange_times t
-              ON t.origin_store_id = e.store_id AND t.exchange_id = e.id::text
-            WHERE ($3::UUID IS NULL OR e.store_id = $3)
-        )
-        SELECT
-            sti.product_id,
-            p.barcode,
-            COALESCE(p.sku, '') AS sku,
-            p.name,
-            d.name AS department_name,
-            p.color,
-            p.size,
-            sti.quantity::BIGINT AS qty,
-            sti.line_total_cents::BIGINT AS revenue_cents,
-            'sale:' || st.id AS tx_id,
-            CASE WHEN st.is_readonly_archive THEN 'archive_sale' ELSE 'sale' END AS source_type,
-            st.ticket_number AS folio,
-            st.store_id,
-            s.name AS store_name,
-            st.sold_at AS occurred_at_utc,
-            st.is_readonly_archive AS is_readonly_archive
-        FROM sales_ticket_items sti
-        JOIN sales_tickets st ON st.id = sti.ticket_id
-        JOIN products p ON p.id = sti.product_id
-        JOIN stores s ON s.id = st.store_id
-        LEFT JOIN departments d ON d.id = p.department_id
-        WHERE st.status = 'completed'
-          AND st.sold_at >= $1::timestamptz - CASE WHEN st.is_readonly_archive THEN interval '24 hours' ELSE interval '0' END
-          AND st.sold_at < $2::timestamptz + CASE WHEN st.is_readonly_archive THEN interval '24 hours' ELSE interval '0' END
-          AND ($3::UUID IS NULL OR st.store_id = $3)
+    UNION ALL
 
-        UNION ALL
+    SELECT
+        li.product_id,
+        p.barcode,
+        COALESCE(p.sku, '') AS sku,
+        p.name,
+        d.name AS department_name,
+        p.color,
+        p.size,
+        COALESCE(p.origin_type, d.origin_type, 'manufactured') AS origin_type,
+        li.quantity::BIGINT AS qty,
+        li.line_total_cents::BIGINT AS revenue_cents,
+        'layaway:' || l.id AS tx_id,
+        'layaway_payoff' AS source_type,
+        l.ticket_number AS folio,
+        l.store_id,
+        s.name AS store_name,
+        COALESCE(l.paid_at, l.updated_at, l.opened_at) AS occurred_at_utc,
+        l.is_readonly_archive AS is_readonly_archive
+    FROM layaway_items li
+    JOIN layaways l ON l.id = li.layaway_id
+    JOIN products p ON p.id = li.product_id
+    JOIN stores s ON s.id = l.store_id
+    LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
+    WHERE l.status = 'paid'
+      AND COALESCE(l.paid_at, l.updated_at, l.opened_at) >= $1
+      AND COALESCE(l.paid_at, l.updated_at, l.opened_at) < $2
+      AND ($3::UUID IS NULL OR l.store_id = $3)
 
-        SELECT
-            li.product_id,
-            p.barcode,
-            COALESCE(p.sku, '') AS sku,
-            p.name,
-            d.name AS department_name,
-            p.color,
-            p.size,
-            li.quantity::BIGINT AS qty,
-            li.line_total_cents::BIGINT AS revenue_cents,
-            'layaway:' || l.id AS tx_id,
-            'layaway_payoff' AS source_type,
-            l.ticket_number AS folio,
-            l.store_id,
-            s.name AS store_name,
-            COALESCE(l.paid_at, l.updated_at, l.opened_at) AS occurred_at_utc,
-            l.is_readonly_archive AS is_readonly_archive
-        FROM layaway_items li
-        JOIN layaways l ON l.id = li.layaway_id
-        JOIN products p ON p.id = li.product_id
-        JOIN stores s ON s.id = l.store_id
-        LEFT JOIN departments d ON d.id = p.department_id
-        WHERE l.status = 'paid'
-          AND COALESCE(l.paid_at, l.updated_at, l.opened_at) >= $1
-          AND COALESCE(l.paid_at, l.updated_at, l.opened_at) < $2
-          AND ($3::UUID IS NULL OR l.store_id = $3)
+    UNION ALL
 
-        UNION ALL
-
-        SELECT
-            im.product_id,
-            p.barcode,
-            COALESCE(p.sku, '') AS sku,
-            p.name,
-            d.name AS department_name,
-            p.color,
-            p.size,
-            (-im.delta)::BIGINT AS qty,
-            ((-im.delta) * p.price_cents)::BIGINT AS revenue_cents,
-            COALESCE('exchange:' || ex.id, 'exchange_mov:' || im.id) AS tx_id,
-            'exchange_adjustment' AS source_type,
-            NULL AS folio,
-            im.store_id,
-            s.name AS store_name,
-            COALESCE(ex.created_at, im.created_at) AS occurred_at_utc,
-            false AS is_readonly_archive
-        FROM inventory_movements im
-        LEFT JOIN report_exchanges ex ON ex.id = im.reference_id AND ex.store_id = im.store_id
-        JOIN products p ON p.id = im.product_id
-        JOIN stores s ON s.id = im.store_id
-        LEFT JOIN departments d ON d.id = p.department_id
-        WHERE im.reason = 'exchange_out'
-          AND im.delta < 0
-          AND (
-              ex.id IS NULL
-              OR ex.new_ticket_id IS NULL
-              OR NOT EXISTS (
-                  SELECT 1 FROM sales_ticket_items sti WHERE sti.ticket_id = ex.new_ticket_id
-              )
+    SELECT
+        im.product_id,
+        p.barcode,
+        COALESCE(p.sku, '') AS sku,
+        p.name,
+        d.name AS department_name,
+        p.color,
+        p.size,
+        COALESCE(p.origin_type, d.origin_type, 'manufactured') AS origin_type,
+        (-im.delta)::BIGINT AS qty,
+        ((-im.delta) * p.price_cents)::BIGINT AS revenue_cents,
+        COALESCE('exchange:' || ex.id, 'exchange_mov:' || im.id) AS tx_id,
+        'exchange_adjustment' AS source_type,
+        NULL AS folio,
+        im.store_id,
+        s.name AS store_name,
+        COALESCE(ex.created_at, im.created_at) AS occurred_at_utc,
+        false AS is_readonly_archive
+    FROM inventory_movements im
+    LEFT JOIN report_exchanges ex ON ex.id = im.reference_id AND ex.store_id = im.store_id
+    JOIN products p ON p.id = im.product_id
+    JOIN stores s ON s.id = im.store_id
+    LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
+    WHERE im.reason = 'exchange_out'
+      AND im.delta < 0
+      AND (
+          ex.id IS NULL
+          OR ex.new_ticket_id IS NULL
+          OR NOT EXISTS (
+              SELECT 1 FROM sales_ticket_items sti WHERE sti.ticket_id = ex.new_ticket_id
           )
-          AND COALESCE(ex.created_at, im.created_at) >= $1
-          AND COALESCE(ex.created_at, im.created_at) < $2
-          AND ($3::UUID IS NULL OR im.store_id = $3)
+      )
+      AND COALESCE(ex.created_at, im.created_at) >= $1
+      AND COALESCE(ex.created_at, im.created_at) < $2
+      AND ($3::UUID IS NULL OR im.store_id = $3)
 
-        UNION ALL
+    UNION ALL
 
-        SELECT
-            eri.product_id,
-            p.barcode,
-            COALESCE(p.sku, '') AS sku,
-            p.name,
-            d.name AS department_name,
-            p.color,
-            p.size,
-            (-eri.quantity)::BIGINT AS qty,
-            (-eri.line_total_cents)::BIGINT AS revenue_cents,
-            'exchange:' || ex.id AS tx_id,
-            'exchange_adjustment' AS source_type,
-            NULL AS folio,
-            ex.store_id,
-            s.name AS store_name,
-            ex.created_at AS occurred_at_utc,
-            false AS is_readonly_archive
-        FROM exchange_returned_items eri
-        JOIN report_exchanges ex ON ex.id = eri.exchange_id
-        JOIN products p ON p.id = eri.product_id
-        JOIN stores s ON s.id = ex.store_id
-        LEFT JOIN departments d ON d.id = p.department_id
-        WHERE ex.created_at >= $1
-          AND ex.created_at < $2
-          AND ($3::UUID IS NULL OR ex.store_id = $3)
-    ";
+    SELECT
+        eri.product_id,
+        p.barcode,
+        COALESCE(p.sku, '') AS sku,
+        p.name,
+        d.name AS department_name,
+        p.color,
+        p.size,
+        COALESCE(p.origin_type, d.origin_type, 'manufactured') AS origin_type,
+        (-eri.quantity)::BIGINT AS qty,
+        (-eri.line_total_cents)::BIGINT AS revenue_cents,
+        'exchange:' || ex.id AS tx_id,
+        'exchange_adjustment' AS source_type,
+        NULL AS folio,
+        ex.store_id,
+        s.name AS store_name,
+        ex.created_at AS occurred_at_utc,
+        false AS is_readonly_archive
+    FROM exchange_returned_items eri
+    JOIN report_exchanges ex ON ex.id = eri.exchange_id
+    JOIN products p ON p.id = eri.product_id
+    JOIN stores s ON s.id = ex.store_id
+    LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
+    WHERE ex.created_at >= $1
+      AND ex.created_at < $2
+      AND ($3::UUID IS NULL OR ex.store_id = $3)
+";
 
-    let raw_rows = sqlx::query(sql)
-        .bind(query.start_utc)
-        .bind(query.end_utc)
-        .bind(query.store_id)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(|e| internal_error("query sales report failed", e))?;
+fn shift_utc_year_back(dt: DateTime<Utc>) -> DateTime<Utc> {
+    let target_year = dt.year() - 1;
+    let month = dt.month();
+    let day = if month == 2 && dt.day() == 29 {
+        28
+    } else {
+        dt.day()
+    };
+    let date = NaiveDate::from_ymd_opt(target_year, month, day)
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(target_year, 2, 28).expect("valid Feb 28"));
+    DateTime::<Utc>::from_naive_utc_and_offset(date.and_time(dt.time()), Utc)
+}
 
-    let mut raw_lines = Vec::with_capacity(raw_rows.len());
-    for row in raw_rows {
+fn local_midnight_to_utc(date: NaiveDate, offset: FixedOffset) -> DateTime<Utc> {
+    let naive = date.and_hms_opt(0, 0, 0).expect("valid midnight");
+    DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
+        - Duration::seconds(i64::from(offset.local_minus_utc()))
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let next_first = NaiveDate::from_ymd_opt(next_year, next_month, 1).expect("valid date");
+    let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid date");
+    (next_first - first).num_days() as u32
+}
+
+fn parse_raw_sale_lines(rows: Vec<sqlx::postgres::PgRow>) -> Result<Vec<RawSaleLine>, AdminError> {
+    let mut raw_lines = Vec::with_capacity(rows.len());
+    for row in rows {
+        let origin_raw: Option<String> = row
+            .try_get("origin_type")
+            .map_err(|e| internal_error("read origin_type", e))?;
+        let origin_type = origin_raw
+            .as_deref()
+            .and_then(OriginType::parse)
+            .unwrap_or_default();
         raw_lines.push(RawSaleLine {
             tx_id: row
                 .try_get("tx_id")
@@ -329,6 +318,7 @@ pub async fn get_sales_report(
             size: row
                 .try_get("size")
                 .map_err(|e| internal_error("read size", e))?,
+            origin_type,
             qty: row
                 .try_get("qty")
                 .map_err(|e| internal_error("read qty", e))?,
@@ -337,6 +327,440 @@ pub async fn get_sales_report(
                 .map_err(|e| internal_error("read revenue_cents", e))?,
         });
     }
+    Ok(raw_lines)
+}
+
+fn filter_lines_for_window(
+    lines: &[RawSaleLine],
+    start_utc: DateTime<Utc>,
+    end_utc: DateTime<Utc>,
+    tz: ReportTimezone,
+    include_approx: bool,
+) -> Vec<RawSaleLine> {
+    lines
+        .iter()
+        .filter(|line| {
+            let Some(ref raw_ts) = line.occurred_at_utc else {
+                return include_approx;
+            };
+            let Ok(stored) = DateTime::parse_from_rfc3339(raw_ts) else {
+                return include_approx;
+            };
+            let instant = if line.source_type == SaleSourceType::ArchiveSale {
+                match tz.ticket_instant(stored.to_utc()) {
+                    Some(t) => t,
+                    None => {
+                        let local_start = tz.local(start_utc).naive_local();
+                        let local_end = tz.local(end_utc).naive_local();
+                        return (local_start..local_end).contains(&stored.naive_utc());
+                    }
+                }
+            } else {
+                stored.to_utc()
+            };
+            instant >= start_utc && instant < end_utc
+        })
+        .cloned()
+        .collect()
+}
+
+/// `GET /api/v1/admin/reports/sales`
+pub async fn get_sales_report(
+    admin: AdminPrincipal,
+    State(state): State<AppState>,
+    Query(mut query): Query<SalesReportQuery>,
+) -> Result<Json<SalesReportResponseDto>, AdminError> {
+    if !admin.account.as_ref().is_some_and(|a| a.allows("reports")) {
+        query.store_id = Some(
+            admin
+                .store
+                .as_ref()
+                .ok_or_else(|| AdminError {
+                    status: StatusCode::FORBIDDEN,
+                    message: "Falta la tienda".into(),
+                })?
+                .store_id,
+        );
+    }
+    if query.end_utc <= query.start_utc {
+        return Err(AdminError {
+            status: StatusCode::BAD_REQUEST,
+            message: "end_utc must be strictly greater than start_utc".to_string(),
+        });
+    }
+
+    let store_name = match query.store_id {
+        Some(sid) => resolve_store_name(&state, sid).await?,
+        None => "Todas las sucursales".to_string(),
+    };
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(|e| internal_error("acquire audit conn failed", e))?;
+    crate::routes::accounts::audit(
+        &mut conn,
+        admin.actor,
+        admin.store.as_ref().map(|s| s.store_id).or(query.store_id),
+        "reports_sales",
+        query.store_id,
+    )
+    .await
+    .map_err(|e| AdminError {
+        status: e.status,
+        message: e.message,
+    })?;
+    drop(conn);
+
+    let tz = ReportTimezone::new(query.tz_name.as_deref(), query.tz_offset_minutes);
+    let include_approx = query.include_approx.unwrap_or(true);
+
+    // (a) Active stores + last_sync_at for freshness and store code lookups
+    let store_rows = sqlx::query(
+        "SELECT id, code, name, last_sync_at,
+                (last_sync_at IS NULL OR last_sync_at < NOW() - INTERVAL '2 hours') AS is_stale
+         FROM stores
+         WHERE is_active = true
+         ORDER BY code, name, id",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| internal_error("query store freshness failed", e))?;
+
+    let mut store_freshness = Vec::with_capacity(store_rows.len());
+    let mut store_code_by_id = HashMap::with_capacity(store_rows.len());
+    let mut active_store_tuples = Vec::with_capacity(store_rows.len());
+    for row in store_rows {
+        let id: Uuid = row
+            .try_get("id")
+            .map_err(|e| internal_error("read store id", e))?;
+        let code: String = row
+            .try_get("code")
+            .map_err(|e| internal_error("read store code", e))?;
+        let name: String = row
+            .try_get("name")
+            .map_err(|e| internal_error("read store name", e))?;
+        let last_sync_at: Option<DateTime<Utc>> = row
+            .try_get("last_sync_at")
+            .map_err(|e| internal_error("read last_sync_at", e))?;
+        let is_stale: bool = row
+            .try_get("is_stale")
+            .map_err(|e| internal_error("read is_stale", e))?;
+        let id_str = id.to_string();
+        store_code_by_id.insert(id_str.clone(), code.clone());
+        if query.store_id.is_none_or(|sid| sid == id) {
+            active_store_tuples.push((id_str.clone(), code.clone(), name.clone()));
+        }
+        store_freshness.push(StoreFreshnessDto {
+            store_id: id_str,
+            store_code: code,
+            store_name: name,
+            last_sync_at: last_sync_at.map(|ts| ts.to_rfc3339()),
+            is_stale,
+        });
+    }
+
+    // Current period sales lines
+    let raw_rows = sqlx::query(SALES_LINES_SQL)
+        .bind(query.start_utc)
+        .bind(query.end_utc)
+        .bind(query.store_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| internal_error("query sales report failed", e))?;
+    let raw_lines = parse_raw_sale_lines(raw_rows)?;
+    let current_filtered =
+        filter_lines_for_window(&raw_lines, query.start_utc, query.end_utc, tz, include_approx);
+
+    // (b) Prior-year sales lines (Feb 29 -> 28 safe)
+    let prior_start_utc = shift_utc_year_back(query.start_utc);
+    let prior_end_utc = shift_utc_year_back(query.end_utc);
+    let prior_rows = sqlx::query(SALES_LINES_SQL)
+        .bind(prior_start_utc)
+        .bind(prior_end_utc)
+        .bind(query.store_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| internal_error("query prior year sales report failed", e))?;
+    let prior_raw_lines = parse_raw_sale_lines(prior_rows)?;
+    let prior_filtered = filter_lines_for_window(
+        &prior_raw_lines,
+        prior_start_utc,
+        prior_end_utc,
+        tz,
+        include_approx,
+    );
+
+    // (c) Per-branch Jan-1 YTD, prior-year full, prior-year YTD aggregates + open layaways
+    let start_local = tz.local(query.start_utc);
+    let end_local = tz.local(query.end_utc);
+    let local_offset = end_local.offset().fix();
+    let period_end_inc = (end_local - Duration::seconds(1)).date_naive();
+    let period_start_date = start_local.date_naive();
+    let ref_year = period_end_inc.year();
+    let ytd_start_utc = local_midnight_to_utc(
+        NaiveDate::from_ymd_opt(ref_year, 1, 1).expect("valid Jan 1"),
+        local_offset,
+    );
+    let ytd_end_utc = query.end_utc;
+    let prior_year_full_start_utc = local_midnight_to_utc(
+        NaiveDate::from_ymd_opt(ref_year - 1, 1, 1).expect("valid prior Jan 1"),
+        local_offset,
+    );
+    let prior_year_full_end_utc = ytd_start_utc;
+    let prior_year_ytd_end_utc = shift_utc_year_back(query.end_utc);
+
+    let branch_agg_sql = "
+        WITH exchange_times AS (
+            SELECT DISTINCT ON (origin_store_id, payload_json #>> '{data,exchange_id}')
+                origin_store_id, payload_json #>> '{data,exchange_id}' AS exchange_id, occurred_at
+            FROM sync_events
+            WHERE event_type = 'exchange_completed'
+              AND ($6::UUID IS NULL OR origin_store_id = $6)
+            ORDER BY origin_store_id, payload_json #>> '{data,exchange_id}', server_seq
+        ), report_exchanges AS (
+            SELECT e.id, e.store_id, e.new_ticket_id,
+                   COALESCE(t.occurred_at, e.created_at) AS created_at
+            FROM exchanges e
+            LEFT JOIN exchange_times t
+              ON t.origin_store_id = e.store_id AND t.exchange_id = e.id::text
+            WHERE ($6::UUID IS NULL OR e.store_id = $6)
+        ), combined_lines AS (
+            SELECT st.store_id,
+                   sti.quantity::BIGINT AS qty,
+                   sti.line_total_cents::BIGINT AS revenue_cents,
+                   st.sold_at AS occurred_at_utc
+            FROM sales_ticket_items sti
+            JOIN sales_tickets st ON st.id = sti.ticket_id
+            WHERE st.status = 'completed'
+              AND st.sold_at >= $1
+              AND st.sold_at < $2
+              AND ($6::UUID IS NULL OR st.store_id = $6)
+
+            UNION ALL
+
+            SELECT l.store_id,
+                   li.quantity::BIGINT AS qty,
+                   li.line_total_cents::BIGINT AS revenue_cents,
+                   COALESCE(l.paid_at, l.updated_at, l.opened_at) AS occurred_at_utc
+            FROM layaway_items li
+            JOIN layaways l ON l.id = li.layaway_id
+            WHERE l.status = 'paid'
+              AND COALESCE(l.paid_at, l.updated_at, l.opened_at) >= $1
+              AND COALESCE(l.paid_at, l.updated_at, l.opened_at) < $2
+              AND ($6::UUID IS NULL OR l.store_id = $6)
+
+            UNION ALL
+
+            SELECT im.store_id,
+                   (-im.delta)::BIGINT AS qty,
+                   ((-im.delta) * p.price_cents)::BIGINT AS revenue_cents,
+                   COALESCE(ex.created_at, im.created_at) AS occurred_at_utc
+            FROM inventory_movements im
+            LEFT JOIN report_exchanges ex ON ex.id = im.reference_id AND ex.store_id = im.store_id
+            JOIN products p ON p.id = im.product_id
+            WHERE im.reason = 'exchange_out'
+              AND im.delta < 0
+              AND (
+                  ex.id IS NULL
+                  OR ex.new_ticket_id IS NULL
+                  OR NOT EXISTS (
+                      SELECT 1 FROM sales_ticket_items sti WHERE sti.ticket_id = ex.new_ticket_id
+                  )
+              )
+              AND COALESCE(ex.created_at, im.created_at) >= $1
+              AND COALESCE(ex.created_at, im.created_at) < $2
+              AND ($6::UUID IS NULL OR im.store_id = $6)
+
+            UNION ALL
+
+            SELECT ex.store_id,
+                   (-eri.quantity)::BIGINT AS qty,
+                   (-eri.line_total_cents)::BIGINT AS revenue_cents,
+                   ex.created_at AS occurred_at_utc
+            FROM exchange_returned_items eri
+            JOIN report_exchanges ex ON ex.id = eri.exchange_id
+            WHERE ex.created_at >= $1
+              AND ex.created_at < $2
+              AND ($6::UUID IS NULL OR ex.store_id = $6)
+        ), branch_sales AS (
+            SELECT
+                store_id,
+                COALESCE(SUM(revenue_cents) FILTER (WHERE occurred_at_utc >= $3 AND occurred_at_utc < $2), 0)::BIGINT AS ytd_revenue_cents,
+                COALESCE(SUM(qty) FILTER (WHERE occurred_at_utc >= $3 AND occurred_at_utc < $2), 0)::BIGINT AS ytd_qty,
+                COALESCE(SUM(revenue_cents) FILTER (WHERE occurred_at_utc >= $1 AND occurred_at_utc < $4), 0)::BIGINT AS prior_year_full_revenue_cents,
+                COALESCE(SUM(revenue_cents) FILTER (WHERE occurred_at_utc >= $1 AND occurred_at_utc < $5), 0)::BIGINT AS prior_year_ytd_revenue_cents
+            FROM combined_lines
+            GROUP BY store_id
+        ), open_layaways AS (
+            SELECT store_id, COALESCE(SUM(remaining_cents), 0)::BIGINT AS open_layaways_cents
+            FROM layaways
+            WHERE status = 'open'
+              AND ($6::UUID IS NULL OR store_id = $6)
+            GROUP BY store_id
+        )
+        SELECT
+            s.id AS store_id,
+            s.code AS store_code,
+            s.name AS store_name,
+            COALESCE(bs.ytd_revenue_cents, 0)::BIGINT AS ytd_revenue_cents,
+            COALESCE(bs.ytd_qty, 0)::BIGINT AS ytd_qty,
+            COALESCE(bs.prior_year_full_revenue_cents, 0)::BIGINT AS prior_year_full_revenue_cents,
+            COALESCE(bs.prior_year_ytd_revenue_cents, 0)::BIGINT AS prior_year_ytd_revenue_cents,
+            COALESCE(ol.open_layaways_cents, 0)::BIGINT AS open_layaways_cents
+        FROM stores s
+        LEFT JOIN branch_sales bs ON bs.store_id = s.id
+        LEFT JOIN open_layaways ol ON ol.store_id = s.id
+        WHERE ($6::UUID IS NULL AND s.is_active = true) OR s.id = $6
+        ORDER BY s.code, s.name, s.id
+    ";
+    let branch_agg_rows = sqlx::query(branch_agg_sql)
+        .bind(prior_year_full_start_utc)
+        .bind(ytd_end_utc)
+        .bind(ytd_start_utc)
+        .bind(prior_year_full_end_utc)
+        .bind(prior_year_ytd_end_utc)
+        .bind(query.store_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| internal_error("query branch sales aggregates failed", e))?;
+
+    let mut branch_inputs = Vec::with_capacity(branch_agg_rows.len());
+    for row in branch_agg_rows {
+        branch_inputs.push(BranchSalesAggregateInput {
+            store_id: row
+                .try_get::<Uuid, _>("store_id")
+                .map_err(|e| internal_error("read branch store_id", e))?
+                .to_string(),
+            store_code: row
+                .try_get("store_code")
+                .map_err(|e| internal_error("read branch store_code", e))?,
+            store_name: row
+                .try_get("store_name")
+                .map_err(|e| internal_error("read branch store_name", e))?,
+            ytd_revenue_cents: row
+                .try_get("ytd_revenue_cents")
+                .map_err(|e| internal_error("read ytd_revenue_cents", e))?,
+            ytd_qty: row
+                .try_get("ytd_qty")
+                .map_err(|e| internal_error("read ytd_qty", e))?,
+            prior_year_full_revenue_cents: row
+                .try_get("prior_year_full_revenue_cents")
+                .map_err(|e| internal_error("read prior_year_full_revenue_cents", e))?,
+            prior_year_ytd_revenue_cents: row
+                .try_get("prior_year_ytd_revenue_cents")
+                .map_err(|e| internal_error("read prior_year_ytd_revenue_cents", e))?,
+            open_layaways_cents: row
+                .try_get("open_layaways_cents")
+                .map_err(|e| internal_error("read open_layaways_cents", e))?,
+        });
+    }
+
+    // (d) Programacion stock inputs when requested
+    let programacion_rows = if query.group_by == SalesGroupBy::Programacion {
+        let stock_rows = sqlx::query(
+            "SELECT
+                 s.id AS store_id,
+                 s.code AS store_code,
+                 s.name AS store_name,
+                 COALESCE(d.name, 'General') AS category,
+                 p.name AS product_name,
+                 p.color,
+                 p.size,
+                 COALESCE(p.origin_type, d.origin_type, 'manufactured') AS origin_type,
+                 (COALESCE(si.quantity, 0) - COALESCE(holds.reserved, 0))::BIGINT AS available_qty
+             FROM products p
+             CROSS JOIN stores s
+             LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
+             LEFT JOIN store_inventory si ON si.product_id = p.id AND si.store_id = s.id
+             LEFT JOIN (
+                 SELECT li.product_id, l.store_id,
+                        SUM(CASE WHEN NOT l.stock_already_deducted THEN li.quantity ELSE 0 END) AS reserved
+                 FROM layaway_items li
+                 JOIN layaways l ON l.id = li.layaway_id
+                 WHERE l.status = 'open'
+                   AND ($1::UUID IS NULL OR l.store_id = $1)
+                 GROUP BY li.product_id, l.store_id
+             ) holds ON holds.product_id = p.id AND holds.store_id = s.id
+             WHERE p.is_active
+               AND (($1::UUID IS NULL AND s.is_active) OR s.id = $1)",
+        )
+        .bind(query.store_id)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| internal_error("query programacion stock failed", e))?;
+
+        let mut stock_inputs = Vec::with_capacity(stock_rows.len());
+        for row in stock_rows {
+            let origin_raw: Option<String> = row
+                .try_get("origin_type")
+                .map_err(|e| internal_error("read stock origin_type", e))?;
+            stock_inputs.push(ProgramacionStockInput {
+                store_id: row
+                    .try_get::<Uuid, _>("store_id")
+                    .map_err(|e| internal_error("read stock store_id", e))?
+                    .to_string(),
+                store_code: row
+                    .try_get("store_code")
+                    .map_err(|e| internal_error("read stock store_code", e))?,
+                store_name: row
+                    .try_get("store_name")
+                    .map_err(|e| internal_error("read stock store_name", e))?,
+                category: row
+                    .try_get("category")
+                    .map_err(|e| internal_error("read stock category", e))?,
+                product_name: row
+                    .try_get("product_name")
+                    .map_err(|e| internal_error("read stock product_name", e))?,
+                color: row
+                    .try_get("color")
+                    .map_err(|e| internal_error("read stock color", e))?,
+                size: row
+                    .try_get("size")
+                    .map_err(|e| internal_error("read stock size", e))?,
+                origin_type: origin_raw
+                    .as_deref()
+                    .and_then(OriginType::parse)
+                    .unwrap_or_default(),
+                available_qty: row
+                    .try_get("available_qty")
+                    .map_err(|e| internal_error("read stock available_qty", e))?,
+            });
+        }
+
+        let period_weeks = ((query.end_utc - query.start_utc).num_seconds() as f64
+            / (7.0 * 86_400.0))
+            .max(1.0 / 7.0);
+        build_programacion_rows(&current_filtered, &stock_inputs, &active_store_tuples, period_weeks)
+    } else {
+        Vec::new()
+    };
+
+    // Per-branch period columns from normalized current lines
+    let mut branch_map: BTreeMap<String, BranchPeriodMetricDto> = BTreeMap::new();
+    for line in &current_filtered {
+        let entry = branch_map
+            .entry(line.store_id.clone())
+            .or_insert_with(|| BranchPeriodMetricDto {
+                store_id: line.store_id.clone(),
+                store_code: store_code_by_id
+                    .get(&line.store_id)
+                    .cloned()
+                    .unwrap_or_default(),
+                store_name: line.store_name.clone(),
+                revenue_cents: 0,
+                qty: 0,
+            });
+        entry.revenue_cents += line.revenue_cents;
+        entry.qty += line.qty;
+    }
+    let mut branch_columns: Vec<BranchPeriodMetricDto> = branch_map.into_values().collect();
+    branch_columns.sort_by(|a, b| {
+        a.store_code
+            .cmp(&b.store_code)
+            .then_with(|| a.store_name.cmp(&b.store_name))
+            .then_with(|| a.store_id.cmp(&b.store_id))
+    });
 
     let mut report = SalesReportResponseDto {
         start_utc: query.start_utc.to_rfc3339(),
@@ -355,14 +779,62 @@ pub async fn get_sales_report(
         approx_timestamp_count: 0,
         missing_timestamp_count: 0,
         resolved_timezone: String::new(),
+        executive_summary: None,
+        programacion_rows,
+        store_freshness,
+        whatsapp_summary_text: None,
+        branch_columns,
     };
-    report.populate_sales(
-        raw_lines,
-        query.start_utc,
-        query.end_utc,
-        ReportTimezone::new(query.tz_name.as_deref(), query.tz_offset_minutes),
-        query.include_approx.unwrap_or(true),
-    );
+    report.populate_sales(raw_lines, query.start_utc, query.end_utc, tz, include_approx);
+
+    let current_month_year = if period_start_date.year() == period_end_inc.year()
+        && period_start_date.month() == period_end_inc.month()
+    {
+        Some((period_end_inc.year(), period_end_inc.month()))
+    } else {
+        None
+    };
+    let remaining_days_in_period = if let Some((y, m)) = current_month_year {
+        days_in_month(y, m).saturating_sub(period_end_inc.day())
+    } else {
+        0
+    };
+    let prior_start_local = tz.local(prior_start_utc).date_naive();
+    let prior_end_inc = (tz.local(prior_end_utc) - Duration::seconds(1)).date_naive();
+    let prior_period_label = if prior_start_local.year() == prior_end_inc.year()
+        && prior_start_local.month() == prior_end_inc.month()
+    {
+        format!("{:04}-{:02}", prior_start_local.year(), prior_start_local.month())
+    } else {
+        format!(
+            "{} al {}",
+            prior_start_local.format("%Y-%m-%d"),
+            prior_end_inc.format("%Y-%m-%d")
+        )
+    };
+    let period_label = if period_start_date == period_end_inc {
+        period_start_date.format("%Y-%m-%d").to_string()
+    } else {
+        format!(
+            "{} al {}",
+            period_start_date.format("%Y-%m-%d"),
+            period_end_inc.format("%Y-%m-%d")
+        )
+    };
+
+    report.executive_summary = Some(build_executive_summary(
+        &current_filtered,
+        &prior_filtered,
+        branch_inputs,
+        current_month_year,
+        tz,
+        &prior_period_label,
+        remaining_days_in_period,
+        report.total_sale_transactions,
+        report.total_net_revenue_cents,
+        report.total_net_qty,
+    ));
+    report.whatsapp_summary_text = Some(format_whatsapp_summary(&report, &period_label));
     Ok(Json(report))
 }
 
@@ -534,7 +1006,7 @@ pub async fn get_restock_queue(
              p.size,
              COALESCE(si.quantity, 0)::BIGINT AS current_stock_qty
          FROM products p
-         LEFT JOIN departments d ON d.id = p.department_id
+         LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
          LEFT JOIN store_inventory si ON si.store_id = $1 AND si.product_id = p.id
          WHERE p.id = ANY($2)",
     )

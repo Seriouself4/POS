@@ -469,6 +469,7 @@ async fn bidirectional_price_sync_and_sqlite_projection() {
                 price_updated_at: t0,
                 price_updated_by_store_id: master_id,
                 is_active: true,
+                origin_type: None,
             }),
         }],
     };
@@ -680,6 +681,7 @@ async fn cashier_inventory_authority_and_convergence() {
                 price_updated_at: now,
                 price_updated_by_store_id: master_id,
                 is_active: true,
+                origin_type: None,
             }),
         }],
     };
@@ -1256,6 +1258,7 @@ async fn encrypted_backup_verify_rotate_and_restore() {
                         price_updated_at: now,
                         price_updated_by_store_id: master_id,
                         is_active: true,
+                        origin_type: None,
                     }),
                 }],
             },
@@ -2489,6 +2492,7 @@ async fn test_step3_protocol_disputes_actor_dedup_layaway_cancel_and_account_par
                 price_updated_at: now,
                 price_updated_by_store_id: master_id,
                 is_active: true,
+                origin_type: None,
             }),
         }],
     };
@@ -3633,6 +3637,7 @@ async fn test_post_logout_offline_event_quarantined_in_disputed_events() {
                     price_updated_at: logged_out + Duration::seconds(2),
                     price_updated_by_store_id: sat_id,
                     is_active: true,
+                    origin_type: None,
                 }),
             }],
         },
@@ -3705,6 +3710,7 @@ async fn product_label_text_syncs_bidirectionally_and_survives_price_update() {
                 price_updated_at: t0,
                 price_updated_by_store_id: store_a,
                 is_active: true,
+                origin_type: None,
             }),
         }],
     });

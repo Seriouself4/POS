@@ -1,3 +1,7 @@
+import type { OriginType } from '../lib/categories';
+
+export type { OriginType };
+
 export type StoreRole = 'master' | 'satellite';
 
 export type PaymentMethod = 'cash' | 'card' | 'transfer' | 'voucher';
@@ -82,6 +86,7 @@ export interface ProductStockDto {
   name: string;
   labelText?: string | null;
   category: string;
+  originType?: OriginType | null;
   size: string;
   color: string;
   priceCents: number;
@@ -101,6 +106,7 @@ export interface ProductUpsertInput {
   name: string;
   labelText?: string | null;
   category: string;
+  originType?: OriginType | null;
   size: string;
   color: string;
   priceCents: number;
@@ -364,14 +370,138 @@ export type SalesGroupBy =
   | 'category'
   | 'product_color'
   | 'product_color_size'
-  | 'sku_detail';
+  | 'sku_detail'
+  | 'programacion';
 
 export type SalesPeriodType = 'day' | 'week' | 'month' | 'year';
+
+export interface StoreFreshnessDto {
+  storeId: string;
+  storeCode: string;
+  storeName: string;
+  lastSyncAt: string | null;
+  isStale: boolean;
+}
+
+export interface BranchPeriodMetricDto {
+  storeId: string;
+  storeCode: string;
+  storeName: string;
+  revenueCents: number;
+  qty: number;
+}
+
+export interface FixedWeekBucketDto {
+  bucketIndex: number;
+  label: string;
+  startDay: number;
+  endDay: number;
+  currentRevenueCents: number;
+  currentQty: number;
+  priorYearRevenueCents: number;
+  priorYearQty: number;
+  yoyDeltaCents: number;
+  yoyPct: number | null;
+  byBranch: BranchPeriodMetricDto[];
+}
+
+export interface OriginBreakdownDto {
+  propioTallerRevenueCents: number;
+  manufacturedRevenueCents: number;
+  manufacturedQty: number;
+  serviceBastillasRevenueCents: number;
+  serviceBastillasQty: number;
+  resaleRevenueCents: number;
+  resaleQty: number;
+}
+
+export interface BranchYtdProgressDto {
+  storeId: string;
+  storeCode: string;
+  storeName: string;
+  ytdRevenueCents: number;
+  ytdQty: number;
+  priorYearFullRevenueCents: number;
+  priorYearYtdRevenueCents: number;
+  annualProgressPct: number | null;
+  branchSharePct: number;
+  openLayawaysCents: number;
+}
+
+export interface ExecutiveSummaryDto {
+  priorYearPeriodRevenueCents: number;
+  priorYearPeriodQty: number;
+  yoyRevenueDeltaCents: number;
+  yoyRevenuePct: number | null;
+  yoyQtyDelta: number;
+  yoyQtyPct: number | null;
+  ytdRevenueCents: number;
+  ytdQty: number;
+  priorYearFullRevenueCents: number;
+  ytdAnnualProgressPct: number | null;
+  remainingToMatchPriorCents: number;
+  remainingDaysInPeriod: number;
+  dailyPaceNeededCents: number;
+  paceBaselineLabel: string;
+  avgTicketCents: number;
+  piecesPerTicket: number;
+  openLayawaysTotalCents: number;
+  branches: BranchYtdProgressDto[];
+  originBreakdown: OriginBreakdownDto;
+  weeklyBuckets: FixedWeekBucketDto[];
+}
+
+export interface BranchStockMiniDto {
+  storeId: string;
+  storeCode: string;
+  storeName: string;
+  availableQty: number;
+}
+
+export interface BranchShareDto {
+  storeId: string;
+  storeCode: string;
+  storeName: string;
+  qty: number;
+  revenueCents: number;
+  sharePct: number;
+}
+
+export interface SizeCurvePointDto {
+  size: string;
+  soldQty: number;
+  availableStockTotal: number;
+  byBranchStock: BranchStockMiniDto[];
+}
+
+export interface ProgramacionRowDto {
+  groupKey: string;
+  lineLabel: string;
+  washLabel: string;
+  soldQty: number;
+  soldRevenueCents: number;
+  branchShares: BranchShareDto[];
+  availableStock3Stores: number;
+  byBranchStock: BranchStockMiniDto[];
+  weeklyRunRate: number;
+  weeksOfCover: number | null;
+  sizeCurve: SizeCurvePointDto[];
+}
+
+export interface BranchInventoryCellDto {
+  storeId: string;
+  storeCode: string;
+  storeName: string;
+  stockQty: number;
+  apartadosQty: number;
+  availableQty: number;
+}
 
 export interface SalesReportRowDto {
   groupKey: string;
   label: string;
   category: string | null;
+  originType?: OriginType;
   productName: string | null;
   color: string | null;
   size: string | null;
@@ -406,6 +536,11 @@ export interface SalesReportResponseDto {
     unitsSold: number;
     approxCount: number;
   }> };
+  executiveSummary?: ExecutiveSummaryDto | null;
+  programacionRows?: ProgramacionRowDto[];
+  storeFreshness?: StoreFreshnessDto[];
+  whatsappSummaryText?: string | null;
+  branchColumns?: BranchPeriodMetricDto[];
 }
 
 export interface IndividualSaleRowDto {
@@ -436,7 +571,9 @@ export interface InventorySummaryQuery {
   estilo?: string;
   size?: string;
   category?: string;
-  stockFilter?: 'all' | 'in_stock' | 'zero_stock' | 'low_stock';
+  stockFilter?: 'all' | 'in_stock' | 'zero_stock' | 'low_stock' | 'with_layaways' | 'no_sales_60d';
+  originFilter?: OriginType;
+  allStores?: boolean;
   search?: string;
 }
 
@@ -455,12 +592,27 @@ export interface InventorySummaryItem extends Omit<InventorySummaryTotals, 'skuC
   name: string;
   estilo: string;
   category: string;
+  originType?: OriginType;
   color: string;
   colorTela: string;
   size: string;
   minStock: number;
   storeId: string;
+  storeCode?: string;
   storeName: string;
+  lastSoldAt?: string | null;
+  daysSinceLastSale?: number | null;
+  branchStocks?: BranchInventoryCellDto[];
+  hasTransferGap?: boolean;
+}
+
+export interface InventoryGroup {
+  label: string;
+  totals: InventorySummaryTotals;
+  items: InventorySummaryItem[];
+  branchStocks?: BranchInventoryCellDto[];
+  hasTransferGap?: boolean;
+  originType?: OriginType | null;
 }
 
 export interface InventoryFilterOptionsDto {
@@ -475,7 +627,7 @@ export interface InventorySummaryDto {
   offlineFallback: boolean;
   groupBy: InventoryGroupBy;
   totals: InventorySummaryTotals;
-  rows: Array<{ label: string; totals: InventorySummaryTotals; items: InventorySummaryItem[] }>;
+  rows: InventoryGroup[];
 }
 
 export interface RestockQueueItemDto {
