@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import sys
 import unittest
 
@@ -17,7 +19,6 @@ PROD_SETUP_DIR = REPO_ROOT / "tools" / "production-setup"
 MASTER_SCRIPTS_DIR = REPO_ROOT / "apps" / "master-server" / "scripts"
 LOCAL_TEST_DIR = REPO_ROOT / "tools" / "local-test"
 PS1_DIRS = (PROD_SETUP_DIR, MASTER_SCRIPTS_DIR)
-ALL_PS1_DIRS = (PROD_SETUP_DIR, MASTER_SCRIPTS_DIR, LOCAL_TEST_DIR)
 PS_SCOPE_PREFIXES = frozenset(
     {"env", "script", "global", "local", "private", "using", "variable", "function"}
 )
@@ -56,11 +57,35 @@ def _iter_ps1_files() -> list[Path]:
     return files
 
 
-def _iter_all_ps1_files() -> list[Path]:
-    files: list[Path] = []
-    for directory in ALL_PS1_DIRS:
-        files.extend(sorted(directory.glob("*.ps1")))
-    return files
+def _iter_all_ps1_files(root: Path = REPO_ROOT) -> list[Path]:
+    paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--", ":(icase)*.ps1"], cwd=root
+    ).decode("utf-8")
+    return [root / path for path in paths.split("\0") if path]
+
+
+def _unsafe_questions(root: Path = REPO_ROOT) -> list[str]:
+    return [
+        f"{path.relative_to(root)}:{number}"
+        for path in _iter_all_ps1_files(root)
+        for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1)
+        if re.search(r"\$[A-Za-z_][A-Za-z0-9_]*\?", line)
+    ]
+
+
+class RepositoryScripts(unittest.TestCase):
+    def test_question_mark_scan(self) -> None:
+        self.assertEqual(_unsafe_questions(), [])
+
+    def test_nested_tracked_script(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            path = root / "another" / "nested" / "bad.ps1"
+            path.parent.mkdir(parents=True)
+            path.write_text('"${StoreLabel}?"\n"$StoreLabel?"', encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=root, check=True)
+            self.assertEqual(_unsafe_questions(root), [f"{path.relative_to(root)}:2"])
 
 
 UNBRACED_VAR_INTERP_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)([?:])")

@@ -432,6 +432,8 @@ pub struct ArchiveTicketDto {
     pub discount_cents: Money,
     pub total_cents: Money,
     pub sold_at: DateTime<Utc>,
+    #[serde(default)]
+    pub voided: bool,
     pub is_readonly_archive: bool,
     pub items: Vec<ArchiveTicketItemDto>,
     pub payments: Vec<ArchiveMixedPaymentDto>,
@@ -489,6 +491,8 @@ pub struct ArchiveCatchupResponse {
     pub next_cursor_ticket_id: Option<Uuid>,
     #[serde(default)]
     pub tickets: Vec<ArchiveTicketDto>,
+    #[serde(default)]
+    pub products: Vec<ProductUpsertPayload>,
     #[serde(default)]
     pub inventory: Vec<ArchiveInventoryRowDto>,
     #[serde(default)]
@@ -781,6 +785,7 @@ mod tests {
         let catchup = ArchiveCatchupResponse {
             store_id,
             revision: 7,
+            products: vec![],
             has_more: false,
             next_cursor_sold_at: None,
             next_cursor_ticket_id: None,
@@ -792,6 +797,7 @@ mod tests {
                 discount_cents: Money(0),
                 total_cents: Money(20_000),
                 sold_at: now,
+                voided: true,
                 is_readonly_archive: true,
                 items: vec![ArchiveTicketItemDto {
                     product_id,
@@ -846,5 +852,14 @@ mod tests {
         let rt: ArchiveCatchupResponse =
             serde_json::from_str(&serde_json::to_string(&catchup).unwrap()).unwrap();
         assert_eq!(rt, catchup);
+        let mut legacy = serde_json::to_value(&catchup).unwrap();
+        legacy.as_object_mut().unwrap().remove("products");
+        legacy["tickets"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("voided");
+        let old: ArchiveCatchupResponse = serde_json::from_value(legacy).unwrap();
+        assert!(!old.tickets[0].voided);
+        assert!(old.products.is_empty());
     }
 }

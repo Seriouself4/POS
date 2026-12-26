@@ -20,6 +20,7 @@ param(
     [switch]$DryRun,
     [switch]$ConfirmInstallDeps,
     [switch]$ConfirmNoPostFreezeSales,
+    [switch]$ResetDbUrl,
     [switch]$OwnerApprove
 )
 
@@ -75,9 +76,10 @@ function Prompt-YesNo {
     return ($answer.Trim() -match '^[SsYy]')
 }
 
+$launchArguments = $PSBoundParameters
 function Request-UacElevationIfNeeded {
     param([switch]$Required)
-    if (-not $Required) { return }
+    if (-not $Required -or [Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
     $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         return
@@ -91,7 +93,7 @@ function Request-UacElevationIfNeeded {
     }
     Write-Host "Solicitando elevación UAC de Administrador..." -ForegroundColor Yellow
     $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
-    foreach ($kv in $PSBoundParameters.GetEnumerator()) {
+    foreach ($kv in $launchArguments.GetEnumerator()) {
         if ($kv.Value -is [switch]) {
             if ($kv.Value.IsPresent) { $argList += "-$($kv.Key)" }
         } else {
@@ -257,15 +259,11 @@ if (-not [string]::IsNullOrWhiteSpace($StoreCode)) {
 }
 
 $storeInfo = Get-StoreInfo -StoreCode $resolvedStoreCode
-$state.store_code = $storeInfo.code
-$state.store_name = $storeInfo.name
-$state.store_role = $storeInfo.role
-if (-not [string]::IsNullOrWhiteSpace($kitInfo.kit_commit_sha)) { $state.kit_commit_sha = $kitInfo.kit_commit_sha }
-if (-not [string]::IsNullOrWhiteSpace($kitInfo.kit_tag)) { $state.kit_tag = $kitInfo.kit_tag }
-if (-not [string]::IsNullOrWhiteSpace($kitInfo.kit_sha256)) { $state.kit_sha256 = $kitInfo.kit_sha256 }
-
-if (-not $DryRun) {
-    Write-CutoverState -WorkDir $WorkDir -State $state | Out-Null
+if ($state.apply_state -ne "idle" -and $state.store_code -and $state.store_code -ne $storeInfo.code) {
+    throw "La tienda seleccionada no coincide con el corte registrado."
+}
+if ($storeInfo.role -eq "master" -and -not $DryRun -and -not $ProbeOverridesPath) {
+    Request-UacElevationIfNeeded -Required
 }
 
 # 2. Diagnóstico de solo lectura
@@ -334,6 +332,73 @@ if ($null -ne $status.blocker) {
         }
         $status = Invoke-ReadOnlyStatus -EffectiveStoreCode $storeInfo.code
     }
+}
+
+$setupMasterScript = Join-Path $PSScriptRoot "setup-master-production.ps1"
+$secretFile = Join-Path $WorkDir "keys/master-db.dpapi"
+$masterParams = @{ WorkDir = $WorkDir; DatabaseUrlSecretFile = $secretFile }
+
+function Complete-MasterSetup {
+    param([string]$WorkDir)
+    $services = @(Get-Service -ErrorAction Stop | Where-Object { $_.Name -eq "PosMasterServer" })
+    if ($services.Count -eq 0) {
+        & $setupMasterScript @masterParams
+    }
+    $current = Read-CutoverState -WorkDir $WorkDir
+    $health = Invoke-ReadOnlyStatus -EffectiveStoreCode "master"
+    if ($health.checks.master_service.status -ne "ok") {
+        throw "Revise el servicio PosMasterServer y su estado de salud. Se conservó la importación."
+    }
+    if ($health.backup_health.status -eq "ok") { $current.journal.backup = "verified" }
+    if ($health.existing_installation.desktop_live_db) { $current.journal.enrollment = "existing" }
+    $current.journal.service = "verified"
+    $current.stage = if ($current.journal.enrollment -eq "existing") { "verify_existing_enrollment" } else { "enrollment_pending" }
+    $current.last_verified_at = Get-CutoverUtcNowIso
+    $current.last_verified_summary = "Servidor de Blanco verificado. Compruebe el enrolamiento local."
+    Write-CutoverState -WorkDir $WorkDir -State $current | Out-Null
+}
+
+if ($null -ne $status.import_evidence) {
+    Write-Host "Plan aprobado: $($status.import_evidence.plan_snapshot_sha256)"
+    foreach ($store in $status.import_evidence.exports.PSObject.Properties) {
+        Write-Host ("{0} ({1}) SQLite={2}, credencial={3}" -f $store.Name,$store.Value.store_id,$store.Value.seed,$store.Value.credential)
+    }
+    if ($DryRun) { exit 0 }
+    if ($null -ne $status.blocker -or $ProbeOverridesPath) { exit 3 }
+    if (-not (Prompt-YesNo -PromptText "¿Autoriza el dueño respaldar y continuar la configuración de Blanco sin repetir la importación?")) {
+        exit 0
+    }
+    $migrationWriter = Enter-CutoverWriter -WorkDir $WorkDir
+    try {
+        $current = Read-CutoverState -WorkDir $WorkDir
+        if ($current.revision -ne $state.revision) { throw "Cambió el corte. Consulte el diagnóstico." }
+        $migrator = Join-Path $effectiveKitRoot "fdb-migrator-win32/fdb-migrator.exe"
+        Get-ImportEvidence -WorkDir $WorkDir -State $current -Migrator $migrator | Out-Null
+        & $setupMasterScript @masterParams -BackupOnly
+        $verified = Get-ImportEvidence -WorkDir $WorkDir -State $current -Migrator $migrator -RestoreExports
+        $current.journal.backup = "verified"
+        Save-ImportCheckpoint -WorkDir $WorkDir -State $current -Evidence $verified
+        Complete-MasterSetup -WorkDir $WorkDir
+    } finally {
+        $migrationWriter.Dispose()
+    }
+    exit 0
+}
+
+if ($state.apply_state -in @("started","interrupted")) { exit 3 }
+if ($storeInfo.role -eq "master" -and $state.apply_state -eq "completed") {
+    Write-Host "Importación completada. Verifique el servicio, el respaldo y el enrolamiento de Blanco."
+    exit 0
+}
+$state.store_code = $storeInfo.code
+$state.store_name = $storeInfo.name
+$state.store_role = $storeInfo.role
+if (-not [string]::IsNullOrWhiteSpace($kitInfo.kit_commit_sha)) { $state.kit_commit_sha = $kitInfo.kit_commit_sha }
+if (-not [string]::IsNullOrWhiteSpace($kitInfo.kit_tag)) { $state.kit_tag = $kitInfo.kit_tag }
+if (-not [string]::IsNullOrWhiteSpace($kitInfo.kit_sha256)) { $state.kit_sha256 = $kitInfo.kit_sha256 }
+
+if (-not $DryRun) {
+    Write-CutoverState -WorkDir $WorkDir -State $state | Out-Null
 }
 
 # 4. Contexto de Blanco en sucursales (master_url + identidad del kit)
@@ -536,7 +601,8 @@ if ($DryRun) {
     exit 0
 }
 
-$prepParams = @{ WorkDir = $WorkDir }
+Request-UacElevationIfNeeded -Required
+$prepParams = @{ WorkDir = $WorkDir; KitRoot = $effectiveKitRoot }
 $prepCmd = Get-Command $prepScript -ErrorAction SilentlyContinue
 if ($null -ne $prepCmd -and $prepCmd.Parameters.ContainsKey("Mode")) {
     $prepParams.Mode = "Inspect"
@@ -544,6 +610,11 @@ if ($null -ne $prepCmd -and $prepCmd.Parameters.ContainsKey("Mode")) {
 Write-Host ""
 Write-Host "Inspeccionando datos de las 3 tiendas (sin escribir en PostgreSQL)..." -ForegroundColor Cyan
 & $prepScript @prepParams
+$inspection = Read-CutoverState -WorkDir $WorkDir
+if ($inspection.stage -ne "plan_approved" -or $inspection.revision -eq $state.revision -or -not $inspection.approval_manifest_sha256) {
+    Write-Host "Se requiere un plan aprobado para continuar." -ForegroundColor Yellow
+    exit 0
+}
 
 $noPostFreeze = $ConfirmNoPostFreezeSales.IsPresent -or (Prompt-YesNo -PromptText "¿Confirma que no hubo ventas posteriores al congelamiento en ninguna de las 3 tiendas?" -DefaultYes $false)
 if (-not $noPostFreeze) {
@@ -559,67 +630,12 @@ if (-not $approved) {
 
 Request-UacElevationIfNeeded -Required
 
-$state.apply_state = "started"
-$state.apply_started_at = (Get-CutoverUtcNowIso)
-$state.stage = "apply_migration"
-Write-CutoverState -WorkDir $WorkDir -State $state | Out-Null
-
+& $prepScript -Mode Apply -WorkDir $WorkDir -KitRoot $effectiveKitRoot -ResetDbUrl:$ResetDbUrl
+$migrationWriter = Enter-CutoverWriter -WorkDir $WorkDir
 try {
-    $applyParams = @{
-        WorkDir = $WorkDir
-        Apply   = $true
-    }
-    if ($null -ne $prepCmd -and $prepCmd.Parameters.ContainsKey("Mode")) {
-        $applyParams.Remove("Apply") | Out-Null
-        $applyParams.Mode = "Apply"
-    }
-    & $prepScript @applyParams
-
-    $setupMasterScript = Join-Path $PSScriptRoot "setup-master-production.ps1"
-    $masterParams = @{ WorkDir = $WorkDir }
-    $secretFile = Join-Path (Join-Path $WorkDir "keys") "master-db.dpapi"
-    if (Test-ProtectedMasterDbUrl -SecretFile $secretFile) {
-        $masterParams.DatabaseUrl = Read-ProtectedMasterDbUrl -SecretFile $secretFile
-    }
-    & $setupMasterScript @masterParams
-
-    $verifyBackupScript = Join-Path (Join-Path $WorkDir "scripts") "verify-backup.ps1"
-    if (Test-Path -LiteralPath $verifyBackupScript -PathType Leaf) {
-        & $verifyBackupScript -LocalDir (Join-Path $WorkDir "backups")
-    }
-
-    $bundlesRoot = Join-Path $WorkDir "usb-bundles"
-    foreach ($st in (Get-AllStores)) {
-        $bundleDir = Join-Path $bundlesRoot $st.code
-        New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
-        $fileMap = Build-FileHashMap -Directory $bundleDir
-        $rManifest = [ordered]@{
-            schema_version = 1
-            store_code     = $st.code
-            store_name     = $st.name
-            store_role     = $st.role
-            kit_commit_sha = [string]$kitInfo.kit_commit_sha
-            kit_tag        = [string]$kitInfo.kit_tag
-            master_url     = [string]$state.master_url
-            generated_at   = (Get-CutoverUtcNowIso)
-            files          = $fileMap
-        }
-        Write-AtomicUtf8File -Path (Join-Path $bundleDir "return-package-manifest.json") -Content ($rManifest | ConvertTo-Json -Depth 6) -Context "return-package-manifest.json"
-    }
-
-    $state.apply_state = "completed"
-    $state.stage = "return_package_ready"
-    $state.last_verified_at = (Get-CutoverUtcNowIso)
-    $state.last_verified_summary = "Apply, servidor Master y paquetes de retorno generados"
-    Write-CutoverState -WorkDir $WorkDir -State $state | Out-Null
-
-    Write-Host ""
-    Write-Host "Paquetes de retorno generados en '$bundlesRoot'." -ForegroundColor Green
-    exit 0
-} catch {
-    $state.apply_state = "interrupted"
-    $state.stage = "apply_interrupted"
-    Write-CutoverState -WorkDir $WorkDir -State $state | Out-Null
-    Write-RedactedLog -WorkDir $WorkDir -Level "ERROR" -Message "Apply interrumpido: $($_.Exception.Message)" | Out-Null
-    throw
+    $current = Read-CutoverState -WorkDir $WorkDir
+    if ($current.journal.database -ne "committed") { throw "Verifique la importación antes de configurar el servicio." }
+    Complete-MasterSetup -WorkDir $WorkDir
+} finally {
+    $migrationWriter.Dispose()
 }

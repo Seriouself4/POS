@@ -23,6 +23,21 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check production scripts and launchers on Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          Set-StrictMode -Version Latest
+          if ($PSVersionTable.PSVersion.Major -ne 5) { throw "Windows PowerShell required" }
+          python tools/production-setup/test_cutover_contracts.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $work = Join-Path $env:TEMP ("pos-status-" + [guid]::NewGuid().ToString("N"))
+          $json = & ./tools/production-setup/Empezar-POS.bat -StatusJson -WorkDir $work
+          if ($LASTEXITCODE -or (Test-Path -LiteralPath $work)) { throw "Status launcher failed or wrote state" }
+          if (-not ($json | Out-String | ConvertFrom-Json).schema_version) { throw "Missing status schema" }
+          & ./tools/production-setup/test-secret-store.ps1
+          & ./tools/production-setup/test-cutover-fixtures.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
       - name: Set up Rust toolchain with Windows x64 and Win32 targets
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10, Add 1.100.1 patch release)
         with:
@@ -217,7 +232,7 @@ jobs:
             }
           }
           if (Test-Path "tools/production-setup") {
-            Get-ChildItem -Path "tools/production-setup" -Filter "*.ps1" -File | ForEach-Object {
+            Get-ChildItem -Path "tools/production-setup" -Filter "*.ps1" -File -Exclude "test-*.ps1" | ForEach-Object {
               Copy-Item -Force $_.FullName "$prodKit/tools/production-setup/"
             }
             Get-ChildItem -Path "tools/production-setup" -Filter "*.bat" -File | ForEach-Object {

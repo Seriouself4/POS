@@ -16,10 +16,10 @@ use pos_core::sync::protocol::{
     ArchiveLayawayItemDto, ArchiveMixedPaymentDto, ArchiveTicketDto, ArchiveTicketItemDto,
     CashMovementPayload, CorteClosedPayload, DepartmentUpsertPayload, ExchangeCompletedPayload,
     InventoryAdjustedPayload, LayawayOpenedPayload, LayawayPaymentLegPayload,
-    LayawayPaymentPayload, NextShiftFloatPayload, PriceUpdatePayload,
-    ProductUpsertPayload, PromotionUpsertPayload, PullEventsQuery, PullEventsResponse,
-    PushEventResult, PushEventStatus, PushEventsRequest, PushEventsResponse, SaleCompletedPayload,
-    ServerSyncEvent, SyncEnvelope, SyncEvent, SYNC_PROTOCOL_VERSION,
+    LayawayPaymentPayload, NextShiftFloatPayload, PriceUpdatePayload, ProductUpsertPayload,
+    PromotionUpsertPayload, PullEventsQuery, PullEventsResponse, PushEventResult, PushEventStatus,
+    PushEventsRequest, PushEventsResponse, SaleCompletedPayload, ServerSyncEvent, SyncEnvelope,
+    SyncEvent, SYNC_PROTOCOL_VERSION,
 };
 use serde::Serialize;
 use sqlx::{Postgres, Row, Transaction};
@@ -754,13 +754,12 @@ pub async fn pull_events(
     }))
 }
 
-async fn load_archive_revisions(
-    pool: &sqlx::PgPool,
-) -> Result<BTreeMap<Uuid, i64>, SyncApiError> {
-    let rows = sqlx::query("SELECT store_id, value_json FROM app_settings WHERE key = 'archive_revision'")
-        .fetch_all(pool)
-        .await
-        .map_err(|e| SyncApiError::internal(format!("archive_revisions query failed: {e}")))?;
+async fn load_archive_revisions(pool: &sqlx::PgPool) -> Result<BTreeMap<Uuid, i64>, SyncApiError> {
+    let rows =
+        sqlx::query("SELECT store_id, value_json FROM app_settings WHERE key = 'archive_revision'")
+            .fetch_all(pool)
+            .await
+            .map_err(|e| SyncApiError::internal(format!("archive_revisions query failed: {e}")))?;
 
     let mut revisions = BTreeMap::new();
     for row in rows {
@@ -777,9 +776,7 @@ async fn load_archive_revisions(
     Ok(revisions)
 }
 
-async fn load_store_freshness(
-    pool: &sqlx::PgPool,
-) -> Result<Vec<StoreFreshnessDto>, SyncApiError> {
+async fn load_store_freshness(pool: &sqlx::PgPool) -> Result<Vec<StoreFreshnessDto>, SyncApiError> {
     let rows = sqlx::query(
         "SELECT id, code, name, last_sync_at,
                 (last_sync_at IS NULL OR last_sync_at < NOW() - INTERVAL '2 hours') AS is_stale
@@ -843,11 +840,11 @@ pub async fn archive_catchup(
     .and_then(|v| v.as_i64())
     .unwrap_or(0);
 
-    let ticket_rows = match (query.cursor_sold_at, query.cursor_ticket_id) {
-        (Some(cursor_sold_at), Some(cursor_ticket_id)) => {
-            sqlx::query(
+    let ticket_rows =
+        match (query.cursor_sold_at, query.cursor_ticket_id) {
+            (Some(cursor_sold_at), Some(cursor_ticket_id)) => sqlx::query(
                 "SELECT id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents,
-                        sold_at, is_readonly_archive
+                        sold_at, status, is_readonly_archive
                  FROM sales_tickets
                  WHERE store_id = $1 AND (sold_at, id) > ($2, $3)
                  ORDER BY sold_at ASC, id ASC
@@ -858,12 +855,10 @@ pub async fn archive_catchup(
             .bind(cursor_ticket_id)
             .bind(fetch_limit)
             .fetch_all(&state.pool)
-            .await
-        }
-        _ => {
-            sqlx::query(
+            .await,
+            _ => sqlx::query(
                 "SELECT id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents,
-                        sold_at, is_readonly_archive
+                        sold_at, status, is_readonly_archive
                  FROM sales_tickets
                  WHERE store_id = $1
                  ORDER BY sold_at ASC, id ASC
@@ -872,10 +867,9 @@ pub async fn archive_catchup(
             .bind(query.store_id)
             .bind(fetch_limit)
             .fetch_all(&state.pool)
-            .await
+            .await,
         }
-    }
-    .map_err(|e| SyncApiError::internal(format!("archive tickets query failed: {e}")))?;
+        .map_err(|e| SyncApiError::internal(format!("archive tickets query failed: {e}")))?;
 
     let has_more = ticket_rows.len() as i64 > limit;
     let take_count = ticket_rows.len().min(limit as usize);
@@ -964,8 +958,9 @@ pub async fn archive_catchup(
                             .map_err(|e| SyncApiError::internal(format!("payment amount: {e}")))?,
                     ),
                     tendered_cents: Money(
-                        row.try_get("tendered_cents")
-                            .map_err(|e| SyncApiError::internal(format!("payment tendered: {e}")))?,
+                        row.try_get("tendered_cents").map_err(|e| {
+                            SyncApiError::internal(format!("payment tendered: {e}"))
+                        })?,
                     ),
                     change_cents: Money(
                         row.try_get("change_cents")
@@ -1006,6 +1001,7 @@ pub async fn archive_catchup(
             sold_at: row
                 .try_get("sold_at")
                 .map_err(|e| SyncApiError::internal(format!("ticket sold_at: {e}")))?,
+            voided: row.get::<String, _>("status") == "voided",
             is_readonly_archive: row
                 .try_get("is_readonly_archive")
                 .map_err(|e| SyncApiError::internal(format!("ticket archive flag: {e}")))?,
@@ -1125,12 +1121,14 @@ pub async fn archive_catchup(
                             .try_get("quantity")
                             .map_err(|e| SyncApiError::internal(format!("li quantity: {e}")))?,
                         unit_price_cents: Money(
-                            row.try_get("unit_price_cents")
-                                .map_err(|e| SyncApiError::internal(format!("li unit_price: {e}")))?,
+                            row.try_get("unit_price_cents").map_err(|e| {
+                                SyncApiError::internal(format!("li unit_price: {e}"))
+                            })?,
                         ),
                         line_total_cents: Money(
-                            row.try_get("line_total_cents")
-                                .map_err(|e| SyncApiError::internal(format!("li line_total: {e}")))?,
+                            row.try_get("line_total_cents").map_err(|e| {
+                                SyncApiError::internal(format!("li line_total: {e}"))
+                            })?,
                         ),
                         size_snapshot: row
                             .try_get("size_snapshot")
@@ -1198,6 +1196,30 @@ pub async fn archive_catchup(
         (Vec::new(), Vec::new())
     };
 
+    // A final legacy export can introduce barcodes that never appeared in the live event log.
+    let mut product_ids: Vec<_> = tickets
+        .iter()
+        .flat_map(|t| t.items.iter().map(|i| i.product_id))
+        .collect();
+    product_ids.extend(inventory.iter().map(|i| i.product_id));
+    product_ids.extend(
+        layaways
+            .iter()
+            .flat_map(|l| l.items.iter().map(|i| i.product_id)),
+    );
+    let products = sqlx::query_scalar::<_, sqlx::types::Json<ProductUpsertPayload>>(
+        "SELECT to_jsonb(p) || jsonb_build_object('product_id', p.id, 'department_name', d.name)
+         FROM products p LEFT JOIN departments d ON d.id=p.department_id
+         WHERE p.id = ANY($1)",
+    )
+    .bind(product_ids)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(|e| SyncApiError::internal(format!("archive catalog lookup failed: {e}")))?
+    .into_iter()
+    .map(|p| p.0)
+    .collect();
+
     Ok(Json(ArchiveCatchupResponse {
         store_id: query.store_id,
         revision,
@@ -1205,6 +1227,7 @@ pub async fn archive_catchup(
         next_cursor_sold_at,
         next_cursor_ticket_id,
         tickets,
+        products,
         inventory,
         layaways,
     }))

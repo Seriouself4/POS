@@ -375,8 +375,44 @@ pub fn inspect_stores_with_options(
             sha256,
         });
 
-        let mut extract = extract_store(path, code, rank, None)
-            .with_context(|| format!("extracting store '{code}' from {}", path.display()))?;
+        let label = match code.as_str() {
+            "master" => "Blanco",
+            "store2" => "Gómez Palacio",
+            "store3" => "Carranza",
+            _ => code.as_str(),
+        };
+        let start = std::time::Instant::now();
+        let progress = || -> Result<()> {
+            use std::io::Write;
+            let mut output = std::io::stdout().lock();
+            writeln!(
+                output,
+                "[{}/{}] {label} ({} s)",
+                rank + 1,
+                stores.len(),
+                start.elapsed().as_secs()
+            )?;
+            output.flush()?;
+            Ok(())
+        };
+        progress()?;
+        let mut extract = std::thread::scope(|scope| {
+            let (done, receiver) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                while receiver
+                    .recv_timeout(std::time::Duration::from_secs(15))
+                    .is_err_and(|err| err == std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    if progress().is_err() {
+                        break;
+                    }
+                }
+            });
+            let result = extract_store(path, code, rank, None);
+            drop(done);
+            result
+        })
+        .with_context(|| format!("extracting store '{code}' from {}", path.display()))?;
         for product in &mut extract.products {
             crate::variant::enrich(product);
         }
@@ -492,7 +528,7 @@ pub fn inspect_stores_with_options(
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct StoreRow {
     id: Uuid,
     code: String,
@@ -500,7 +536,7 @@ struct StoreRow {
     role: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct DepartmentRow {
     id: Uuid,
     name: String,
@@ -508,7 +544,7 @@ struct DepartmentRow {
     updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct ProductRow {
     size: Option<String>,
     color: Option<String>,
@@ -530,7 +566,7 @@ struct ProductRow {
     updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct InventoryRow {
     store_id: Uuid,
     product_id: Uuid,
@@ -539,7 +575,7 @@ struct InventoryRow {
     updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct InventoryMovementRow {
     id: Uuid,
     event_id: Uuid,
@@ -551,7 +587,7 @@ struct InventoryMovementRow {
     created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct ClientRow {
     id: Uuid,
     store_id: Uuid,
@@ -563,7 +599,7 @@ struct ClientRow {
     updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct LayawayRow {
     id: Uuid,
     store_id: Uuid,
@@ -581,7 +617,7 @@ struct LayawayRow {
     updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct LayawayItemRow {
     id: Uuid,
     layaway_id: Uuid,
@@ -594,7 +630,7 @@ struct LayawayItemRow {
     line_total_cents: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct LayawayPaymentRow {
     id: Uuid,
     layaway_id: Uuid,
@@ -605,7 +641,7 @@ struct LayawayPaymentRow {
     paid_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct SalesTicketRow {
     id: Uuid,
     store_id: Uuid,
@@ -619,7 +655,7 @@ struct SalesTicketRow {
     created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct SalesTicketItemRow {
     id: Uuid,
     ticket_id: Uuid,
@@ -634,7 +670,7 @@ struct SalesTicketItemRow {
     used_wholesale: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct SalesMixedPaymentRow {
     id: Uuid,
     ticket_id: Uuid,
@@ -646,7 +682,7 @@ struct SalesMixedPaymentRow {
     reference: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct CorteRow {
     id: Uuid,
     store_id: Uuid,
@@ -666,7 +702,7 @@ struct CorteRow {
     notes: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 struct CashMovementRow {
     id: Uuid,
     store_id: Uuid,
@@ -1220,16 +1256,33 @@ fn build_migration_bundle(
     })
 }
 
+#[path = "recovery.rs"]
+pub mod recovery;
+
 async fn load_postgres(
     pool: &PgPool,
     bundle: &MigrationBundle,
-    now: DateTime<Utc>,
+    snapshot: &PlanSnapshot,
+    binding: &recovery::Binding,
+    dir: &Path,
+    server_url: &str,
 ) -> Result<HashMap<Uuid, String>> {
+    let now = snapshot.generated_at;
     pos_core::db::postgres::apply_migrations(pool)
         .await
         .context("applying PostgreSQL migrations")?;
 
     let mut tx: Transaction<'_, Postgres> = pool.begin().await?;
+    recovery::reserve(&mut tx, binding).await?;
+    fs::create_dir_all(dir)?;
+    for store in &bundle.stores {
+        recovery::check_paths(dir, store)?;
+        anyhow::ensure!(
+            !dir.join(format!("pos-{}.db", store.code)).try_exists()?,
+            "existing seed for {}",
+            store.code
+        );
+    }
     let mut store_tokens = HashMap::with_capacity(bundle.stores.len());
 
     for s in &bundle.stores {
@@ -1237,11 +1290,7 @@ async fn load_postgres(
         let token_hash = pos_core::crypto::sha256_hex(token.as_bytes());
         sqlx::query(
             "INSERT INTO stores (id, code, name, role, api_token_hash, is_active, last_sync_at, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $6, $6)
-             ON CONFLICT (id) DO UPDATE
-             SET api_token_hash = EXCLUDED.api_token_hash,
-                 last_sync_at = EXCLUDED.last_sync_at,
-                 updated_at = EXCLUDED.updated_at",
+             VALUES ($1, $2, $3, $4, $5, TRUE, $6, $6, $6)",
         )
         .bind(s.id)
         .bind(&s.code)
@@ -1261,6 +1310,7 @@ async fn load_postgres(
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        recovery::publish_credential(dir, s, server_url, &token)?;
         store_tokens.insert(s.id, token);
     }
 
@@ -1537,6 +1587,7 @@ async fn load_postgres(
         .await?;
     }
 
+    recovery::record_stores(&mut tx, bundle, snapshot, binding).await?;
     tx.commit().await?;
     Ok(store_tokens)
 }
@@ -1556,8 +1607,18 @@ fn export_store_sqlite(
     let mut conn = Connection::open(db_path)
         .with_context(|| format!("opening SQLite db {}", db_path.display()))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    pos_core::db::sqlite::apply_migrations(&conn)
-        .with_context(|| format!("applying SQLite migrations to {}", db_path.display()))?;
+    populate_seed(&mut conn, target_store, bundle, now, server_url, sync_token)
+}
+
+fn populate_seed(
+    conn: &mut Connection,
+    target_store: &StoreRow,
+    bundle: &MigrationBundle,
+    now: DateTime<Utc>,
+    server_url: &str,
+    sync_token: &str,
+) -> Result<()> {
+    pos_core::db::sqlite::apply_migrations(conn)?;
 
     let tx = conn.transaction()?;
     let now_str = now.to_rfc3339();
@@ -2115,6 +2176,12 @@ fn load_snapshot_and_bundle(
 
     let raw_snapshot = fs::read_to_string(&snapshot_path)
         .with_context(|| format!("reading {}", snapshot_path.display()))?;
+    if let Some(manifest) = plan_manifest {
+        anyhow::ensure!(
+            manifest.plan_snapshot_sha256 == pos_core::crypto::sha256_hex(raw_snapshot.as_bytes()),
+            "snapshot changed during validation"
+        );
+    }
     let snapshot: PlanSnapshot = serde_json::from_str(&raw_snapshot)
         .with_context(|| format!("parsing {}", snapshot_path.display()))?;
 
@@ -2166,32 +2233,34 @@ fn export_bundle_sqlite_dir(
             .and_then(|tokens| tokens.get(&store.id))
             .map(String::as_str)
             .unwrap_or("");
-        export_store_sqlite(
-            &db_path,
-            store,
-            bundle,
-            generated_at,
-            server_url,
-            sync_token,
-        )?;
-        sqlite_files.push(db_path);
-
         if let Some(tokens) = store_tokens {
-            if let Some(bearer_token) = tokens.get(&store.id) {
-                let sidecar = StoreCredentialsSidecar {
-                    store_id: store.id,
-                    store_code: store.code.clone(),
-                    master_api_url: server_url.to_string(),
-                    bearer_token: bearer_token.clone(),
-                };
-                let cred_path =
-                    export_sqlite_dir.join(format!("store-credentials-{}.json", store.code));
-                let cred_json = serde_json::to_string_pretty(&sidecar)
-                    .context("serializing StoreCredentialsSidecar")?;
-                fs::write(&cred_path, format!("{cred_json}\n"))
-                    .with_context(|| format!("writing {}", cred_path.display()))?;
+            if !recovery::credential_path(export_sqlite_dir, store).try_exists()? {
+                recovery::publish_credential(
+                    export_sqlite_dir,
+                    store,
+                    server_url,
+                    &tokens[&store.id],
+                )?;
             }
+            recovery::publish_seed(
+                &db_path,
+                store,
+                bundle,
+                generated_at,
+                server_url,
+                sync_token,
+            )?;
+        } else {
+            export_store_sqlite(
+                &db_path,
+                store,
+                bundle,
+                generated_at,
+                server_url,
+                sync_token,
+            )?;
         }
+        sqlite_files.push(db_path);
     }
 
     crate::outcomes::write(export_sqlite_dir, &bundle.outcomes)?;
@@ -2246,24 +2315,59 @@ pub async fn apply_plan_with_options(
     catalog_cleanup: bool,
     approval_manifest_path: Option<&Path>,
 ) -> Result<ApplyReport> {
+    let binding = recovery::Binding::read(
+        plan_dir,
+        approval_manifest_path,
+        catalog_cleanup,
+        server_url,
+    )?;
     let (snapshot, bundle) =
         load_snapshot_and_bundle(plan_dir, catalog_cleanup, approval_manifest_path)?;
 
+    anyhow::ensure!(
+        binding.digest
+            == recovery::Binding::read(
+                plan_dir,
+                approval_manifest_path,
+                catalog_cleanup,
+                server_url
+            )?
+            .digest,
+        "receipt conflict: plan changed while loading"
+    );
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .connect(postgres_url)
         .await
         .with_context(|| format!("connecting to PostgreSQL {}", redact_pg_url(postgres_url)))?;
 
-    let store_tokens = load_postgres(&pool, &bundle, snapshot.generated_at).await?;
+    let store_tokens = load_postgres(
+        &pool,
+        &bundle,
+        &snapshot,
+        &binding,
+        export_sqlite_dir,
+        server_url,
+    )
+    .await?;
 
-    export_bundle_sqlite_dir(
+    let report = export_bundle_sqlite_dir(
         &bundle,
         snapshot.generated_at,
         export_sqlite_dir,
         server_url,
         Some(&store_tokens),
+    )?;
+    recovery::bind_master(
+        &pool,
+        &bundle,
+        export_sqlite_dir,
+        snapshot.generated_at,
+        server_url,
+        &store_tokens,
     )
+    .await?;
+    Ok(report)
 }
 
 /// Applies a reviewed `inspect` plan directory to per-store SQLite databases only, skipping PostgreSQL.
@@ -2853,6 +2957,106 @@ mod tests {
             "postgresql://***@db.internal:5432/pos?password=***&sslmode=require"
         );
         assert_eq!(redact_pg_url("host=db password=secret"), "<redacted>");
+    }
+
+    #[tokio::test]
+    async fn import_receipt_recovers_missing_exports_and_checks_legacy_evidence() -> Result<()> {
+        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let dir = TempDir::new()?;
+        let cutoff: DateTime<Utc> = "2026-06-01T00:00:00Z".parse()?;
+        let plan = dir.path().join("plan");
+        let out = dir.path().join("sqlite");
+        let json = write_sample_store_json(dir.path(), cutoff);
+        inspect_stores_with_options(
+            &[("master".into(), json)],
+            &plan,
+            &InspectOptions {
+                catalog_cleanup: true,
+                cutoff_at: Some(cutoff),
+                build_commit: Some("abc1234".into()),
+            },
+        )?;
+        let approval = plan.join("approval-manifest.json");
+        fs::write(
+            &approval,
+            serde_json::to_vec(&approval_from_manifest(&read_manifest(&plan), None))?,
+        )?;
+        let admin = PgPoolOptions::new().connect(&admin_url).await?;
+        let name = format!("receipt_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await?;
+        let pg = format!("{}/{name}", admin_url.rsplit_once('/').unwrap().0);
+        let url = "https://master.test";
+        let verify = |recover| {
+            recovery::inspect_import(&plan, &pg, &out, url, true, Some(&approval), recover)
+        };
+        let db = out.join("pos-master.db");
+        let sidecar = out.join("store-credentials-master.json");
+        apply_plan_with_options(&plan, &pg, &out, url, true, Some(&approval)).await?;
+        let pool = PgPoolOptions::new().connect(&pg).await?;
+        let first = serde_json::to_value(verify(false).await?)?;
+        assert!(first["migration_id"].is_string());
+        let credential = fs::read(&sidecar)?;
+        assert!(
+            apply_plan_with_options(&plan, &pg, &out, url, true, Some(&approval))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read(&sidecar)?, credential);
+        sqlx::query("INSERT INTO sales_tickets(id,store_id,ticket_number,subtotal_cents,total_cents,sold_at)
+             SELECT $1,id,'later-sale',100,100,now() FROM stores").bind(Uuid::new_v4()).execute(&pool).await?;
+        verify(false).await?;
+        let saved = fs::read(&db)?;
+        {
+            let conn = Connection::open(&db)?;
+            conn.execute("UPDATE store_inventory SET quantity=quantity+1", [])?;
+        }
+        assert!(verify(true).await.is_err());
+        fs::write(&db, saved)?;
+        sqlx::query("UPDATE legacy_cutover SET seed_sha256=NULL")
+            .execute(&pool)
+            .await?;
+        fs::remove_file(&db)?;
+        assert_eq!(
+            serde_json::to_value(verify(false).await?)?["exports_complete"],
+            false
+        );
+        assert!(!db.exists());
+        verify(true).await?;
+        fs::remove_file(&sidecar)?;
+        verify(true).await?;
+        assert_eq!(fs::read(&sidecar)?, credential);
+        sqlx::query("DROP TABLE legacy_cutover")
+            .execute(&pool)
+            .await?;
+        sqlx::query("DROP TABLE initial_import_receipt")
+            .execute(&pool)
+            .await?;
+        assert_eq!(
+            serde_json::to_value(verify(false).await?)?["migration_id"],
+            serde_json::Value::Null
+        );
+        verify(true).await?;
+        let bound: bool = sqlx::query_scalar("SELECT seed_sha256 IS NOT NULL FROM legacy_cutover")
+            .fetch_one(&pool)
+            .await?;
+        assert!(bound);
+        fs::remove_file(&sidecar)?;
+        assert!(verify(true).await.is_err());
+        assert!(!sidecar.exists());
+        fs::write(&sidecar, credential)?;
+        sqlx::query("DELETE FROM store_inventory")
+            .execute(&pool)
+            .await?;
+        assert!(verify(false).await.is_err());
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        Ok(())
     }
 
     #[test]

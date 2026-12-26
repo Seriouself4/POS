@@ -697,7 +697,9 @@ pub async fn sync_once_with_app(
                     .await
                     {
                         sync_error = Some(match sync_error {
-                            Some(prev) => format!("{prev}; archive catchup {target_store_uuid}: {err}"),
+                            Some(prev) => {
+                                format!("{prev}; archive catchup {target_store_uuid}: {err}")
+                            }
                             None => format!("archive catchup {target_store_uuid}: {err}"),
                         });
                     }
@@ -831,52 +833,7 @@ fn apply_typed_pull(
             catalog_changed = true;
         }
         SyncEvent::ProductUpserted(p) => {
-            let id = local_product_id(conn, p.product_id)?;
-            let id = if let Some(existing_id) = if !p.barcode.trim().is_empty() {
-                conn.query_row(
-                    "SELECT id FROM products WHERE barcode=?1 AND id<>?2 LIMIT 1",
-                    params![p.barcode, id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?
-            } else {
-                None
-            } {
-                eprintln!(
-                    "sync pull: reconciling product barcode collision {} ({} -> {})",
-                    p.barcode, id, existing_id
-                );
-                existing_id
-            } else {
-                id
-            };
-            let department = if let Some(dept) = p.department_id {
-                let dept = dept.to_string();
-                let name = p.department_name.as_deref().unwrap_or("General");
-                conn.execute(
-                    "INSERT OR IGNORE INTO departments(id,name,updated_at) VALUES (?1,?2,?3)",
-                    params![dept, name, now],
-                )
-                .map_err(|e| e.to_string())?;
-                Some(conn.query_row("SELECT id FROM departments WHERE id=?1 OR LOWER(name)=LOWER(?2) ORDER BY id=?1 DESC LIMIT 1",params![dept,name],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?)
-            } else {
-                None
-            };
-            ensure_store(conn, p.price_updated_by_store_id, role, &now)?;
-            let origin_type = p.origin_type.map(|o| o.as_str());
-            conn.execute("INSERT INTO products(id,department_id,sku,barcode,name,label_text,size,color,price_cents,cost_cents,wholesale_cents,wholesale_min_qty,tracks_inventory,min_stock,price_updated_at,price_updated_by_store_id,is_active,origin_type,created_at,updated_at)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?19)
-                ON CONFLICT(id) DO UPDATE SET department_id=excluded.department_id,sku=excluded.sku,barcode=excluded.barcode,name=excluded.name,label_text=excluded.label_text,size=excluded.size,color=excluded.color,cost_cents=excluded.cost_cents,wholesale_min_qty=excluded.wholesale_min_qty,tracks_inventory=excluded.tracks_inventory,min_stock=excluded.min_stock,is_active=excluded.is_active,origin_type=COALESCE(excluded.origin_type, products.origin_type),updated_at=excluded.updated_at",
-                params![id,department,p.sku,p.barcode,p.name,p.label_text,p.size,p.color,p.price_cents.0,p.cost_cents.0,p.wholesale_cents.0,p.wholesale_min_qty,p.tracks_inventory,p.min_stock,p.price_updated_at.to_rfc3339(),p.price_updated_by_store_id.to_string(),p.is_active,origin_type,now]).map_err(|e|e.to_string())?;
-            apply_price(
-                conn,
-                &id,
-                p.price_cents.0,
-                p.wholesale_cents.0,
-                p.price_updated_at,
-                p.price_updated_by_store_id,
-            )?;
+            upsert_pulled_product(conn, p, role, &now)?;
             catalog_changed = true;
         }
         SyncEvent::PriceUpdated(p) => {
@@ -916,8 +873,15 @@ fn apply_typed_pull(
                 let lay_id = p.layaway_id.to_string();
                 let store_wire = p.store_id.to_string();
                 let paid_at = (p.remaining_cents.0 == 0).then(|| p.opened_at.to_rfc3339());
-                let status = if p.remaining_cents.0 == 0 { "paid" } else { "open" };
-                let phone = p.client_phone_snapshot.as_deref().or(p.client_phone.as_deref());
+                let status = if p.remaining_cents.0 == 0 {
+                    "paid"
+                } else {
+                    "open"
+                };
+                let phone = p
+                    .client_phone_snapshot
+                    .as_deref()
+                    .or(p.client_phone.as_deref());
                 let deducted = if p.remaining_cents.0 == 0 { 1i64 } else { 0i64 };
                 conn.execute(
                     "INSERT INTO layaways(id,store_id,client_id,client_name_snapshot,client_phone_snapshot,ticket_number,status,total_cents,paid_cents,remaining_cents,stock_already_deducted,cashier_id,opened_at,paid_at,is_readonly_archive,updated_at)
@@ -978,7 +942,11 @@ fn apply_typed_pull(
                 let is_paid = p.completed || p.new_remaining_cents.0 == 0;
                 let status = if is_paid { "paid" } else { "open" };
                 let paid_at = is_paid.then(|| p.paid_at.to_rfc3339());
-                let deducted = if p.deduct_stock || is_paid { 1i64 } else { 0i64 };
+                let deducted = if p.deduct_stock || is_paid {
+                    1i64
+                } else {
+                    0i64
+                };
                 conn.execute(
                     "UPDATE layaways
                      SET status=?3,paid_cents=?4,remaining_cents=?5,stock_already_deducted=CASE WHEN ?6=1 THEN 1 ELSE stock_already_deducted END,paid_at=COALESCE(?7,paid_at),updated_at=?8
@@ -1012,7 +980,9 @@ fn apply_typed_pull(
                     }
                 } else {
                     let mut stmt = conn
-                        .prepare("SELECT product_id, quantity FROM layaway_items WHERE layaway_id=?1")
+                        .prepare(
+                            "SELECT product_id, quantity FROM layaway_items WHERE layaway_id=?1",
+                        )
                         .map_err(|e| e.to_string())?;
                     let rows = stmt
                         .query_map([p.layaway_id.to_string()], |r| {
@@ -1168,6 +1138,82 @@ fn apply_typed_pull(
     Ok(catalog_changed)
 }
 
+fn upsert_pulled_product(
+    conn: &rusqlite::Connection,
+    p: &pos_core::sync::protocol::ProductUpsertPayload,
+    role: &str,
+    now: &str,
+) -> Result<(), String> {
+    let id = local_product_id(conn, p.product_id)?;
+    let id = if let Some(existing_id) = if !p.barcode.trim().is_empty() {
+        conn.query_row(
+            "SELECT id FROM products WHERE barcode=?1 AND id<>?2 LIMIT 1",
+            params![p.barcode, id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+    } else {
+        None
+    } {
+        eprintln!(
+            "sync pull: reconciling product barcode collision {} ({} -> {})",
+            p.barcode, id, existing_id
+        );
+        existing_id
+    } else {
+        id
+    };
+    let department = if let Some(dept) = p.department_id {
+        let dept = dept.to_string();
+        let name = p.department_name.as_deref().unwrap_or("General");
+        conn.execute(
+            "INSERT OR IGNORE INTO departments(id,name,updated_at) VALUES (?1,?2,?3)",
+            params![dept, name, now],
+        )
+        .map_err(|e| e.to_string())?;
+        Some(conn.query_row("SELECT id FROM departments WHERE id=?1 OR LOWER(name)=LOWER(?2) ORDER BY id=?1 DESC LIMIT 1",params![dept,name],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?)
+    } else {
+        None
+    };
+    ensure_store(conn, p.price_updated_by_store_id, role, now)?;
+    let origin_type = p.origin_type.map(|o| o.as_str());
+    conn.execute("INSERT INTO products(id,department_id,sku,barcode,name,label_text,size,color,price_cents,cost_cents,wholesale_cents,wholesale_min_qty,tracks_inventory,min_stock,price_updated_at,price_updated_by_store_id,is_active,origin_type,created_at,updated_at)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?19)
+                ON CONFLICT(id) DO UPDATE SET department_id=excluded.department_id,sku=excluded.sku,barcode=excluded.barcode,name=excluded.name,label_text=excluded.label_text,size=excluded.size,color=excluded.color,cost_cents=excluded.cost_cents,wholesale_min_qty=excluded.wholesale_min_qty,tracks_inventory=excluded.tracks_inventory,min_stock=excluded.min_stock,is_active=excluded.is_active,origin_type=COALESCE(excluded.origin_type, products.origin_type),updated_at=excluded.updated_at",
+                params![id,department,p.sku,p.barcode,p.name,p.label_text,p.size,p.color,p.price_cents.0,p.cost_cents.0,p.wholesale_cents.0,p.wholesale_min_qty,p.tracks_inventory,p.min_stock,p.price_updated_at.to_rfc3339(),p.price_updated_by_store_id.to_string(),p.is_active,origin_type,now]).map_err(|e|e.to_string())?;
+    apply_price(
+        conn,
+        &id,
+        p.price_cents.0,
+        p.wholesale_cents.0,
+        p.price_updated_at,
+        p.price_updated_by_store_id,
+    )?;
+    Ok(())
+}
+
+fn ensure_archive_products(
+    conn: &rusqlite::Connection,
+    page: &ArchiveCatchupResponse,
+    now: &str,
+) -> Result<(), String> {
+    for p in &page.products {
+        let id = local_product_id(conn, p.product_id)?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM products WHERE id=?1)",
+                [&id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            upsert_pulled_product(conn, p, "satellite", now)?;
+        }
+    }
+    Ok(())
+}
+
 fn apply_price(
     conn: &rusqlite::Connection,
     id: &str,
@@ -1230,7 +1276,6 @@ async fn catch_up_store_archive(
     let is_remote = target_store_id.to_string() != active_store_id;
     let mut cursor_sold_at: Option<chrono::DateTime<Utc>> = None;
     let mut cursor_ticket_id: Option<uuid::Uuid> = None;
-    let mut final_revision = expected_revision;
 
     loop {
         let mut query = vec![
@@ -1254,13 +1299,16 @@ async fn catch_up_store_archive(
             return Err(format!("HTTP {}", resp.status()));
         }
         let page: ArchiveCatchupResponse = resp.json().await.map_err(|e| e.to_string())?;
-        final_revision = final_revision.max(page.revision);
+        if page.revision != expected_revision {
+            return Err("Archive changed during catch-up. Retry from the first page.".into());
+        }
 
         let now = Utc::now().to_rfc3339();
         {
             let mut conn = state.conn()?;
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             ensure_store(&tx, target_store_id, "satellite", &now)?;
+            ensure_archive_products(&tx, &page, &now)?;
             apply_archive_tickets(&tx, &page.tickets, &now)?;
             tx.commit().map_err(|e| e.to_string())?;
         }
@@ -1293,11 +1341,16 @@ async fn catch_up_store_archive(
             return Err(format!("snapshot HTTP {}", resp.status()));
         }
         let snap: ArchiveCatchupResponse = resp.json().await.map_err(|e| e.to_string())?;
-        final_revision = final_revision.max(snap.revision);
+        if snap.revision != expected_revision {
+            return Err(
+                "Archive changed before the stock snapshot. Retry from the first page.".into(),
+            );
+        }
         let now = Utc::now().to_rfc3339();
         let mut conn = state.conn()?;
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         ensure_store(&tx, target_store_id, "satellite", &now)?;
+        ensure_archive_products(&tx, &snap, &now)?;
         apply_archive_tickets(&tx, &snap.tickets, &now)?;
         for inv in &snap.inventory {
             let product = local_product_id(&tx, inv.product_id)?;
@@ -1319,7 +1372,7 @@ async fn catch_up_store_archive(
     conn.execute(
         "INSERT INTO sync_state (key, value, updated_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-        params![rev_key, final_revision.to_string(), now],
+        params![rev_key, expected_revision.to_string(), now],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -1334,7 +1387,7 @@ fn apply_archive_tickets(
         let inserted = conn
             .execute(
                 "INSERT OR IGNORE INTO sales_tickets(id,store_id,ticket_number,cashier_id,subtotal_cents,discount_cents,total_cents,status,is_readonly_archive,sold_at,created_at)
-                 VALUES (?1,?2,?3,NULL,?4,?5,?6,'completed',1,?7,?8)",
+                 VALUES (?1,?2,?3,NULL,?4,?5,?6,?9,1,?7,?8)",
                 params![
                     t.ticket_id.to_string(),
                     t.store_id.to_string(),
@@ -1343,7 +1396,8 @@ fn apply_archive_tickets(
                     t.discount_cents.0,
                     t.total_cents.0,
                     t.sold_at.to_rfc3339(),
-                    now
+                    now,
+                    if t.voided { "voided" } else { "completed" }
                 ],
             )
             .map_err(|e| e.to_string())?;

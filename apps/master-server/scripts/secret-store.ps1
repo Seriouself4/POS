@@ -129,34 +129,63 @@ function Save-ProtectedMasterDbUrl {
     $plainBytes = $null
     $entropy = $null
     $protectedBytes = $null
-    $tmpPath = "$SecretFile.tmp"
+    $ErrorActionPreference = "Stop"
+    $stage = Join-Path $dir ".dpapi-stage"
+    $lock = $null
+    $tmpPath = $null
+    $failure = "DPAPI_ACL: Revise los permisos de Administradores y SYSTEM en keys."
     try {
-        $plainBytes = [System.Text.Encoding]::UTF8.GetBytes($trimmedUrl)
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($id in @("S-1-5-18", "S-1-5-32-544")) {
+            $sid = [Security.Principal.SecurityIdentifier]::new($id)
+            $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+                $sid, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow"))
+        }
+        [IO.Directory]::CreateDirectory($stage, $acl) | Out-Null
+        if (([IO.File]::GetAttributes($stage) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "ACL" }
+        Set-Acl -LiteralPath $stage -AclObject $acl
+        $section = [Security.AccessControl.AccessControlSections]::Access
+        $actual = Get-Acl -LiteralPath $stage
+        if (-not $actual.AreAccessRulesProtected -or $actual.Access.Count -ne 2) { throw "ACL" }
+        foreach ($rule in $actual.Access) {
+            if ($rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin @("S-1-5-18","S-1-5-32-544") -or
+                $rule.AccessControlType -ne "Allow" -or $rule.FileSystemRights -ne "FullControl") { throw "ACL" }
+        }
+        $failure = "DPAPI_LOCK: Cierre el otro asistente y vuelva a intentar."
+        $lock = [IO.File]::Open((Join-Path $stage "writer.lock"), "OpenOrCreate", "ReadWrite", "None")
+        $failure = "DPAPI_CLEANUP: Revise archivos temporales bloqueados en keys."
+        [IO.File]::Delete("$SecretFile.tmp")
+        $tmpPath = Join-Path $stage ([IO.Path]::GetRandomFileName())
+        $failure = "DPAPI_WRITE: Verifique el espacio y los permisos de keys."
+        $plainBytes = [Text.Encoding]::UTF8.GetBytes($trimmedUrl)
         $entropy = Get-MasterDbEntropyBytes
-        $protectedBytes = [System.Security.Cryptography.ProtectedData]::Protect(
-            $plainBytes,
-            $entropy,
-            [System.Security.Cryptography.DataProtectionScope]::LocalMachine
-        )
-        [System.IO.File]::WriteAllBytes($tmpPath, $protectedBytes)
+        $protectedBytes = [Security.Cryptography.ProtectedData]::Protect($plainBytes, $entropy, "LocalMachine")
+        [IO.File]::WriteAllBytes($tmpPath, $protectedBytes)
+        $failure = "DPAPI_ACL: Revise los permisos de la cuenta de respaldo."
         Set-MasterDbSecretFileAcl -SecretFile $tmpPath -GrantUsers $GrantUsers
-        if (Test-Path -LiteralPath $SecretFile -PathType Leaf) {
-            try {
-                [System.IO.File]::Replace($tmpPath, $SecretFile, $null)
-            } catch {
-                [System.IO.File]::Copy($tmpPath, $SecretFile, $true)
-                Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
+        $expected = (Get-Acl -LiteralPath $tmpPath).GetSecurityDescriptorSddlForm($section)
+        $failure = "DPAPI_REPLACE: Cierre procesos que bloquean la credencial y reintente."
+        if ([IO.File]::Exists($SecretFile)) {
+            # ReplaceFile preserves destination ACLs. Refuse to carry forward unexpected permissions.
+            if ((Get-Acl -LiteralPath $SecretFile).GetSecurityDescriptorSddlForm($section) -ne $expected) {
+                $failure = "DPAPI_ACL: Verifique los permisos existentes y la cuenta de respaldo."
+                throw "ACL"
             }
+            [IO.File]::Replace($tmpPath, $SecretFile, (Join-Path $stage "previous.dpapi"))
         } else {
-            [System.IO.File]::Move($tmpPath, $SecretFile)
+            [IO.File]::Move($tmpPath, $SecretFile)
         }
-        Set-MasterDbSecretFileAcl -SecretFile $SecretFile -GrantUsers $GrantUsers
+        if ((Get-Acl -LiteralPath $SecretFile).GetSecurityDescriptorSddlForm($section) -ne $expected) { throw "ACL" }
+        $failure = "DPAPI_CLEANUP: Verifique la copia anterior en keys."
+        [IO.File]::Delete((Join-Path $stage "previous.dpapi"))
     } catch {
-        if (Test-Path -LiteralPath $tmpPath -PathType Leaf) {
-            Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue
-        }
-        throw "No se pudo guardar la credencial protegida de la base de datos."
+        throw $failure
     } finally {
+        if ($null -ne $lock) { $lock.Dispose() }
+        if ($tmpPath) {
+            try { [IO.File]::Delete($tmpPath) } catch { Write-Warning "DPAPI_CLEANUP: Revise keys." }
+        }
         if ($null -ne $plainBytes) { [Array]::Clear($plainBytes, 0, $plainBytes.Length) }
         if ($null -ne $entropy) { [Array]::Clear($entropy, 0, $entropy.Length) }
         if ($null -ne $protectedBytes) { [Array]::Clear($protectedBytes, 0, $protectedBytes.Length) }

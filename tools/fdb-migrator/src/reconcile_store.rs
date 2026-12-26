@@ -16,20 +16,23 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
+mod cutover;
 use crate::firebird::{extract_store, StoreExtract};
 use crate::layaway_reconcile::{reconcile_layaways, LayawayAction};
 use crate::loader::{deterministic_uuid, normalize_movement_type, normalize_payment_method};
+pub use cutover::record_baseline;
 
 /// CLI / library options for `reconcile-store`.
 #[derive(Debug, Clone)]
 pub struct ReconcileStoreOptions {
     pub store_code: String,
     pub fdb: PathBuf,
+    pub source_file: Option<PathBuf>,
     pub postgres_url: String,
     pub export_sqlite_dir: Option<PathBuf>,
     pub server_url: Option<String>,
     pub dry_run: bool,
-    pub allow_master: bool,
+    pub approval: Option<String>,
 }
 
 /// Summary metrics produced by `reconcile_store_extract` and `run_reconcile_store`.
@@ -38,6 +41,15 @@ pub struct ReconcileReport {
     pub store_code: String,
     pub store_id: Uuid,
     pub dry_run: bool,
+    pub resumed: bool,
+    pub approval: String,
+    pub last_corte: Option<i64>,
+    pub baseline: cutover::Daily,
+    pub daily: cutover::Daily,
+    pub gap: cutover::Daily,
+    pub stock_deltas: std::collections::BTreeMap<String, i64>,
+    pub new_barcodes: Vec<String>,
+    pub paid_layaways: usize,
     pub departments_inserted: usize,
     pub products_inserted: usize,
     pub stub_products_created: usize,
@@ -74,26 +86,42 @@ pub async fn run_reconcile_store(opts: &ReconcileStoreOptions) -> Result<Reconci
     };
     let store_name: String = row.get("name");
     let store_role: String = row.get("role");
-    if store_role == "master" && !opts.allow_master {
+    if store_role == "master" {
         bail!(
-            "refusing to reconcile store '{}' with role='master' without --allow-master",
+            "refusing to reconcile store '{}' with role='master'",
             opts.store_code
         );
     }
 
-    let extracted = extract_store(&opts.fdb, &opts.store_code, 1, Some(&store_name))
+    let work = tempfile::tempdir()?;
+    let source = work.path().join("final.fdb");
+    fs::copy(&opts.fdb, &source)?;
+    let raw_hash = crate::loader::sha256_file(&source)?;
+    let hash = if let Some(path) = &opts.source_file {
+        crate::loader::sha256_file(path)?
+    } else {
+        raw_hash.clone()
+    };
+    let extracted = extract_store(&source, &opts.store_code, 1, Some(&store_name))
         .with_context(|| format!("extracting Firebird store '{}'", opts.fdb.display()))?;
 
-    let mut report =
-        reconcile_store_extract(&pool, &extracted, opts.dry_run, opts.allow_master).await?;
+    let mut report = reconcile_store_extract(
+        &pool,
+        &extracted,
+        opts.dry_run,
+        &hash,
+        opts.approval.as_deref(),
+    )
+    .await?;
 
     if !opts.dry_run {
         if let Some(ref out_dir) = opts.export_sqlite_dir {
-            let sqlite_path = export_sqlite_from_pg(
+            let sqlite_path = export_checked(
                 &pool,
                 &opts.store_code,
-                out_dir,
+                &out_dir.join(report.archive_revision.to_string()),
                 opts.server_url.as_deref(),
+                Some(&report),
             )
             .await?;
             report.sqlite_path = Some(sqlite_path);
@@ -112,9 +140,13 @@ pub async fn reconcile_store_extract(
     pool: &PgPool,
     extracted: &StoreExtract,
     dry_run: bool,
-    allow_master: bool,
+    source_sha256: &str,
+    approval: Option<&str>,
 ) -> Result<ReconcileReport> {
     let mut tx: Transaction<'_, Postgres> = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .execute(&mut *tx)
+        .await?;
     let now = Utc::now();
 
     let store_row = sqlx::query("SELECT id, name, role FROM stores WHERE code = $1")
@@ -130,9 +162,9 @@ pub async fn reconcile_store_extract(
     };
     let target_store_id: Uuid = store_row.get("id");
     let store_role: String = store_row.get("role");
-    if store_role == "master" && !allow_master {
+    if store_role == "master" {
         bail!(
-            "refusing to reconcile store '{}' with role='master' without --allow-master",
+            "refusing to reconcile store '{}' with role='master'",
             extracted.store_code
         );
     }
@@ -142,6 +174,13 @@ pub async fn reconcile_store_extract(
         store_id: target_store_id,
         dry_run,
         ..Default::default()
+    };
+
+    let Some(receipt) =
+        cutover::prepare(&mut tx, extracted, &mut report, source_sha256, approval).await?
+    else {
+        tx.rollback().await?;
+        return Ok(report);
     };
 
     // 1. Insert missing departments (ON CONFLICT (name) DO NOTHING).
@@ -187,7 +226,8 @@ pub async fn reconcile_store_extract(
     let dept_rows = sqlx::query("SELECT id, name, origin_type FROM departments")
         .fetch_all(&mut *tx)
         .await?;
-    let mut dept_by_lower: HashMap<String, (Uuid, String)> = HashMap::with_capacity(dept_rows.len());
+    let mut dept_by_lower: HashMap<String, (Uuid, String)> =
+        HashMap::with_capacity(dept_rows.len());
     for r in dept_rows {
         let id: Uuid = r.get("id");
         let name: String = r.get("name");
@@ -255,7 +295,10 @@ pub async fn reconcile_store_extract(
         .bind(&p.color)
         .execute(&mut *tx)
         .await?;
-        report.products_inserted += res.rows_affected() as usize;
+        if res.rows_affected() > 0 {
+            report.new_barcodes.push(barcode.to_owned());
+            report.products_inserted += 1;
+        }
     }
 
     // Load barcode -> product_id map from PG (source of truth for existing & newly inserted).
@@ -282,7 +325,10 @@ pub async fn reconcile_store_extract(
             if let Some(&id) = barcode_to_product_id.get(&barcode) {
                 return (id, barcode);
             }
-            let id = deterministic_uuid("product_stub", &format!("{}:{barcode}", extracted.store_code));
+            let id = deterministic_uuid(
+                "product_stub",
+                &format!("{}:{barcode}", extracted.store_code),
+            );
             let stub_name = if name.trim().is_empty() {
                 format!("Producto archivado ({barcode})")
             } else {
@@ -354,10 +400,11 @@ pub async fn reconcile_store_extract(
             report.stub_products_created += 1;
         } else {
             // Another row already owned this barcode (shouldn't happen given map load, stay safe).
-            let existing_id: Uuid = sqlx::query_scalar("SELECT id FROM products WHERE barcode = $1")
-                .bind(&barcode)
-                .fetch_one(&mut *tx)
-                .await?;
+            let existing_id: Uuid =
+                sqlx::query_scalar("SELECT id FROM products WHERE barcode = $1")
+                    .bind(&barcode)
+                    .fetch_one(&mut *tx)
+                    .await?;
             barcode_to_product_id.insert(barcode, existing_id);
         }
     }
@@ -368,8 +415,7 @@ pub async fn reconcile_store_extract(
             .bind(target_store_id)
             .fetch_all(&mut *tx)
             .await?;
-    let mut existing_ticket_ids: HashSet<Uuid> =
-        HashSet::with_capacity(existing_ticket_rows.len());
+    let mut existing_ticket_ids: HashSet<Uuid> = HashSet::with_capacity(existing_ticket_rows.len());
     let mut seen_ticket_numbers: HashSet<String> =
         HashSet::with_capacity(existing_ticket_rows.len());
     for r in existing_ticket_rows {
@@ -571,6 +617,7 @@ pub async fn reconcile_store_extract(
         }
         let old_qty = old_opt.unwrap_or(0);
         let delta = new_qty - old_qty;
+        report.stock_deltas.insert(barcode.to_owned(), delta);
 
         sqlx::query(
             "INSERT INTO store_inventory (store_id, product_id, quantity, min_stock, updated_at)
@@ -658,6 +705,7 @@ pub async fn reconcile_store_extract(
             "open"
         };
         let paid_at = (status == "paid").then_some(now);
+        report.paid_layaways += usize::from(status == "paid");
         sqlx::query(
             "INSERT INTO layaways (
                 id, store_id, client_id, client_name_snapshot, ticket_number, status,
@@ -770,6 +818,9 @@ pub async fn reconcile_store_extract(
         .execute(&mut *tx)
         .await?;
 
+    cutover::verify_pg(&mut tx, target_store_id, &report.daily).await?;
+    sqlx::query("UPDATE legacy_cutover SET status='reconciled',seed_sha256=NULL,revision=$2,evidence=$3 WHERE store_id=$1")
+      .bind(target_store_id).bind(next_rev).bind(receipt).execute(&mut *tx).await?;
     if dry_run {
         tx.rollback().await?;
     } else {
@@ -787,6 +838,34 @@ pub async fn export_sqlite_from_pg(
     out_dir: &Path,
     server_url: Option<&str>,
 ) -> Result<PathBuf> {
+    export_checked(pool, store_code, out_dir, server_url, None).await
+}
+
+async fn export_checked(
+    pool: &PgPool,
+    store_code: &str,
+    out_dir: &Path,
+    server_url: Option<&str>,
+    report: Option<&ReconcileReport>,
+) -> Result<PathBuf> {
+    let mut snapshot = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *snapshot)
+        .await?;
+    if let Some(r) = report {
+        let locked=sqlx::query("SELECT store_id,seed_sha256 FROM legacy_cutover WHERE store_id=$1 AND revision=$2 AND status='reconciled' AND evidence->>'approval'=$3 FOR UPDATE")
+        .bind(r.store_id).bind(r.archive_revision).bind(&r.approval).fetch_optional(&mut *snapshot).await?;
+        let row = locked.context("stale receipt or live branch")?;
+        if let Some(digest) = row.get::<Option<String>, _>("seed_sha256") {
+            let path = out_dir.join(format!("pos-{store_code}.db"));
+            anyhow::ensure!(
+                crate::loader::sha256_file(&path)? == digest,
+                "published seed digest mismatch"
+            );
+            return Ok(path);
+        }
+        cutover::verify_pg(&mut snapshot, r.store_id, &r.daily).await?;
+    }
     fs::create_dir_all(out_dir)
         .with_context(|| format!("creating export dir {}", out_dir.display()))?;
     let final_path = out_dir.join(format!("pos-{store_code}.db"));
@@ -795,7 +874,7 @@ pub async fn export_sqlite_from_pg(
     // Preserve existing sync_token (and server_url fallback) if final_path already exists.
     let mut preserved_sync_token: Option<String> = None;
     let mut preserved_server_url: Option<String> = None;
-    if final_path.exists() {
+    if report.is_none() && final_path.exists() {
         if let Ok(existing_conn) = Connection::open(&final_path) {
             if let Ok(Some(raw)) = existing_conn
                 .query_row(
@@ -827,7 +906,7 @@ pub async fn export_sqlite_from_pg(
         "SELECT id, code, name, role, public_key_hex, is_active, last_sync_at, created_at, updated_at
          FROM stores ORDER BY code",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let target_row = store_rows
         .iter()
@@ -837,15 +916,14 @@ pub async fn export_sqlite_from_pg(
     let target_store_name: String = target_row.get("name");
     let target_store_role: String = target_row.get("role");
 
-    let dept_rows = sqlx::query(
-        "SELECT id, name, origin_type, updated_at, deleted_at FROM departments",
-    )
-    .fetch_all(pool)
-    .await?;
+    let dept_rows =
+        sqlx::query("SELECT id, name, origin_type, updated_at, deleted_at FROM departments")
+            .fetch_all(&mut *snapshot)
+            .await?;
     let group_rows = sqlx::query(
         "SELECT id, name, department_id, brand, base_description, updated_at FROM product_groups",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let product_rows = sqlx::query(
         "SELECT id, barcode, sku, name, department_id, group_id, size, color, cost_cents,
@@ -854,24 +932,24 @@ pub async fn export_sqlite_from_pg(
                 origin_type, label_text
          FROM products",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let promo_rows = sqlx::query(
         "SELECT id, name, promo_type, discount_bps, discount_cents, department_id, product_id,
                 min_qty, starts_at, ends_at, is_active, updated_at
          FROM promotions",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let cashier_rows = sqlx::query(
         "SELECT id, username, password_hash, grants, enabled, version FROM cashier_accounts",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let inv_rows = sqlx::query(
         "SELECT store_id, product_id, quantity, min_stock, updated_at FROM store_inventory",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let inv_mv_rows = sqlx::query(
         "SELECT id, event_id, store_id, product_id, delta, reason, reference_id,
@@ -879,14 +957,14 @@ pub async fn export_sqlite_from_pg(
          FROM inventory_movements WHERE store_id = $1",
     )
     .bind(target_store_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let client_rows = sqlx::query(
         "SELECT id, store_id, full_name, phone, address, notes, created_at, updated_at
          FROM clients WHERE store_id = $1",
     )
     .bind(target_store_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let layaway_rows = sqlx::query(
         "SELECT id, store_id, client_id, client_name_snapshot, ticket_number, status,
@@ -898,7 +976,7 @@ pub async fn export_sqlite_from_pg(
          WHERE store_id = $1 OR status IN ('open', 'paid')",
     )
     .bind(target_store_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let included_layaway_ids: Vec<Uuid> = layaway_rows.iter().map(|r| r.get("id")).collect();
     let layaway_item_rows = sqlx::query(
@@ -908,7 +986,7 @@ pub async fn export_sqlite_from_pg(
          WHERE layaway_id = ANY($1)",
     )
     .bind(&included_layaway_ids)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let layaway_payment_rows = sqlx::query(
         "SELECT id, layaway_id, store_id, amount_cents, payment_method, reference, paid_at,
@@ -916,27 +994,27 @@ pub async fn export_sqlite_from_pg(
          FROM layaway_payments WHERE store_id = $1",
     )
     .bind(target_store_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let ticket_rows = sqlx::query(
         "SELECT id, store_id, ticket_number, subtotal_cents, discount_cents, total_cents,
                 status, is_readonly_archive, sold_at, created_at
          FROM sales_tickets",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let ticket_item_rows = sqlx::query(
         "SELECT id, ticket_id, product_id, barcode_snapshot, product_name_snapshot,
                 quantity, unit_price_cents, discount_cents, line_total_cents, used_wholesale
          FROM sales_ticket_items",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let mixed_payment_rows = sqlx::query(
         "SELECT id, ticket_id, payment_method, amount_cents, tendered_cents, change_cents, reference
          FROM sales_mixed_payments",
     )
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let corte_rows = sqlx::query(
         "SELECT id, store_id, opened_at, closed_at, opening_cash_cents, cash_sales_cents,
@@ -946,23 +1024,22 @@ pub async fn export_sqlite_from_pg(
          FROM cortes WHERE store_id = $1",
     )
     .bind(target_store_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let cash_mv_rows = sqlx::query(
         "SELECT id, store_id, corte_id, movement_type, amount_cents, reason, created_at
          FROM cash_movements WHERE store_id = $1",
     )
     .bind(target_store_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     let max_seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(server_seq), 0) FROM sync_events")
-        .fetch_one(pool)
+        .fetch_one(&mut *snapshot)
         .await?;
-    let rev_rows = sqlx::query(
-        "SELECT store_id, value_json FROM app_settings WHERE key = 'archive_revision'",
-    )
-    .fetch_all(pool)
-    .await?;
+    let rev_rows =
+        sqlx::query("SELECT store_id, value_json FROM app_settings WHERE key = 'archive_revision'")
+            .fetch_all(&mut *snapshot)
+            .await?;
     let mut rev_by_store: HashMap<Uuid, i64> = HashMap::with_capacity(rev_rows.len());
     for r in rev_rows {
         let sid: Uuid = r.get("store_id");
@@ -1490,7 +1567,10 @@ pub async fn export_sqlite_from_pg(
         let effective_sync_token = preserved_sync_token.unwrap_or_default();
         let app_settings = [
             ("active_store_id", serde_json::to_string(&store_id_str)?),
-            ("active_store_name", serde_json::to_string(&target_store_name)?),
+            (
+                "active_store_name",
+                serde_json::to_string(&target_store_name)?,
+            ),
             ("store_role", serde_json::to_string(&target_store_role)?),
             ("server_url", serde_json::to_string(&effective_server_url)?),
             ("sync_token", serde_json::to_string(&effective_sync_token)?),
@@ -1509,13 +1589,30 @@ pub async fn export_sqlite_from_pg(
     }
 
     // Assert zero foreign key violations before renaming into place.
-    let fk_violations: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| r.get(0))?;
+    let fk_violations: i64 =
+        conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })?;
     if fk_violations != 0 {
         drop(conn);
         let _ = fs::remove_file(&tmp_path);
-        bail!("exported SQLite {} failed PRAGMA foreign_key_check ({fk_violations} violations)", tmp_path.display());
+        bail!(
+            "exported SQLite {} failed PRAGMA foreign_key_check ({fk_violations} violations)",
+            tmp_path.display()
+        );
     }
-    drop(conn);
+    if let Some(r) = report {
+        cutover::verify_sqlite(&conn, r.store_id, &r.daily)?;
+    }
+    conn.close().map_err(|(_, e)| e)?;
+    if let Some(r) = report {
+        let digest = crate::loader::sha256_file(&tmp_path)?;
+        sqlx::query("UPDATE legacy_cutover SET seed_sha256=$2 WHERE store_id=$1")
+            .bind(r.store_id)
+            .bind(digest)
+            .execute(&mut *snapshot)
+            .await?;
+    }
 
     fs::rename(&tmp_path, &final_path).with_context(|| {
         format!(
@@ -1525,5 +1622,6 @@ pub async fn export_sqlite_from_pg(
         )
     })?;
 
+    snapshot.commit().await?;
     Ok(final_path)
 }

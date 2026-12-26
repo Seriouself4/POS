@@ -15,7 +15,9 @@ use fdb_migrator::firebird::{
 use fdb_migrator::layaway_reconcile::{
     LegacyAbono, LegacyCreditTicket, LegacyCreditTicketItem, LegacyLayawayAccount,
 };
-use fdb_migrator::reconcile_store::{export_sqlite_from_pg, reconcile_store_extract};
+use fdb_migrator::reconcile_store::{
+    export_sqlite_from_pg, reconcile_store_extract, record_baseline,
+};
 
 fn ts(y: i32, m: u32, d: u32, h: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(y, m, d, h, 0, 0).unwrap()
@@ -200,7 +202,14 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
             is_active: true,
         }],
         products: vec![
-            prod_rec("store2", "EXIST-1", "Nombre Viejo Store2", Some("BLUSAS"), 15000, 3),
+            prod_rec(
+                "store2",
+                "EXIST-1",
+                "Nombre Viejo Store2",
+                Some("BLUSAS"),
+                15000,
+                3,
+            ),
             prod_rec("store2", "NEW-1", "Tenis Nuevo", Some("CALZADO"), 35000, 4),
         ],
         layaway_accounts: vec![LegacyLayawayAccount {
@@ -285,12 +294,23 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
     // Refuse master without allow_master.
     let mut master_extract = extract.clone();
     master_extract.store_code = "master".into();
-    assert!(reconcile_store_extract(&pg, &master_extract, true, false)
-        .await
-        .is_err());
+    assert!(
+        reconcile_store_extract(&pg, &master_extract, true, "final", None)
+            .await
+            .is_err()
+    );
 
+    let mut baseline = extract.clone();
+    baseline.sales_tickets.clear();
+    baseline.cortes.clear();
+    baseline.cash_movements.clear();
+    let mut tx = pg.begin().await.unwrap();
+    record_baseline(&mut tx, store2_id, &baseline, "initial")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     // Dry-run must roll back all writes.
-    let dry = reconcile_store_extract(&pg, &extract, true, false)
+    let dry = reconcile_store_extract(&pg, &extract, true, "final", None)
         .await
         .unwrap();
     assert!(dry.dry_run);
@@ -303,8 +323,27 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
             .unwrap();
     assert_eq!(new_prod_count, 0);
 
+    assert!(
+        reconcile_store_extract(&pg, &extract, false, "changed", Some(&dry.approval))
+            .await
+            .is_err()
+    );
+    let mut incomplete = extract.clone();
+    incomplete.cortes[0].closed_at = None;
+    assert!(
+        reconcile_store_extract(&pg, &incomplete, true, "unfinished", None)
+            .await
+            .is_err()
+    );
+    let mut unbalanced = extract.clone();
+    unbalanced.sales_tickets[0].payments.clear();
+    assert!(
+        reconcile_store_extract(&pg, &unbalanced, true, "missing-payments", None)
+            .await
+            .is_err()
+    );
     // First real run.
-    let run1 = reconcile_store_extract(&pg, &extract, false, false)
+    let run1 = reconcile_store_extract(&pg, &extract, false, "final", Some(&dry.approval))
         .await
         .unwrap();
     assert_eq!(run1.departments_inserted, 1);
@@ -352,7 +391,7 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
     assert_eq!(s3_qty, 8);
 
     // Second real run (idempotency).
-    let run2 = reconcile_store_extract(&pg, &extract, false, false)
+    let run2 = reconcile_store_extract(&pg, &extract, false, "final", Some(&dry.approval))
         .await
         .unwrap();
     assert_eq!(run2.departments_inserted, 0);
@@ -362,9 +401,50 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
     assert_eq!(run2.cash_movements_inserted, 0);
     assert_eq!(run2.inventory_updated, 0);
     assert_eq!(run2.inventory_movements_inserted, 0);
-    assert_eq!(run2.clients_replaced, 1);
-    assert_eq!(run2.layaways_replaced, 1);
-    assert_eq!(run2.archive_revision, 3);
+    assert_eq!(run2.clients_replaced, 0);
+    assert_eq!(run2.layaways_replaced, 0);
+    assert_eq!(run2.archive_revision, 2);
+
+    assert!(run2.resumed);
+    let mut changed = extract.clone();
+    changed.sales_tickets[0].items[0].quantity += 1;
+    assert!(
+        reconcile_store_extract(&pg, &changed, true, "changed", None)
+            .await
+            .is_err()
+    );
+    let mut truncated = extract.clone();
+    truncated.sales_tickets.clear();
+    assert!(
+        reconcile_store_extract(&pg, &truncated, true, "truncated", None)
+            .await
+            .is_err()
+    );
+    let mut overlap = extract.clone();
+    let mut same_day = extract.sales_tickets[0].clone();
+    same_day.legacy_ticket_id += 1;
+    let mut card = same_day.payments[0].clone();
+    same_day.payments[0].amount_cents = Money::from_cents(8000);
+    card.amount_cents = Money::from_cents(12000);
+    card.payment_method = "card".into();
+    same_day.payments.push(card);
+    overlap.sales_tickets.push(same_day);
+    let repeated = reconcile_store_extract(&pg, &overlap, true, "overlap", None)
+        .await
+        .unwrap();
+    assert_eq!(repeated.sales_tickets_inserted, 1);
+    assert_eq!(
+        serde_json::to_value(&repeated.gap).unwrap()["2026-12-20"]["cents"],
+        20000
+    );
+    sqlx::query("UPDATE legacy_cutover SET status='live' WHERE store_id=$1")
+        .bind(store2_id)
+        .execute(&pg)
+        .await
+        .unwrap();
+    assert!(reconcile_store_extract(&pg, &extract, true, "final", None)
+        .await
+        .is_err());
 
     // Re-export SQLite and verify sync_token preservation + FK check + remote isolation.
     let tmp = TempDir::new().unwrap();
@@ -411,7 +491,7 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(rev_val, "3");
+    assert_eq!(rev_val, "2");
 
     let s3_remote_client: Option<String> = conn
         .query_row(

@@ -24,6 +24,7 @@ function Redact-VerifyText {
 
 function Add-PosToolPaths {
     $candidates = @(
+        "C:\POS\tools\bin",
         "C:\POS\tools",
         (Join-Path $PSScriptRoot "..\tools")
     )

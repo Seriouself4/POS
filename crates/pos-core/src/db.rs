@@ -374,6 +374,9 @@ pub mod postgres {
         ))
         .execute(pool)
         .await?;
+        sqlx::raw_sql(include_str!("../migrations/postgres/0006_legacy_cutover.sql"))
+            .execute(pool)
+            .await?;
         backfill_catalog_normalization_postgres(pool).await?;
         Ok(())
     }

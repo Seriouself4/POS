@@ -30,6 +30,7 @@ param(
     [switch]$NonInteractive,
     [switch]$DryRun,
     [switch]$SqliteOnly,
+    [switch]$ResetDbUrl,
     [switch]$Apply
 )
 
@@ -876,15 +877,14 @@ function Assert-PostgresTargetSafeEmpty {
     try {
         $prevEnv = Set-PgEnvVars -Parsed $parsed
         $sql = "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('stores','products','inventory','sales_tickets','layaways','cortes','sync_events');"
-        $output = & $psqlCmd.Source -X -A -t -v ON_ERROR_STOP=1 -c $sql 2>&1
+        $output = & $psqlCmd.Source -w -X -A -t -v ON_ERROR_STOP=1 -c $sql 2>&1
         if ($LASTEXITCODE -ne 0) {
-            $safeErr = Redact-SecretText -Text (($output | Out-String).Trim()) -SecretValues @($DatabaseUrl, $parsed.Password)
-            throw "No se pudo verificar el estado de PostgreSQL con psql: $safeErr"
+            throw "DB_PROBE: No se pudo verificar la base destino. Revise el servicio y los permisos."
         }
         $countText = (($output | Out-String).Trim())
         $tableCount = 0
         if (-not [int]::TryParse($countText, [ref]$tableCount)) {
-            throw "Respuesta inesperada de psql al verificar tablas existentes: '$countText'"
+            throw "Respuesta inesperada de psql al verificar tablas existentes."
         }
         if ($tableCount -gt 0) {
             throw "La base de datos PostgreSQL destino ya contiene $tableCount tabla(s) POS vivas. Se bloquea apply para evitar sobrescritura."
@@ -892,39 +892,6 @@ function Assert-PostgresTargetSafeEmpty {
     } finally {
         Clear-PgEnvVars -Previous $prevEnv
     }
-}
-
-function Resolve-ProtectedPostgresUrl {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$SecretFile,
-        [string]$ExplicitUrl = "",
-        [switch]$NoPrompt
-    )
-
-    if (-not [string]::IsNullOrWhiteSpace($ExplicitUrl)) {
-        $trimmed = $ExplicitUrl.Trim()
-        if ($trimmed -notmatch '^(?i)postgres(?:ql)?://') {
-            throw "La URL de PostgreSQL debe iniciar con postgres:// o postgresql://."
-        }
-        return $trimmed
-    }
-
-    if (Test-ProtectedMasterDbUrl -SecretFile $SecretFile) {
-        return (Read-ProtectedMasterDbUrl -SecretFile $SecretFile)
-    }
-
-    if ($NoPrompt) {
-        throw "Falta la credencial protegida '$SecretFile' y no se proporcionó -PostgresUrl en modo no interactivo."
-    }
-
-    $securePg = Read-Host "Ingrese DATABASE_URL de pos_master (se guardará cifrada con DPAPI)" -AsSecureString
-    $plain = ConvertFrom-SecureStringPlain -SecureValue $securePg
-    if ([string]::IsNullOrWhiteSpace($plain)) {
-        throw "DATABASE_URL es obligatoria para ejecutar apply."
-    }
-    Save-ProtectedMasterDbUrl -SecretFile $SecretFile -DatabaseUrl $plain | Out-Null
-    return $plain.Trim()
 }
 
 function Get-OptionalApprovalCsvSha {
@@ -969,6 +936,13 @@ if (-not [string]::IsNullOrWhiteSpace($BuildCommit)) {
 $effectiveCutoffAt = if (-not [string]::IsNullOrWhiteSpace($CutoffAt)) { $CutoffAt.Trim() } else { Get-CutoverUtcNowIso }
 $effectiveSessionId = if (-not [string]::IsNullOrWhiteSpace($SessionId)) { $SessionId.Trim() } else { "" }
 
+if (-not $DryRun) { Assert-CutoverAdministrator }
+$migrationWriter = Enter-CutoverWriter -WorkDir $WorkDir
+try {
+$initial = Read-CutoverState -WorkDir $WorkDir
+if ($initial.apply_state -ne "idle") {
+    throw "APPLY_INTERRUPTED: Ya existe una migración. Consulte el diagnóstico de Blanco sin repetir la importación."
+}
 foreach ($d in @($WorkDir, $migRoot, $rawDir, $planDir, $sqliteDir, $reconcileDir, $logsDir, $fbembedDir, $bundlesRoot, $profilesRoot, $keysDir)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
@@ -1150,7 +1124,7 @@ try {
 
     # --- APPLY (reutilizando exactamente el plan inspeccionado y aprobado) ---
     $currentState = Read-CutoverState -WorkDir $WorkDir
-    if ($currentState.apply_state -eq "started") {
+    if ($currentState.apply_state -ne "idle") {
         throw "APPLY_INTERRUPTED: cutover-state.json indica apply_state='started' (iniciado: $($currentState.apply_started_at)). Detenga y reconcilie antes de reintentar."
     }
 
@@ -1215,7 +1189,8 @@ try {
     }
 
     if (-not $SqliteOnly) {
-        $pgUrlPlain = Resolve-ProtectedPostgresUrl -SecretFile $secretFile -ExplicitUrl $PostgresUrl -NoPrompt:$NonInteractive
+        Add-PosCutoverToolPaths -WorkDir $WorkDir
+        $pgUrlPlain = Resolve-PosDatabaseLogin -SecretFile $secretFile -ExplicitUrl $PostgresUrl -NoPrompt:$NonInteractive -ResetDbUrl:$ResetDbUrl
         $secretValues += $pgUrlPlain
         $pgParsedForCleanup = Parse-PostgresUrl -Url $pgUrlPlain
         if (-not [string]::IsNullOrEmpty($pgParsedForCleanup.Password)) {
@@ -1227,10 +1202,37 @@ try {
     }
 
     $approvalSha = Get-FileSha256Lower -Path $resolvedApprovalPath
-    $currentState.apply_state = "started"
+    if ($currentState.approval_manifest_sha256 -and $currentState.approval_manifest_sha256 -ne $approvalSha) {
+        throw "La aprobación cambió después de la inspección."
+    }
+    if (-not $SqliteOnly) {
+        if ($effectiveServerUrl -notmatch '^https?://[a-zA-Z0-9.-]+(:[0-9]+)?/?$') { throw "URL de sincronización inválida." }
+        if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+            $acl = Get-Acl -LiteralPath $sqliteDir
+            $acl.SetAccessRuleProtection($true, $false)
+            foreach ($rule in @($acl.Access)) { $acl.RemoveAccessRuleSpecific($rule) }
+            foreach ($sid in @("S-1-5-18", "S-1-5-32-544")) {
+                $identity = New-Object Security.Principal.SecurityIdentifier($sid)
+                $rule = New-Object Security.AccessControl.FileSystemAccessRule($identity,"FullControl","ContainerInherit,ObjectInherit","None","Allow")
+                $acl.AddAccessRule($rule)
+            }
+            Set-Acl -LiteralPath $sqliteDir -AclObject $acl
+        }
+    }
+    if ($currentState.store_code -and $currentState.store_code -ne "master") {
+        throw "Este registro pertenece a otra tienda."
+    }
+    $currentState.store_code = "master"
+    $currentState.store_role = "master"
+    $currentState.store_name = (Get-StoreInfo -StoreCode "master").name
+    if ($SqliteOnly) {
+        $currentState.stage = "sqlite_only"
+    } else {
+        $currentState.apply_state = "started"
+    }
     $currentState.apply_started_at = Get-CutoverUtcNowIso
     $currentState.approval_manifest_sha256 = $approvalSha
-    $currentState.stage = "apply_started"
+    if (-not $SqliteOnly) { $currentState.stage = "apply_started" }
     if (-not [string]::IsNullOrWhiteSpace($effectiveServerUrl)) {
         $currentState.master_url = $effectiveServerUrl
     }
@@ -1263,6 +1265,11 @@ try {
         }
     }
 
+    if (-not $SqliteOnly) {
+        $proof = Get-ImportEvidence -WorkDir $WorkDir -State $currentState -Migrator $migratorExe
+        Save-ImportCheckpoint -WorkDir $WorkDir -State $currentState -Evidence $proof
+    }
+
     $snapshotZip = Join-Path $reconcileDir "codigos-snapshot.zip"
     $codigosSource = Resolve-CodigosZip -ExplicitPath $CodigosPath -SnapshotZipPath $snapshotZip -InitialDirectory $WorkDir -NoPrompt:$NonInteractive
     if ($codigosSource) {
@@ -1279,24 +1286,9 @@ try {
                     throw "fdb-migrator reconcile-labels (PostgreSQL) falló con código de salida $LASTEXITCODE"
                 }
 
-                $matchedCsv = Join-Path $reconcileDir "reconcile-matched.csv"
-                if (Test-Path -LiteralPath $matchedCsv -PathType Leaf) {
-                    foreach ($s in $storeCodes) {
-                        $dbToUpdate = Join-Path $sqliteDir "pos-$s.db"
-                        if (Test-Path -LiteralPath $dbToUpdate -PathType Leaf) {
-                            $storeOutDir = Join-Path $reconcileDir $s
-                            New-Item -ItemType Directory -Force -Path $storeOutDir | Out-Null
-                            & $migratorExe reconcile-labels `
-                                --from-csv "$matchedCsv" `
-                                --sqlite "$dbToUpdate" `
-                                --out-dir "$storeOutDir" `
-                                --apply
-                            if ($LASTEXITCODE -ne 0) {
-                                throw "fdb-migrator reconcile-labels (SQLite '$s') falló con código de salida $LASTEXITCODE"
-                            }
-                        }
-                    }
-                }
+                # Conservar intactas las semillas originales verificadas.
+                $currentState.journal.labels = "verified"
+                Write-CutoverState -WorkDir $WorkDir -State $currentState | Out-Null
             }
         } finally {
             if ($codigosSource.IsTemp -and (Test-Path -LiteralPath $codigosSource.ZipPath)) {
@@ -1383,7 +1375,6 @@ try {
         Write-Host "  Bundle verificado: $bundleDir" -ForegroundColor Green
     }
 
-    $currentState.apply_state = "completed"
     $currentState.stage = "bundles_ready"
     $currentState.last_verified_at = Get-CutoverUtcNowIso
     $currentState.last_verified_summary = "Migración aplicada y 3 bundles verificados."
@@ -1400,4 +1391,7 @@ try {
     } else {
         Remove-Item Env:POS_FB_WIN32_DIR -ErrorAction SilentlyContinue
     }
+}
+} finally {
+    $migrationWriter.Dispose()
 }

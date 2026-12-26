@@ -636,11 +636,25 @@ $existingLiveDetected = (
 )
 
 $blocker = $null
-if ([string]$state.apply_state -eq "started") {
+$evidence = $null
+$needsRecovery = ($state.apply_state -in @("started","interrupted") -or
+    ($state.apply_state -eq "completed" -and $state.approval_manifest_sha256 -and $state.journal.service -ne "verified"))
+$recoveryError = "Confirme el equipo de Blanco y su plan aprobado con soporte."
+if ($needsRecovery -and $isMaster) {
+    . (Join-Path $PSScriptRoot "secret-store.ps1")
+    # Only the selected production kit may supply an executable for the protected URL.
+    $fdbMigratorExe = Join-Path $effectiveKitRoot "fdb-migrator-win32/fdb-migrator.exe"
+    try {
+        $evidence = Get-ImportEvidence -WorkDir $WorkDir -State $state -Migrator $fdbMigratorExe
+    } catch {
+        $recoveryError = $_.Exception.Message
+    }
+}
+if ($needsRecovery -and $null -eq $evidence) {
     $blocker = [ordered]@{
         code       = "APPLY_INTERRUPTED"
         severity   = "critical"
-        message_es = "La aplicación de la migración inició antes y quedó interrumpida. Detenga el proceso y reconcilie antes de reintentar."
+        message_es = $recoveryError
         details    = [ordered]@{ apply_started_at = [string]$state.apply_started_at }
     }
 } elseif (-not $windowsOk) {
@@ -665,7 +679,7 @@ if ([string]$state.apply_state -eq "started") {
             approved_installers  = @($uncoveredMissingTools | ForEach-Object { [ordered]@{ tool = $_.tool; label_es = $_.label_es; suggested_file = $_.suggested_file } })
         }
     }
-} elseif ($existingLiveDetected) {
+} elseif ($existingLiveDetected -and $null -eq $evidence) {
     $blocker = [ordered]@{
         code       = "EXISTING_LIVE_INSTALL"
         severity   = "blocking"
@@ -736,8 +750,8 @@ $nextAction = [ordered]@{
 if ($null -ne $blocker) {
     switch ($blocker.code) {
         "APPLY_INTERRUPTED" {
-            $stage = "apply_interrupted"
-            $nextAction = [ordered]@{ id = "reconcile_interrupted_apply"; title_es = "Reconciliar corte interrumpido"; description_es = "Revise los logs y el estado de PostgreSQL antes de repetir Apply."; requires_elevation = $false; requires_owner = $true }
+            $stage = "verify_import"
+            $nextAction = [ordered]@{ id = "reconcile_interrupted_apply"; title_es = "Reconciliar corte interrumpido"; description_es = "Conserve los archivos originales y solicite a soporte verificar el plan y el comprobante de PostgreSQL."; requires_elevation = $false; requires_owner = $true }
         }
         "WINDOWS_UNSUPPORTED" {
             $stage = "blocked_windows"
@@ -775,6 +789,15 @@ if ($null -ne $blocker) {
             $stage = "connect_tailscale"
             $nextAction = [ordered]@{ id = "signin_tailscale"; title_es = "Conectar Tailscale"; description_es = "Inicie sesión en Tailscale en esta PC."; requires_elevation = $false; requires_owner = $false }
         }
+    }
+} elseif ($null -ne $evidence) {
+    $stage = "resume_master"
+    $nextAction = [ordered]@{
+        id = "resume_master"
+        title_es = "Continuar configuración de Blanco"
+        description_es = "PostgreSQL y las tres tiendas coinciden con el plan aprobado. Confirme el respaldo y los pasos pendientes."
+        requires_elevation = $true
+        requires_owner = $true
     }
 } elseif ($storeSelected) {
     if ($null -ne $matchingReturnPackage) {
@@ -829,6 +852,8 @@ $output = [ordered]@{
         kit_sha256     = $kitInfo.kit_sha256
         version        = $kitInfo.version
     }
+    import_evidence       = $evidence
+    journal               = $state.journal
     stage                 = $stage
     checks                = $checks
     blocker               = $blocker

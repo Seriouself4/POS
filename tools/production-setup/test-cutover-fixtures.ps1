@@ -495,6 +495,66 @@ try {
         Add-FixtureResult -Name "6. Interrupted Apply blocks re-run (APPLY_INTERRUPTED)" -Passed $false -Detail $_.Exception.Message
     }
 
+    # Simulate only the native verifier and protected credential boundaries.
+    try {
+        $work = Join-Path $tempRoot "committed-before-checkpoint"
+        $plan = Join-Path $work "migration/plan"
+        $sqlite = Join-Path $work "migration/sqlite"
+        $legacy = Join-Path $work "usb-bundles/master"
+        New-Item -ItemType Directory -Force -Path $plan,$sqlite,$legacy | Out-Null
+        $digest = "a" * 64
+        $approval = Join-Path $plan "approval-manifest.json"
+        $approved = @{ no_post_freeze_sales_confirmed = $true; plan_snapshot_sha256 = $digest }
+        Write-AtomicUtf8File -Path $approval -Content ($approved | ConvertTo-Json)
+        $state = Get-DefaultCutoverState -StoreCode "master"
+        $state.apply_state = "started"
+        $state.master_url = "http://100.64.0.10:8080"
+        $state.approval_manifest_sha256 = Get-FileSha256Lower -Path $approval
+        Write-CutoverState -WorkDir $work -State $state | Out-Null
+        $stores = foreach ($st in Get-AllStores) {
+            Set-Content -LiteralPath (Join-Path $sqlite $st.sqlite_file) -Value "fixture"
+            Set-Content -LiteralPath (Join-Path $sqlite $st.credentials_file) -Value "{}"
+            @{ code = $st.code; store_id = [guid]::NewGuid().ToString(); seed = $true; credential = $true }
+        }
+        Set-Content -LiteralPath (Join-Path $legacy "return-package-manifest.json") -Value "{}"
+        $mock = Join-Path $tempRoot "fixture-migrator.ps1"
+        $response = @{ committed = $true; plan_snapshot_sha256 = $digest; migration_id = $null; stores = $stores }
+        $json = $response | ConvertTo-Json -Depth 5 -Compress
+        $mockBody = @'
+if ($args[0] -ne "apply" -or $args[1] -ne "--verify-import" -or $args -notcontains "--postgres-url-stdin") { exit 8 }
+if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "private-value") { exit 9 }
+'@
+        Set-Content -LiteralPath $mock -Value @($mockBody,"'$json'","exit 0")
+        function Read-ProtectedMasterDbUrl { param($SecretFile) return "private-value" }
+        $statePath = Get-CutoverStatePath -WorkDir $work
+        $before = Get-FileSha256Lower -Path $statePath
+        $proof = Get-ImportEvidence -WorkDir $work -State $state -Migrator $mock
+        Assert-Condition ($proof.database -eq "committed" -and $proof.exports.Count -eq 3) "Missing verified import"
+        Assert-Condition ((Get-FileSha256Lower -Path $statePath) -eq $before) "Read-only verification wrote the journal"
+        $writer = Enter-CutoverWriter -WorkDir $work
+        try {
+            $blocked = $false
+            try { Write-CutoverState -WorkDir $work -State $state | Out-Null } catch { $blocked = $true }
+            Assert-Condition $blocked "Second writer acquired an active journal"
+        } finally { $writer.Dispose() }
+        Save-ImportCheckpoint -WorkDir $work -State $state -Evidence $proof
+        $readback = Read-CutoverState -WorkDir $work
+        Assert-Condition ($readback.journal.database -eq "committed" -and $readback.journal.exports.store3.credential) "Lost commit or branch credential checkpoint"
+        Assert-Condition ($readback.journal.service -eq "pending" -and $readback.journal.enrollment -eq "pending") "Premature service or enrollment"
+        $blocked = $false
+        try { & $prepScript -Mode Apply -DryRun -WorkDir $work -KitRoot $kitDir -NonInteractive } catch { $blocked = $_.Exception.Message -match "APPLY_INTERRUPTED" }
+        Assert-Condition $blocked "Committed target was offered a second apply"
+        Set-Content -LiteralPath $mock -Value "exit 7"
+        $blocked = $false
+        try { Get-ImportEvidence -WorkDir $work -State $state -Migrator $mock | Out-Null } catch { $blocked = $true }
+        Assert-Condition $blocked "File existence must not override a rejected receipt"
+        Add-FixtureResult -Name "6b. Committed import, six exports, old Blanco package, writer exclusion" -Passed $true
+    } catch {
+        Add-FixtureResult -Name "6b. Verified import" -Passed $false -Detail $_.Exception.Message
+    } finally {
+        Remove-Item Function:Read-ProtectedMasterDbUrl -ErrorAction SilentlyContinue
+    }
+
     # Scenario 7: Repeated launch (idempotent resume showing last verified result)
     try {
         $work = Join-Path $tempRoot "s7-work"

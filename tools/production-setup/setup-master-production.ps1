@@ -29,6 +29,8 @@ param(
     [string]$BackupTaskUser = "",
     [string]$InstallServiceScriptPath = "",
     [string]$ServiceName = "PosMasterServer",
+    [switch]$BackupOnly,
+    [switch]$ResetDbUrl,
     [switch]$AllowReconfigure,
     [switch]$AllowOfflineCheck,
     [switch]$NonInteractive
@@ -248,6 +250,35 @@ $resolvedSecretFile = if (-not [string]::IsNullOrWhiteSpace($DatabaseUrlSecretFi
 }
 
 try {
+    if ($BackupOnly) {
+        Add-PosCutoverToolPaths -WorkDir $WorkDir
+        $scripts = Join-Path (Resolve-ProductionKitRoot -ScriptDir $PSScriptRoot) "scripts"
+        $key = Join-Path $keysDir "backup-age-key.txt"
+        if (-not (Test-Path -LiteralPath $resolvedSecretFile -PathType Leaf)) { throw "Falta la credencial protegida para respaldar." }
+        if (-not (Test-Path -LiteralPath $key -PathType Leaf)) {
+            # Restrict only the new key directory. Never replace an existing identity.
+            $keyDir = Join-Path $keysDir "recovery"
+            $key = Join-Path $keyDir "backup-age-key.txt"
+            if (-not (Test-Path -LiteralPath $key -PathType Leaf)) {
+                New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
+                & icacls.exe $keyDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+                if ($LASTEXITCODE) { throw "No se pudo proteger el directorio de llaves." }
+                & age-keygen.exe -o $key
+                if ($LASTEXITCODE) { throw "No se pudo generar la llave de recuperación." }
+            }
+            Write-Warning "Guarde una copia independiente bajo custodia segura de $key."
+        }
+        $recipient = & age-keygen.exe -y $key
+        if ($LASTEXITCODE -or $recipient -notmatch '^age1[a-z0-9]+$') { throw "Verifique la llave de recuperación." }
+        $folder = Join-Path $WorkDir ("backups\recovery-" + [Guid]::NewGuid().ToString("N"))
+        & (Join-Path $scripts "backup.ps1") -LocalDir $folder -DatabaseUrlSecretFile $resolvedSecretFile -AgeRecipient $recipient -GDriveDir $BackupGDriveDir
+        $result = Get-Content -Raw -LiteralPath (Join-Path $folder "last-backup-status.json") | ConvertFrom-Json
+        if ($result.status -ne "ok") { throw "Respaldo de recuperación incompleto." }
+        & (Join-Path $scripts "verify-backup.ps1") -ArchivePath (Join-Path $folder $result.archive_name) -AgeIdentityFile $key
+        if ($LASTEXITCODE) { throw "No se verificó el respaldo." }
+        Write-Host "Respaldo de recuperación verificado en $folder."
+        return
+    }
     Write-Host "=== Instalación de Servidor Master en Producción ===" -ForegroundColor Cyan
 
     New-Item -ItemType Directory -Force -Path $WorkDir, $UpdaterDir, $BackupLocalDir, $keysDir | Out-Null
@@ -265,7 +296,7 @@ try {
     $ageCmd = Get-Command age.exe -ErrorAction SilentlyContinue
     $ageKeygenCmd = Get-Command age-keygen.exe -ErrorAction SilentlyContinue
 
-    Write-Host ("  PostgreSQL 16 : {0}" -f $(if ($pgBin) { Split-Path -Parent $pgBin.Source } elseif ($pgDump) { Split-Path -Parent $pgDump.Source } else { "NO DETECTADO" }))
+    Write-Host ("  PostgreSQL 16/18 : {0}" -f $(if ($pgBin) { Split-Path -Parent $pgBin.Source } elseif ($pgDump) { Split-Path -Parent $pgDump.Source } else { "NO DETECTADO" }))
     if ($pgService) {
         Write-Host ("    Servicio    : {0} ({1})" -f $pgService.Name, $pgService.Status)
     }
@@ -283,8 +314,8 @@ try {
     Write-Host ("  age           : {0}" -f $(if ($ageCmd) { $ageCmd.Source } else { "NO DETECTADO" }))
 
     $missingTools = @()
-    if (-not $pgBin) { $missingTools += "psql (PostgreSQL 16)" }
-    if (-not $pgDump) { $missingTools += "pg_dump (PostgreSQL 16)" }
+    if (-not $pgBin) { $missingTools += "psql (PostgreSQL 16/18)" }
+    if (-not $pgDump) { $missingTools += "pg_dump (PostgreSQL 16/18)" }
     if (-not $zstdCmd) { $missingTools += "zstd" }
     if (-not $ageCmd) { $missingTools += "age" }
     if ($missingTools.Count -gt 0) {
@@ -368,25 +399,7 @@ try {
         Copy-Item -LiteralPath $secretStorePath -Destination $targetSecretStore -Force
     }
 
-    # Resolve DATABASE_URL via DPAPI secret store or secure hidden prompt (never logged or echoed)
-    if (Test-ProtectedMasterDbUrl -SecretFile $resolvedSecretFile) {
-        $effectiveDatabaseUrl = Read-ProtectedMasterDbUrl -SecretFile $resolvedSecretFile
-        Write-Host "Credencial de base de datos cargada desde almacén protegido DPAPI." -ForegroundColor Green
-    } elseif (-not [string]::IsNullOrWhiteSpace($DatabaseUrl)) {
-        $effectiveDatabaseUrl = $DatabaseUrl.Trim()
-        Save-ProtectedMasterDbUrl -SecretFile $resolvedSecretFile -DatabaseUrl $effectiveDatabaseUrl | Out-Null
-        Write-Host "Credencial de base de datos protegida en '$resolvedSecretFile'." -ForegroundColor Green
-    } elseif ($NonInteractive) {
-        throw "No existe '$resolvedSecretFile' y el modo -NonInteractive no permite solicitar credenciales."
-    } else {
-        $effectiveDatabaseUrl = (Read-HiddenString -Prompt "Ingrese DATABASE_URL (entrada oculta, ej. postgres://pos:CLAVE@127.0.0.1:5432/pos_master)").Trim()
-        if ([string]::IsNullOrWhiteSpace($effectiveDatabaseUrl)) {
-            throw "DATABASE_URL es obligatorio."
-        }
-        Save-ProtectedMasterDbUrl -SecretFile $resolvedSecretFile -DatabaseUrl $effectiveDatabaseUrl | Out-Null
-        Write-Host "Credencial de base de datos protegida en '$resolvedSecretFile'." -ForegroundColor Green
-    }
-
+    $effectiveDatabaseUrl = Resolve-PosDatabaseLogin -SecretFile $resolvedSecretFile -ExplicitUrl $DatabaseUrl -ResetDbUrl:$ResetDbUrl -NoPrompt:$NonInteractive
     $parsedDb = Parse-PostgresUrl -Url $effectiveDatabaseUrl
     $targetDbName = [string]$parsedDb.Database
     if ([string]::IsNullOrWhiteSpace($targetDbName)) {
@@ -404,60 +417,34 @@ try {
         throw "No hay conexión TCP con PostgreSQL en $($parsedDb.Host):$($parsedDb.Port). Verifique que el servicio postgresql esté iniciado."
     }
 
-    $maintDb = [ordered]@{
-        Host     = $parsedDb.Host
-        Port     = $parsedDb.Port
-        User     = $parsedDb.User
-        Password = $parsedDb.Password
-        Database = "postgres"
-        SslMode  = $parsedDb.SslMode
-    }
-    $previousPgEnv = Set-PgEnvVars -Parsed $maintDb
+    $previousPgEnv = Set-PgEnvVars -Parsed $parsedDb
     try {
-        $dbExistsQuery = "SELECT 1 FROM pg_database WHERE datname = :'dbname';"
-        $dbExistsOut = $dbExistsQuery | & $pgBin.Source -X -q -t -A -v "dbname=$targetDbName" 2>$null
-        $dbExistsExit = $LASTEXITCODE
-        if ($dbExistsExit -ne 0) {
-            throw "No se pudo consultar PostgreSQL (código $dbExistsExit). Verifique usuario/contraseña en la credencial protegida."
+        # Check for live POS tables when checkpoint apply_state is not completed
+        [Environment]::SetEnvironmentVariable("PGDATABASE", $targetDbName, "Process")
+        $liveTablesQuery = "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('products','sales','stores','devices','sync_events','users','layaways');"
+        $liveCountOut = $liveTablesQuery | & $pgBin.Source -w -X -q -t -A 2>$null
+        $liveExit = $LASTEXITCODE
+        if ($liveExit -ne 0) {
+            throw "No se pudo inspeccionar la base de datos '$targetDbName' (código $liveExit)."
         }
-        $dbExists = ($null -ne $dbExistsOut -and ([string]($dbExistsOut | Select-Object -First 1)).Trim() -eq "1")
-
-        if (-not $dbExists) {
-            if ($NonInteractive) {
-                throw "La base de datos '$targetDbName' no existe. Créela previamente o ejecute en modo interactivo."
-            }
-            if (-not (Confirm-YesNo -Prompt "La base de datos '$targetDbName' no existe. ¿Desea crearla ahora?" -DefaultYes $true)) {
-                throw "Instalación cancelada: la base de datos '$targetDbName' no existe."
-            }
-            $escapedDbIdent = $targetDbName.Replace('"', '""')
-            $createSql = "CREATE DATABASE `"$escapedDbIdent`";"
-            $createSql | & $pgBin.Source -X -q -v ON_ERROR_STOP=1 | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                throw "No se pudo crear la base de datos '$targetDbName' (código $LASTEXITCODE)."
-            }
-            Write-Host "  Base de datos '$targetDbName' creada." -ForegroundColor Green
-        } else {
-            # Check for live POS tables when checkpoint apply_state is not completed
-            [Environment]::SetEnvironmentVariable("PGDATABASE", $targetDbName, "Process")
-            $liveTablesQuery = "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name IN ('products','sales','stores','devices','sync_events','users','layaways');"
-            $liveCountOut = $liveTablesQuery | & $pgBin.Source -X -q -t -A 2>$null
-            $liveExit = $LASTEXITCODE
-            if ($liveExit -ne 0) {
-                throw "No se pudo inspeccionar la base de datos '$targetDbName' (código $liveExit)."
-            }
-            $liveCount = 0
-            $firstCountLine = ($liveCountOut | Select-Object -First 1)
-            if ($null -ne $firstCountLine) {
-                [void][int]::TryParse(([string]$firstCountLine).Trim(), [ref]$liveCount)
-            }
-            if ($liveCount -gt 0 -and [string]$cutoverState.apply_state -ne "completed" -and -not $AllowReconfigure) {
-                throw "EXISTING_LIVE_DB: La base de datos '$targetDbName' contiene tablas POS activas ($liveCount) y apply_state='$($cutoverState.apply_state)'. Se bloquea para proteger datos existentes. Use -AllowReconfigure solo con autorización explícita."
-            }
-            Write-Host "  Base de datos '$targetDbName' verificada (tablas POS detectadas: $liveCount)." -ForegroundColor Green
+        $liveCount = 0
+        $firstCountLine = ($liveCountOut | Select-Object -First 1)
+        if ($null -ne $firstCountLine) {
+            [void][int]::TryParse(([string]$firstCountLine).Trim(), [ref]$liveCount)
         }
+        if ($liveCount -gt 0 -and [string]$cutoverState.apply_state -ne "completed" -and -not $AllowReconfigure) {
+            throw "EXISTING_LIVE_DB: La base de datos '$targetDbName' contiene tablas POS activas ($liveCount) y apply_state='$($cutoverState.apply_state)'. Se bloquea para proteger datos existentes. Use -AllowReconfigure solo con autorización explícita."
+        }
+        Write-Host "  Base de datos '$targetDbName' verificada (tablas POS detectadas: $liveCount)." -ForegroundColor Green
     } finally {
         Clear-PgEnvVars -Previous $previousPgEnv
         $previousPgEnv = $null
+    }
+
+    if ((Test-PosDatabaseLogin -Url $effectiveDatabaseUrl) -ne "OK") { throw "DB_UNAVAILABLE: Verifique la base creada." }
+    if ($DatabaseUrl -or -not (Test-ProtectedMasterDbUrl -SecretFile $resolvedSecretFile) -or
+        (Read-ProtectedMasterDbUrl -SecretFile $resolvedSecretFile) -cne $effectiveDatabaseUrl) {
+        Save-ProtectedMasterDbUrl -SecretFile $resolvedSecretFile -DatabaseUrl $effectiveDatabaseUrl | Out-Null
     }
 
     # Generate AdminToken without ever printing it to stdout

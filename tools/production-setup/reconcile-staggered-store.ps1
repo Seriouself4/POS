@@ -1,28 +1,14 @@
 ﻿<#
 .SYNOPSIS
-    [OPCIONAL] Actualiza una sucursal satélite rezagada con un PDVDATA.FDB más reciente hacia el servidor Master en producción.
-.DESCRIPTION
-    Script OPCIONAL para despliegues escalonados. Use este asistente ÚNICAMENTE cuando el servidor Master
-    ya está operando en vivo y necesita ponerse al día con una sucursal satélite (blanco, gomez o carranza)
-    que envió un archivo PDVDATA.FDB más reciente después de la migración inicial.
-
-    Flujo seguro:
-      1. Descubre DATABASE_URL y PUBLIC_BASE_URL desde variables de entorno Machine o servicios Windows.
-      2. Solicita seleccionar la sucursal satélite (rechaza 'master' salvo con -AllowMaster por CLI).
-      3. Permite elegir el archivo PDVDATA.FDB más reciente (no modifica el archivo original).
-      4. Ejecuta fdb-migrator.exe reconcile-store --dry-run primero y muestra el resumen.
-      5. Solicita confirmación explícita S/N antes de escribir en PostgreSQL.
-      6. Exporta pos-<sucursal>.db en <WorkDir>\usb-bundles\<sucursal>\ con instrucciones de copia.
+    Verifica el corte final de una sucursal y prepara su base privada de inscripción.
 #>
 [CmdletBinding()]
 param(
     [string]$WorkDir = "C:\POS",
     [string]$StoreCode,
     [string]$FdbPath,
-    [string]$PostgresUrl,
     [string]$ServerUrl,
-    [string]$MigratorPath,
-    [switch]$AllowMaster
+    [string]$MigratorPath
 )
 
 Set-StrictMode -Version Latest
@@ -309,53 +295,112 @@ function Discover-MasterEnvironment {
     return $result
 }
 
-function Hide-ConnectionCredentials {
-    param([string]$Url)
-    if ([string]::IsNullOrWhiteSpace($Url)) { return "" }
-    return ($Url -replace '(://[^:/@\s]+:)[^@\s]+(@)', '$1****$2')
+function Get-FileSha256Lower {
+    param([string]$Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Restore-FbkToTempFdb {
+    param(
+        [string]$FbkPath,
+        [string]$MigratorDir,
+        [string]$TempDir
+    )
+
+    $gbakExe = Join-Path $MigratorDir "gbak.exe"
+    if (-not (Test-Path -LiteralPath $gbakExe -PathType Leaf)) {
+        throw "Se requiere gbak.exe en '$MigratorDir' para restaurar archivos .fbk."
+    }
+
+    $restoredFdb = Join-Path $TempDir "restored-PDVDATA.FDB"
+    Write-Host "Restaurando respaldo .fbk con gbak.exe..." -ForegroundColor Cyan
+    $prevFirebird = $env:FIREBIRD
+    try {
+        $env:FIREBIRD = $MigratorDir
+        & $gbakExe -c -user SYSDBA -password masterkey "$FbkPath" "$restoredFdb"
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $restoredFdb -PathType Leaf)) {
+            throw "gbak.exe falló al restaurar '$FbkPath' (código de salida: $LASTEXITCODE)."
+        }
+    } finally {
+        $env:FIREBIRD = $prevFirebird
+    }
+    return $restoredFdb
+}
+
+function Import-ExportedDbToRaw {
+    param(
+        [string]$StoreKey,
+        [string]$SourcePath,
+        [string]$RawCopyPath,
+        [string]$MigratorDir
+    )
+
+    $ext = [System.IO.Path]::GetExtension($SourcePath).ToLowerInvariant()
+    $tempWorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("pos-import-" + $StoreKey + "-" + [Guid]::NewGuid().ToString("N"))
+
+    try {
+        $fdbToCopy = $null
+
+        if ($ext -eq ".zip") {
+            New-Item -ItemType Directory -Force -Path $tempWorkDir | Out-Null
+            Write-Host "[$StoreKey] Extrayendo archivo ZIP '$SourcePath'..." -ForegroundColor Cyan
+            Expand-Archive -LiteralPath $SourcePath -DestinationPath $tempWorkDir -Force
+            $innerMatches = @(Get-ChildItem -LiteralPath $tempWorkDir -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -imatch '^\.(fdb|fbk)$' })
+            if ($innerMatches.Count -eq 0) {
+                throw "El archivo ZIP '$SourcePath' para '$StoreKey' no contiene ningún archivo .fdb ni .fbk."
+            }
+            if ($innerMatches.Count -gt 1) {
+                throw "Ambigüedad: el archivo ZIP '$SourcePath' para '$StoreKey' contiene múltiples archivos .fdb/.fbk."
+            }
+            $inner = $innerMatches[0]
+            if ($inner.Extension -ieq ".fbk") {
+                $fdbToCopy = Restore-FbkToTempFdb -FbkPath $inner.FullName -MigratorDir $MigratorDir -TempDir $tempWorkDir
+            } else {
+                $fdbToCopy = $inner.FullName
+            }
+        } elseif ($ext -eq ".fbk") {
+            New-Item -ItemType Directory -Force -Path $tempWorkDir | Out-Null
+            $fdbToCopy = Restore-FbkToTempFdb -FbkPath $SourcePath -MigratorDir $MigratorDir -TempDir $tempWorkDir
+        } elseif ($ext -eq ".fdb") {
+            $fdbToCopy = $SourcePath
+        } else {
+            throw "Formato de archivo no soportado '$SourcePath' para '$StoreKey'. Use .fdb, .fbk o .zip."
+        }
+
+        if (Test-Path -LiteralPath $RawCopyPath -PathType Leaf) {
+            Set-ItemProperty -LiteralPath $RawCopyPath -Name IsReadOnly -Value $false
+        }
+
+        Write-Host "Copiando [$StoreKey] -> copia privada escribible '$RawCopyPath'..."
+        Copy-Item -LiteralPath $fdbToCopy -Destination $RawCopyPath -Force
+        Set-ItemProperty -LiteralPath $RawCopyPath -Name IsReadOnly -Value $false
+        $h1 = Get-FileSha256Lower -Path $fdbToCopy
+        $h2 = Get-FileSha256Lower -Path $RawCopyPath
+        if ($h1 -ne $h2) {
+            throw "Fallo la verificación SHA-256 para '$StoreKey': Origen=$h1 Copia=$h2"
+        }
+        Write-Host "  [$StoreKey] SHA-256 verificado ($h2)." -ForegroundColor Green
+        return $h2
+    } finally {
+        if (Test-Path -LiteralPath $tempWorkDir) {
+            Remove-Item -LiteralPath $tempWorkDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Resolve-SatelliteStoreCode {
     param(
-        [string]$ExplicitCode,
-        [bool]$AllowMasterOverride
+        [string]$ExplicitCode
     )
 
-    $allowedSatellites = @("blanco", "gomez", "carranza")
+    $allowedSatellites = @("gomez", "carranza")
     $candidate = $ExplicitCode
-
     if ([string]::IsNullOrWhiteSpace($candidate)) {
-        Write-Host ""
-        Write-Host "Seleccione la sucursal satélite rezagada que desea actualizar:" -ForegroundColor Cyan
-        Write-Host "  [1] blanco"
-        Write-Host "  [2] gomez"
-        Write-Host "  [3] carranza"
-        Write-Host "  (Nota: 'master' está bloqueado por seguridad salvo usando -AllowMaster por CLI)" -ForegroundColor DarkGray
-        $rawChoice = Read-Host "Opción (1/2/3 o nombre de sucursal)"
-        if ([string]::IsNullOrWhiteSpace($rawChoice)) {
-            throw "No se seleccionó ninguna sucursal."
-        }
-        $trimmed = $rawChoice.Trim().ToLowerInvariant()
-        if ($trimmed -eq "1") { $candidate = "blanco" }
-        elseif ($trimmed -eq "2") { $candidate = "gomez" }
-        elseif ($trimmed -eq "3") { $candidate = "carranza" }
-        else { $candidate = $trimmed }
-    } else {
-        $candidate = $candidate.Trim().ToLowerInvariant()
+        $candidate = Read-Host "Código de la sucursal que terminó de vender en el sistema anterior"
     }
-
-    if ($candidate -eq "master") {
-        if (-not $AllowMasterOverride) {
-            throw "La sucursal 'master' está rechazada por seguridad. Este script es solo para sucursales satélite (blanco, gomez, carranza). Si realmente necesita forzar 'master', ejecute el script por CLI con -AllowMaster."
-        }
-        Write-Host "[AVISO] Se permitió 'master' explícitamente mediante -AllowMaster." -ForegroundColor Yellow
-        return "master"
-    }
-
-    if ($allowedSatellites -notcontains $candidate) {
-        throw "Código de sucursal inválido: '$candidate'. Valores permitidos: blanco, gomez, carranza."
-    }
-
+    $candidate = $candidate.Trim().ToLowerInvariant()
+    if ($candidate -notmatch '^[a-z0-9_-]+$') { throw "Código de sucursal inválido." }
     return $candidate
 }
 
@@ -374,13 +419,12 @@ function Resolve-NewerFdbPath {
     }
 
     Write-Host ""
-    Write-Host "Seleccione el archivo PDVDATA.FDB más reciente de la sucursal '$SelectedStore'." -ForegroundColor Cyan
+    Write-Host "Seleccione el archivo final FDB, FBK o ZIP de la sucursal '$SelectedStore'." -ForegroundColor Cyan
     Write-Host "  Nota: El archivo original NO será modificado." -ForegroundColor DarkGray
-    Write-Host "  Si solo cuenta con un respaldo .FBK, restáurelo primero a un archivo .FDB antes de continuar." -ForegroundColor DarkGray
 
     $picked = Select-FileViaDialog `
-        -Title "Seleccione PDVDATA.FDB más reciente para '$SelectedStore'" `
-        -Filter "Base de datos Firebird (*.FDB)|*.FDB|Todos los archivos (*.*)|*.*" `
+        -Title "Seleccione final FDB, FBK o ZIP para '$SelectedStore'" `
+        -Filter "Base de datos Firebird (*.FDB, *.FBK, *.ZIP)|*.FDB;*.FBK;*.ZIP|Todos los archivos (*.*)|*.*" `
         -InitialDirectory $InitialDirectory
 
     if (-not [string]::IsNullOrWhiteSpace($picked) -and (Test-Path -LiteralPath $picked -PathType Leaf)) {
@@ -394,22 +438,10 @@ function Resolve-NewerFdbPath {
     return (Resolve-Path -LiteralPath $manual).Path
 }
 
-Write-Host "=======================================================================" -ForegroundColor Cyan
-Write-Host "  [OPCIONAL] Actualización de Sucursal Satélite Rezagada (Staggered)   " -ForegroundColor Cyan
-Write-Host "=======================================================================" -ForegroundColor Cyan
-Write-Host "  Este asistente es OPCIONAL. Úselo únicamente si el servidor Master" -ForegroundColor Yellow
-Write-Host "  ya está en operación y necesita integrar un PDVDATA.FDB más reciente" -ForegroundColor Yellow
-Write-Host "  de una sucursal satélite (blanco, gomez o carranza)." -ForegroundColor Yellow
-Write-Host "  Primero ejecutará una simulación (--dry-run) sin modificar la base." -ForegroundColor Yellow
-Write-Host ""
-
+Write-Host "Reconciliación final de sucursal. Cierre el último corte y detenga las ventas anteriores."
 $discovered = Discover-MasterEnvironment
-
+$PostgresUrl = $discovered.DatabaseUrl
 if ([string]::IsNullOrWhiteSpace($PostgresUrl)) {
-    if (-not [string]::IsNullOrWhiteSpace($discovered.DatabaseUrl)) {
-        $PostgresUrl = $discovered.DatabaseUrl
-        Write-Host ("DATABASE_URL detectada desde {0}: {1}" -f $discovered.DatabaseUrlSource, (Hide-ConnectionCredentials -Url $PostgresUrl)) -ForegroundColor Green
-    } else {
         $securePg = Read-Host "No se detectó DATABASE_URL. Ingrese POSTGRES_URL (ej. postgres://pos:PASSWORD@127.0.0.1:5432/pos_master)" -AsSecureString
         $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($securePg)
         try {
@@ -417,117 +449,70 @@ if ([string]::IsNullOrWhiteSpace($PostgresUrl)) {
         } finally {
             [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
         }
-    }
 }
-if ([string]::IsNullOrWhiteSpace($PostgresUrl)) {
-    throw "DATABASE_URL / -PostgresUrl es obligatorio para ejecutar reconcile-store."
-}
+if ([string]::IsNullOrWhiteSpace($PostgresUrl)) { throw "Falta DATABASE_URL." }
 
 if ([string]::IsNullOrWhiteSpace($ServerUrl)) {
     if (-not [string]::IsNullOrWhiteSpace($discovered.PublicBaseUrl)) {
         $ServerUrl = $discovered.PublicBaseUrl
         Write-Host ("PUBLIC_BASE_URL detectada desde {0}: {1}" -f $discovered.PublicBaseSource, $ServerUrl) -ForegroundColor Green
     } else {
-        $promptServerUrl = Read-Host "PUBLIC_BASE_URL no detectada. Ingrese la URL del servidor Master (ej. http://100.64.0.1:8080, Enter para omitir)"
+        $promptServerUrl = Read-Host "PUBLIC_BASE_URL no detectada. Ingrese la URL del servidor Master (ej. https://pos.ejemplo.ts.net, Enter para omitir)"
         if (-not [string]::IsNullOrWhiteSpace($promptServerUrl)) {
             $ServerUrl = $promptServerUrl.Trim()
         }
     }
 }
 
-$resolvedStore = Resolve-SatelliteStoreCode -ExplicitCode $StoreCode -AllowMasterOverride $AllowMaster.IsPresent
-$initialFdbDir = if (Test-Path -LiteralPath $WorkDir) { $WorkDir } else { "C:\" }
-$resolvedFdb = Resolve-NewerFdbPath -ExplicitPath $FdbPath -SelectedStore $resolvedStore -InitialDirectory $initialFdbDir
+
+$resolvedStore = Resolve-SatelliteStoreCode -ExplicitCode $StoreCode
+$inbox = Join-Path $WorkDir ("inbox\" + $resolvedStore)
+New-Item -ItemType Directory -Force -Path $inbox | Out-Null
+$resolvedFdb = Resolve-NewerFdbPath -ExplicitPath $FdbPath -SelectedStore $resolvedStore -InitialDirectory $inbox
+if (-not $resolvedFdb.StartsWith(([IO.Path]::GetFullPath($inbox) + "\"), [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Reciba el archivo por Tailscale en $inbox antes de continuar."
+}
 $migratorExe = Resolve-Migrator -ExplicitPath $MigratorPath -BaseWorkDir $WorkDir
 $migratorDir = Split-Path -Parent $migratorExe
 $env:POS_FB_WIN32_DIR = $migratorDir
+$exportDir = Join-Path $WorkDir ("enrollment\" + $resolvedStore)
+$privateDir = Join-Path $inbox ([Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $privateDir | Out-Null
 
-$exportDir = Join-Path $WorkDir ("usb-bundles\" + $resolvedStore)
-
-Write-Host ""
-Write-Host "Parámetros de simulación:" -ForegroundColor Cyan
-Write-Host "  Sucursal     : $resolvedStore"
-Write-Host "  Archivo FDB  : $resolvedFdb"
-Write-Host "  Migrador     : $migratorExe"
-Write-Host ("  PostgreSQL   : {0}" -f (Hide-ConnectionCredentials -Url $PostgresUrl))
-if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
-    Write-Host "  Server URL   : $ServerUrl"
-} else {
-    Write-Host "  Server URL   : (no especificado)"
-}
-Write-Host "  Carpeta USB  : $exportDir"
-
-Write-Host ""
-Write-Host "=======================================================================" -ForegroundColor Cyan
-Write-Host "  PASO 1/2: Simulación (--dry-run) - NO se escribirán cambios aún      " -ForegroundColor Cyan
-Write-Host "=======================================================================" -ForegroundColor Cyan
-
-$dryRunArgs = @(
-    "reconcile-store",
-    "--store-code", $resolvedStore,
-    "--fdb", $resolvedFdb,
-    "--postgres-url", $PostgresUrl,
-    "--dry-run"
-)
-
-& $migratorExe @dryRunArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "La simulación (reconcile-store --dry-run) falló con código de salida $LASTEXITCODE. No se realizaron cambios en PostgreSQL."
+function Invoke-Reconciliation {
+    param([string[]]$Options)
+    $savedEncoding = $OutputEncoding
+    try {
+        $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        $json = $PostgresUrl | & $migratorExe @Options
+    } finally {
+        $OutputEncoding = $savedEncoding
+    }
+    if ($LASTEXITCODE -ne 0) {
+        throw "Falló la reconciliación. Revise la causa y vuelva a usar el mismo archivo para reanudar."
+    }
+    return ($json | ConvertFrom-Json)
 }
 
-Write-Host ""
-Write-Host "-----------------------------------------------------------------------" -ForegroundColor Yellow
-Write-Host "  Resumen de simulación completado para '$resolvedStore'." -ForegroundColor Yellow
-Write-Host "  Revise los datos mostrados arriba antes de aplicar cambios reales." -ForegroundColor Yellow
-Write-Host "-----------------------------------------------------------------------" -ForegroundColor Yellow
-$confirm = Read-Host "¿Desea aplicar estos cambios en PostgreSQL y exportar pos-$resolvedStore.db? (S/N)"
-if ($confirm -notmatch '^[SsYy]$') {
-    Write-Host ""
-    Write-Host "Operación cancelada por el operador. No se realizaron cambios en PostgreSQL." -ForegroundColor Cyan
-    exit 0
+try {
+    $raw = Join-Path $privateDir "final.fdb"
+    $sourceDigest = Get-FileSha256Lower -Path $resolvedFdb
+    Import-ExportedDbToRaw -StoreKey $resolvedStore -SourcePath $resolvedFdb -RawCopyPath $raw -MigratorDir $migratorDir | Out-Host
+    if ($sourceDigest -ne (Get-FileSha256Lower -Path $resolvedFdb)) { throw "El archivo cambió durante la copia." }
+    $common = @("reconcile-store", "--source-file", $resolvedFdb, "--store-code", $resolvedStore, "--fdb", $raw, "--postgres-url-stdin")
+    $preview = Invoke-Reconciliation -Options ($common + @("--dry-run"))
+    $preview | ConvertTo-Json -Depth 8 | Out-Host
+    Write-Host "Compare con el reporte de la sucursal las fechas, importes, pagos y último corte. SHA-256 del envío $sourceDigest"
+    $confirm = Read-Host "Confirme el fin de las ventas anteriores y la coincidencia del corte. Escriba la sucursal seguida del número de corte, separados por espacio"
+    if ($confirm -cne "$resolvedStore $($preview.last_corte)") { throw "Revisión cancelada." }
+    if ($sourceDigest -ne (Get-FileSha256Lower -Path $resolvedFdb)) { throw "El envío cambió. Repita la revisión." }
+    $apply = $common + @("--approval", $preview.approval, "--export-sqlite-dir", $exportDir)
+    if ($ServerUrl) { $apply += @("--server-url", $ServerUrl) }
+    $result = Invoke-Reconciliation -Options $apply
+    $pesos = ($result.gap.PSObject.Properties | ForEach-Object { $_.Value.cents } | Measure-Object -Sum).Sum / 100
+    $days = @($result.daily.PSObject.Properties.Name | Sort-Object)
+    Write-Host ("{0} | {1} a {2} | {3} tickets nuevos | {4:N2} pesos | último corte {5} | revisión {6}" -f $resolvedStore, $days[0], $days[-1], $result.sales_tickets_inserted, $pesos, $result.last_corte, $result.archive_revision)
+    Write-Host "Si se reanudan ventas anteriores, repita con la exportación final antes de inscribir la terminal."
+} finally {
+    Remove-Item -LiteralPath $privateDir -Recurse -Force
 }
-
-New-Item -ItemType Directory -Force -Path $exportDir | Out-Null
-
-Write-Host ""
-Write-Host "=======================================================================" -ForegroundColor Green
-Write-Host "  PASO 2/2: Aplicando reconciliación y exportando paquete SQLite       " -ForegroundColor Green
-Write-Host "=======================================================================" -ForegroundColor Green
-
-$applyArgs = @(
-    "reconcile-store",
-    "--store-code", $resolvedStore,
-    "--fdb", $resolvedFdb,
-    "--postgres-url", $PostgresUrl,
-    "--export-sqlite-dir", $exportDir
-)
-if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
-    $applyArgs += "--server-url"
-    $applyArgs += $ServerUrl
-}
-
-& $migratorExe @applyArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "fdb-migrator reconcile-store falló con código de salida $LASTEXITCODE."
-}
-
-$exportedDb = Join-Path $exportDir ("pos-" + $resolvedStore + ".db")
-Write-Host ""
-Write-Host "=======================================================================" -ForegroundColor Green
-Write-Host "  Actualización de sucursal '$resolvedStore' completada exitosamente   " -ForegroundColor Green
-Write-Host "=======================================================================" -ForegroundColor Green
-if (Test-Path -LiteralPath $exportedDb -PathType Leaf) {
-    $dbInfo = Get-Item -LiteralPath $exportedDb
-    Write-Host ("  Base SQLite exportada: {0} ({1:N0} bytes)" -f $dbInfo.FullName, $dbInfo.Length) -ForegroundColor Cyan
-} else {
-    Write-Host "  Carpeta de exportación: $exportDir" -ForegroundColor Yellow
-}
-Write-Host ""
-Write-Host "Instrucciones para la PC satélite ('$resolvedStore'):" -ForegroundColor Yellow
-Write-Host "  1. Cierre la aplicación POS en la PC de '$resolvedStore' si está abierta."
-Write-Host "  2. Copie el archivo 'pos-$resolvedStore.db' desde:"
-Write-Host "       $exportedDb"
-Write-Host "     hacia una memoria USB o carpeta compartida."
-Write-Host "  3. En la PC satélite de '$resolvedStore', reemplace el archivo de base de datos local"
-Write-Host "     (respaldando primero cualquier copia anterior) e inicie POS para sincronizar con Master."
-Write-Host ""

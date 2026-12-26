@@ -65,6 +65,12 @@ enum Commands {
             conflicts_with_all = ["postgres_url", "postgres_url_stdin", "postgres_url_file"]
         )]
         sqlite_only: bool,
+        /// Check a committed import and its exports without changing files or database rows.
+        #[arg(long, conflicts_with_all = ["sqlite_only", "recover_exports"], requires = "approval_manifest")]
+        verify_import: bool,
+        /// Restore missing exports from verified existing credentials or seeds.
+        #[arg(long, conflicts_with = "sqlite_only", requires = "approval_manifest")]
+        recover_exports: bool,
         /// Use the current cleanup review, including confirmed v5 removals and account cutoffs.
         #[arg(long)]
         catalog_cleanup: bool,
@@ -135,15 +141,15 @@ enum Commands {
         /// Path to the store's legacy Firebird `.FDB` file.
         #[arg(long = "fdb")]
         fdb: PathBuf,
-        /// Target PostgreSQL connection URL (falls back to stdin/file/`POS_POSTGRES_URL`/`DATABASE_URL`).
-        #[arg(long = "postgres-url", conflicts_with_all = ["postgres_url_stdin", "postgres_url_file"])]
-        postgres_url: Option<String>,
-        /// Read target PostgreSQL connection URL from stdin.
-        #[arg(long = "postgres-url-stdin", default_value_t = false, conflicts_with_all = ["postgres_url", "postgres_url_file"])]
+        /// Final delivery, before FBK restoration or ZIP extraction.
+        #[arg(long)]
+        source_file: Option<PathBuf>,
+        /// Read the PostgreSQL URL from protected stdin.
+        #[arg(long, required=true, action=clap::ArgAction::SetTrue)]
         postgres_url_stdin: bool,
-        /// Read target PostgreSQL connection URL from a file.
-        #[arg(long = "postgres-url-file", conflicts_with_all = ["postgres_url", "postgres_url_stdin"])]
-        postgres_url_file: Option<PathBuf>,
+        /// Approval digest from the rollback-only preview.
+        #[arg(long)]
+        approval: Option<String>,
         /// Directory where `pos-<store_code>.db` SQLite database will be exported (skipped on `--dry-run`).
         #[arg(long = "export-sqlite-dir")]
         export_sqlite_dir: Option<PathBuf>,
@@ -153,9 +159,6 @@ enum Commands {
         /// Run inside a PostgreSQL transaction and roll back without writing changes.
         #[arg(long = "dry-run", default_value_t = false)]
         dry_run: bool,
-        /// Allow reconciling a store whose role is `master`.
-        #[arg(long = "allow-master", default_value_t = false)]
-        allow_master: bool,
     },
 }
 
@@ -208,6 +211,8 @@ async fn main() -> Result<()> {
             postgres_url_stdin,
             postgres_url_file,
             sqlite_only,
+            verify_import,
+            recover_exports,
             catalog_cleanup,
             approval_manifest,
             export_sqlite_dir,
@@ -226,6 +231,20 @@ async fn main() -> Result<()> {
                     postgres_url_stdin,
                     postgres_url_file.as_deref(),
                 )?;
+                if verify_import || recover_exports {
+                    let evidence = fdb_migrator::loader::recovery::inspect_import(
+                        &plan,
+                        &pg_url,
+                        &export_sqlite_dir,
+                        &server_url,
+                        catalog_cleanup,
+                        approval_manifest.as_deref(),
+                        recover_exports,
+                    )
+                    .await?;
+                    println!("{}", serde_json::to_string(&evidence)?);
+                    return Ok(());
+                }
                 apply_plan_with_options(
                     &plan,
                     &pg_url,
@@ -301,54 +320,32 @@ async fn main() -> Result<()> {
         Commands::ReconcileStore {
             store_code,
             fdb,
-            postgres_url,
+            source_file,
             postgres_url_stdin,
-            postgres_url_file,
+            approval,
             export_sqlite_dir,
             server_url,
             dry_run,
-            allow_master,
         } => {
             let pg_url = resolve_postgres_url(
-                postgres_url.as_deref(),
+                None,
                 postgres_url_stdin,
-                postgres_url_file.as_deref(),
+                None,
             )?;
             let report = run_reconcile_store(&ReconcileStoreOptions {
                 store_code,
                 fdb,
+                source_file,
                 postgres_url: pg_url,
                 export_sqlite_dir,
                 server_url,
                 dry_run,
-                allow_master,
+                approval,
             })
             .await?;
-            println!(
-                "ReconcileStore {} (store: {}, dry_run: {}, depts_inserted: {}, products_inserted: {}, stubs_created: {}, tickets_inserted: {}, cortes_inserted: {}, cash_movements_inserted: {}, inventory_updated: {}, inventory_movements_inserted: {}, clients_replaced: {}, layaways_replaced: {}, archive_revision: {}, sqlite: {})",
-                if report.dry_run { "dry-run complete" } else { "complete" },
-                report.store_code,
-                report.dry_run,
-                report.departments_inserted,
-                report.products_inserted,
-                report.stub_products_created,
-                report.sales_tickets_inserted,
-                report.cortes_inserted,
-                report.cash_movements_inserted,
-                report.inventory_updated,
-                report.inventory_movements_inserted,
-                report.clients_replaced,
-                report.layaways_replaced,
-                report.archive_revision,
-                report
-                    .sqlite_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "(none)".to_string()),
-            );
+            println!("{}",serde_json::to_string(&report)?);
         }
     }
-
     Ok(())
 }
 
