@@ -194,6 +194,7 @@ class GitHubClient(Protocol):
         repo: str,
         release_id: int,
         *,
+        target_commitish: str | None = None,
         name: str | None = None,
         body: str | None = None,
         draft: bool | None = None,
@@ -798,6 +799,7 @@ class GhCliClient:
         repo: str,
         release_id: int,
         *,
+        target_commitish: str | None = None,
         name: str | None = None,
         body: str | None = None,
         draft: bool | None = None,
@@ -805,6 +807,8 @@ class GhCliClient:
         make_latest: str | None = None,
     ) -> ReleaseInfo:
         payload: dict[str, object] = {}
+        if target_commitish is not None:
+            payload["target_commitish"] = target_commitish
         if name is not None:
             payload["name"] = name
         if body is not None:
@@ -1130,6 +1134,11 @@ def _verify_published_state(
         raise PublishError(f"Release verification failed: '{tag}' is not marked prerelease")
     if release.is_latest:
         raise PublishError(f"Release verification failed: '{tag}' is incorrectly marked Latest")
+    if release.target_commitish != expected_tag_sha:
+        raise PublishError(
+            f"Release verification failed: '{tag}' target_commitish expected "
+            f"{expected_tag_sha}, got {release.target_commitish}"
+        )
     _download_and_verify_exact(
         client,
         repo,
@@ -1365,6 +1374,7 @@ def publish_assets(
             gh.update_release(
                 repo,
                 release_id,
+                target_commitish=commit_sha,
                 name=title,
                 body=body,
                 prerelease=True,
@@ -1405,6 +1415,7 @@ def publish_assets(
                     gh.update_release(
                         repo,
                         release_id,
+                        target_commitish=b_sha,
                         name=b_title,
                         body=b_body,
                         prerelease=True,

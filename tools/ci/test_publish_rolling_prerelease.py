@@ -155,16 +155,19 @@ class FakeGitHubClient:
         repo: str,
         release_id: int,
         *,
+        target_commitish: str | None = None,
         name: str | None = None,
         body: str | None = None,
         draft: bool | None = None,
         prerelease: bool | None = None,
         make_latest: str | None = None,
     ) -> pub.ReleaseInfo:
-        self.calls.append(("update_release", release_id, draft, prerelease, make_latest))
+        self.calls.append(("update_release", release_id, target_commitish, draft, prerelease, make_latest))
         self._fire("update_release", release_id, draft)
         rel = self._find_by_id(release_id)
         was_draft = rel.draft
+        if target_commitish is not None:
+            rel.target_commitish = target_commitish
         if name is not None:
             rel.name = name
         if body is not None:
@@ -463,6 +466,7 @@ class PublishTests(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             self.assertEqual(client.tags["rolling"], SHA_B)
+            self.assertEqual(rel_obj.target_commitish, SHA_B)
             self.assertIn("operator-notes.txt", rel_obj.assets)
             self.assertFalse(any(pub.is_publisher_temp_asset(n) for n in rel_obj.assets))
             self.assertEqual(
@@ -740,6 +744,7 @@ class PublishTests(unittest.TestCase):
 
             self.assertEqual(client.tags["rolling"], SHA_A)
             rel_obj = next(iter(client.releases.values()))
+            self.assertEqual(rel_obj.target_commitish, SHA_A)
             self.assertEqual(rel_obj.body, orig_body)
             self.assertFalse(any(pub.is_publisher_temp_asset(n) for n in rel_obj.assets))
             for name in pub.ALL_STABLE_ASSETS:
@@ -806,6 +811,7 @@ class PublishTests(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
             self.assertEqual(client.tags["rolling"], SHA_C)
+            self.assertEqual(rel_obj.target_commitish, SHA_C)
             self.assertNotIn("[INCOMPLETE / RECOVERY REQUIRED]", rel_obj.body)
             self.assertFalse(any(pub.is_publisher_temp_asset(n) for n in rel_obj.assets))
             for name in pub.ALL_STABLE_ASSETS:
@@ -851,6 +857,79 @@ class PublishTests(unittest.TestCase):
             self.assertEqual(client.tags["rolling"], SHA_D)
             update_tag_calls = [c for c in client.calls if c[0] == "update_tag_ref"]
             self.assertEqual(update_tag_calls, [])
+
+    def test_post_swap_target_commitish_mismatch_triggers_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            a1 = self._build_bundle(base, "b1", SHA_A, "10")
+            a2 = self._build_bundle(base, "b2", SHA_B, "11")
+            client = FakeGitHubClient(SHA_A)
+            pub.publish_assets(
+                assets_dir=a1,
+                repo=pub.ALLOWED_REPO,
+                ref=pub.ALLOWED_REF,
+                event_name="push",
+                commit_sha=SHA_A,
+                run_id="10",
+                run_attempt="1",
+                client=client,
+                log=lambda _: None,
+            )
+            rel_obj = next(iter(client.releases.values()))
+            orig_body = rel_obj.body
+            stale_once = {"flag": False}
+
+            client.main_sha = SHA_B
+            # Patch update_release directly so the refresh call ignores target_commitish while rollback applies it.
+            orig_update = client.update_release
+
+            def ignore_first_target(
+                repo: str,
+                rid: int,
+                *,
+                target_commitish: str | None = None,
+                name: str | None = None,
+                body: str | None = None,
+                draft: bool | None = None,
+                prerelease: bool | None = None,
+                make_latest: str | None = None,
+            ) -> pub.ReleaseInfo:
+                effective_target = target_commitish
+                if not stale_once["flag"]:
+                    stale_once["flag"] = True
+                    effective_target = SHA_A
+                return orig_update(
+                    repo,
+                    rid,
+                    target_commitish=effective_target,
+                    name=name,
+                    body=body,
+                    draft=draft,
+                    prerelease=prerelease,
+                    make_latest=make_latest,
+                )
+
+            client.update_release = ignore_first_target  # type: ignore[method-assign]
+
+            with self.assertRaisesRegex(pub.PublishError, "target_commitish"):
+                pub.publish_assets(
+                    assets_dir=a2,
+                    repo=pub.ALLOWED_REPO,
+                    ref=pub.ALLOWED_REF,
+                    event_name="push",
+                    commit_sha=SHA_B,
+                    run_id="11",
+                    run_attempt="1",
+                    client=client,
+                    log=lambda _: None,
+                )
+
+            self.assertEqual(client.tags["rolling"], SHA_A)
+            self.assertEqual(rel_obj.target_commitish, SHA_A)
+            self.assertEqual(rel_obj.body, orig_body)
+            self.assertFalse(any(pub.is_publisher_temp_asset(n) for n in rel_obj.assets))
+            for name in pub.ALL_STABLE_ASSETS:
+                self.assertEqual(rel_obj.assets[name][1], (a1 / name).read_bytes())
 
 
 class WorkflowPolicyTests(unittest.TestCase):
