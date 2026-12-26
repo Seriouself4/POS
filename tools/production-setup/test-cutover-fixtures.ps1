@@ -99,7 +99,7 @@ function New-SyntheticKit {
 
     Set-Content -LiteralPath (Join-Path (Join-Path $KitDir "fdb-migrator-win32") "fdb-migrator.exe") -Value "fixture" -Encoding UTF8
     Set-Content -LiteralPath (Join-Path (Join-Path $KitDir "scripts") "install-windows-service.ps1") -Value "# fixture" -Encoding UTF8
-    Set-Content -LiteralPath (Join-Path (Join-Path $KitDir "installer") "POS-Setup.exe") -Value "fixture" -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path (Join-Path $KitDir "installer") "pos-desktop-fixture.exe") -Value "fixture" -Encoding UTF8
 
     $fb13 = Get-Firebird13Files
     foreach ($relDir in @("fbembed", "fdb-migrator-win32")) {
