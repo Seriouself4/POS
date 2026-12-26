@@ -11,7 +11,7 @@
 ### Español — Solo necesita 1 PC con Windows (sin servidor ni nube)
 Para esta prueba local **NO necesita** instalar PostgreSQL, **NO necesita** Tailscale VPN, **NO necesita** `zstd` ni `age`, y **NO necesita** Google Drive. Solo necesita **1 computadora** con lo siguiente:
 - [ ] **1 PC con Windows 10 o Windows 11 (64-bit)** (puede ser la misma PC actual de la tienda o una laptop de prueba; **cero requisito de VC++ Redistributable** gracias a CRT estático `+crt-static` en los 4 ejecutables: `pos-desktop.exe`, `master-server.exe`, `store-port-wizard.exe`, `fdb-migrator.exe`).
-- [ ] **`POS-LocalTest.zip`** descargado desde el artefacto `windows-artifacts` de GitHub Actions y descomprimido en `C:\POS-LocalTest\`.
+- [ ] **`POS-LocalTest.zip`** descargado desde el prerelease `rolling` de GitHub Releases (junto con `POS-Production-Kit.zip`, `build-info.json` y `SHA256SUMS.txt`), verificado antes de extraer y descomprimido en `C:\POS-LocalTest\`.
 - [ ] **1 copia exportada de su base legada** (`PDVDATA.FDB`, `.fbk` o `.zip`) de *Abarrotes PDV* / *eleventa*.
 - [ ] **Hardware opcional (recomendado si prueba en tienda):** Impresora térmica ESC/POS (58/80 mm), cajón de dinero y escáner de códigos de barras (si no los conecta, puede probar en modo `MOCK`).
 - [ ] **13 archivos Firebird 2.5.9 Win32** (normalmente ya incluidos en `POS-LocalTest.zip` dentro de `fbembed\` y `fdb-migrator-win32\`):
@@ -46,10 +46,63 @@ This local test runs as a **100% portable sandbox** inside `C:\POS-LocalTest\` (
 
 ---
 
-## 2. Descompresión 1-ZIP y Estructura / 1-ZIP Extraction & Layout
+## 2. Descarga, Verificación y Descompresión 1-ZIP / Download, Verification & 1-ZIP Layout
 
-1. Descargue **`POS-LocalTest.zip`** (desde los artefactos de CI `windows-artifacts`) y descomprímalo en **`C:\POS-LocalTest\`** (clic derecho -> *Extraer todo...* -> `C:\POS-LocalTest`).
-2. Contenido incluido en `C:\POS-LocalTest\`:
+> **Solo candidato / Candidate build only:** El prerelease `rolling` (`isPrerelease: true`, `isDraft: false`, `isLatest: false`) apunta al `commit_sha` exacto verificado de `refs/heads/main`. Trátelo siempre como un candidato de prueba. `SHA256SUMS.txt` se publica **al final** como señal de publicación completa. **Nunca** descargue archivos temporales internos (`__pos_stage_*`, `__pos_prev__*`, `__pos_prev_meta.json`); seleccione **únicamente los 4 archivos estables**: `POS-LocalTest.zip`, `POS-Production-Kit.zip`, `build-info.json` y `SHA256SUMS.txt`.
+
+### Español — Descarga autenticada en una carpeta nueva
+1. **Opción A — GitHub UI (autenticado):** Abra el repositorio privado en GitHub -> **Releases** -> prerelease **`rolling`** y descargue **solo** los 4 archivos estables en una carpeta vacía nueva (por ejemplo `C:\POS-Download-<fecha>\`):
+   - `POS-LocalTest.zip`
+   - `POS-Production-Kit.zip`
+   - `build-info.json`
+   - `SHA256SUMS.txt`
+   *(Ignore cualquier archivo que empiece con `__pos_stage_` o `__pos_prev`.)*
+2. **Opción B — GitHub CLI (`gh` autenticado):**
+   ```powershell
+   gh release download rolling -R Seriouself4/POS -D C:\POS-Download-fresh -p POS-LocalTest.zip -p POS-Production-Kit.zip -p build-info.json -p SHA256SUMS.txt
+   ```
+   *(En Linux use un directorio nuevo, por ejemplo `-D /tmp/pos-rolling-fresh`.)*
+3. **Verificar integridad y commit ANTES de extraer:**
+   - **Windows (PowerShell):**
+     ```powershell
+     Set-Location C:\POS-Download-fresh
+     $expected = @{}
+     Get-Content .\SHA256SUMS.txt | Where-Object { $_ -match '\S' } | ForEach-Object {
+       $hash, $name = $_ -split '\s+', 2
+       $expected[$name] = $hash.ToUpper()
+     }
+     foreach ($f in 'POS-LocalTest.zip','POS-Production-Kit.zip','build-info.json') {
+       if (-not $expected.ContainsKey($f)) { throw "Falta $f en SHA256SUMS.txt" }
+       $actual = (Get-FileHash -Algorithm SHA256 .\$f).Hash.ToUpper()
+       if ($actual -ne $expected[$f]) { throw "SHA-256 no coincide para $f" }
+       Write-Host "OK: $f ($actual)"
+     }
+     $info = Get-Content .\build-info.json -Raw | ConvertFrom-Json
+     $rel = gh release view rolling -R Seriouself4/POS --json targetCommitish,isPrerelease | ConvertFrom-Json
+     Write-Host "build-info commit_sha: $($info.commit_sha)"
+     Write-Host "rolling targetCommitish: $($rel.targetCommitish) (isPrerelease=$($rel.isPrerelease))"
+     ```
+     Confirme que `build-info.json` `commit_sha` coincida **exactamente** tanto con el commit esperado de `main` como con `targetCommitish` del release/tag `rolling` (y que `isPrerelease` sea `true`). `build-info.json` incluye `schema_version`, `repo`, `tag`, `branch`, `commit_sha`, `run_id`, `run_attempt`, `run_url`, `built_at_utc` y `assets` (`sha256` y `size_bytes`).
+   - **Linux:**
+     ```bash
+     cd /tmp/pos-rolling-fresh
+     sha256sum -c SHA256SUMS.txt
+     jq -r '.commit_sha' build-info.json
+     gh release view rolling -R Seriouself4/POS --json targetCommitish,isPrerelease
+     ```
+   - **Ante cualquier error:** Si falta `SHA256SUMS.txt`, falla algún SHA-256 o no coincide el `commit_sha` con el commit esperado o `targetCommitish`, **no extraiga nada**; borre esa carpeta temporal y reintente desde cero en una carpeta nueva una vez que termine la publicación en curso.
+4. **Extraer:** Descomprima **`POS-LocalTest.zip`** en **`C:\POS-LocalTest\`** (clic derecho -> *Extraer todo...* -> `C:\POS-LocalTest`).
+
+### English — Authenticated Download & Verification
+1. **GitHub UI (authenticated):** Open **Releases** -> **`rolling`** prerelease and download **only** the 4 stable files (`POS-LocalTest.zip`, `POS-Production-Kit.zip`, `build-info.json`, `SHA256SUMS.txt`) into a fresh directory. **Never** download internal publisher temp assets (`__pos_stage_*`, `__pos_prev__*`, `__pos_prev_meta.json`).
+2. **GitHub CLI (`gh` authenticated):**
+   ```powershell
+   gh release download rolling -R Seriouself4/POS -D <fresh-dir> -p POS-LocalTest.zip -p POS-Production-Kit.zip -p build-info.json -p SHA256SUMS.txt
+   ```
+3. **Verify before extracting:** Confirm every checksum in `SHA256SUMS.txt` (LF-delimited `<sha256>  <filename>`, covering both ZIPs and `build-info.json`, published last as the completion signal) using PowerShell `Get-FileHash` on Windows or `sha256sum -c SHA256SUMS.txt` on Linux. Compare `build-info.json` `commit_sha` against **both** the intended commit SHA and `gh release view rolling -R Seriouself4/POS --json targetCommitish,isPrerelease`. On any mismatch or missing `SHA256SUMS.txt`, discard the directory and retry from scratch in a fresh directory.
+4. **Extract:** Unzip **`POS-LocalTest.zip`** into **`C:\POS-LocalTest\`**.
+
+### Contenido incluido en `C:\POS-LocalTest\` / Layout inside `C:\POS-LocalTest\`
 ```text
 C:\POS-LocalTest\
 ├── 1-Preparar-Prueba-Local.bat      # Paso 1: copia solo lectura + inspect -> CSVs

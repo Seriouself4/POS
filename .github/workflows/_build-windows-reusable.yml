@@ -1,0 +1,380 @@
+name: Reusable Windows Build & Package
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: Publish packaged Windows assets to the rolling prerelease
+        required: true
+        type: boolean
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
+
+jobs:
+  build-windows:
+    name: Build Windows Artifacts
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain with Windows x64 and Win32 targets
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10, Add 1.100.1 patch release)
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Build pos-desktop (Windows x64)
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (Test-Path "apps/pos-desktop/package.json") {
+            pnpm --dir apps/pos-desktop install --frozen-lockfile
+            pnpm --dir apps/pos-desktop tauri build --target x86_64-pc-windows-msvc
+          } else {
+            cargo build --release -p pos-desktop --target x86_64-pc-windows-msvc
+          }
+
+      - name: Build store-port-wizard (Windows x64)
+        shell: pwsh
+        run: cargo build --release -p store-port-wizard --target x86_64-pc-windows-msvc
+
+      - name: Build master-server (Windows x64)
+        shell: pwsh
+        run: cargo build --release -p master-server --target x86_64-pc-windows-msvc
+
+      - name: Build fdb-migrator (Win32 i686 for Firebird 2.5.9 fbembed.dll)
+        shell: pwsh
+        run: cargo build --release -p fdb-migrator --target i686-pc-windows-msvc
+
+      - name: Download and verify Firebird 2.5.9 Win32 Embedded & CLI tools
+        shell: pwsh
+        run: |
+          $fbDir = "dist-windows/fbembed"
+          New-Item -ItemType Directory -Force -Path $fbDir | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $fbDir "intl") | Out-Null
+
+          $archives = @(
+            @{
+              Name   = "Firebird-2.5.9.27139-0_Win32_embed.zip"
+              Url    = "https://github.com/FirebirdSQL/firebird/releases/download/R2_5_9/Firebird-2.5.9.27139-0_Win32_embed.zip"
+              Sha256 = "d738c3c513a238cf65a17b642d213e57fd7f1d69d2a51fcd7bbfc3b802f6988d"
+              Dir    = "fbembed-extract"
+            },
+            @{
+              Name   = "Firebird-2.5.9.27139-0_Win32.zip"
+              Url    = "https://github.com/FirebirdSQL/firebird/releases/download/R2_5_9/Firebird-2.5.9.27139-0_Win32.zip"
+              Sha256 = "057e4170a4081eb04cd7e27883f7e7cced2566037f75969dcdb5b8b22ebee76f"
+              Dir    = "fbwin32-extract"
+            }
+          )
+
+          foreach ($arc in $archives) {
+            $zipPath = Join-Path $env:RUNNER_TEMP $arc.Name
+            Write-Host "Downloading $($arc.Url) ..."
+            Invoke-WebRequest -Uri $arc.Url -OutFile $zipPath -UseBasicParsing -TimeoutSec 120
+            $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualHash -ne $arc.Sha256) {
+              throw "SHA-256 mismatch for $($arc.Name): expected $($arc.Sha256), got $actualHash"
+            }
+            $extractTmp = Join-Path $env:RUNNER_TEMP $arc.Dir
+            if (Test-Path $extractTmp) { Remove-Item -Recurse -Force $extractTmp }
+            Expand-Archive -Path $zipPath -DestinationPath $extractTmp -Force
+          }
+
+          $embedTmp = Join-Path $env:RUNNER_TEMP "fbembed-extract"
+          $win32Tmp = Join-Path $env:RUNNER_TEMP "fbwin32-extract"
+
+          foreach ($f in @("fbembed.dll", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg", "msvcr80.dll", "msvcp80.dll", "Microsoft.VC80.CRT.manifest")) {
+            $found = Get-ChildItem -Path $embedTmp -Filter $f -Recurse -File | Select-Object -First 1
+            if (-not $found) { throw "Missing $f in Firebird-2.5.9.27139-0_Win32_embed.zip" }
+            Copy-Item -Force $found.FullName (Join-Path $fbDir $f)
+          }
+          Copy-Item -Force (Join-Path $fbDir "fbembed.dll") (Join-Path $fbDir "fbclient.dll")
+
+          $fbintl = Get-ChildItem -Path $embedTmp -Filter "fbintl.dll" -Recurse -File | Select-Object -First 1
+          if (-not $fbintl) { throw "Missing intl/fbintl.dll in Firebird-2.5.9.27139-0_Win32_embed.zip" }
+          Copy-Item -Force $fbintl.FullName (Join-Path $fbDir "intl/fbintl.dll")
+
+          foreach ($exe in @("gbak.exe", "isql.exe")) {
+            $found = Get-ChildItem -Path $win32Tmp -Filter $exe -Recurse -File | Where-Object { $_.Directory.Name -ieq "bin" } | Select-Object -First 1
+            if (-not $found) {
+              $found = Get-ChildItem -Path $win32Tmp -Filter $exe -Recurse -File | Select-Object -First 1
+            }
+            if (-not $found) { throw "Missing bin/$exe in Firebird-2.5.9.27139-0_Win32.zip" }
+            Copy-Item -Force $found.FullName (Join-Path $fbDir $exe)
+          }
+
+          $requiredAll = @(
+            "fbembed.dll",
+            "fbclient.dll",
+            "gbak.exe",
+            "isql.exe",
+            "icudt30.dll",
+            "icuin30.dll",
+            "icuuc30.dll",
+            "ib_util.dll",
+            "firebird.msg",
+            "msvcr80.dll",
+            "msvcp80.dll",
+            "Microsoft.VC80.CRT.manifest",
+            "intl/fbintl.dll"
+          )
+          $manifestLines = @()
+          foreach ($rel in $requiredAll) {
+            $full = Join-Path $fbDir $rel
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+              throw "Required Firebird Win32 runtime file missing: $full"
+            }
+            $h = (Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToLowerInvariant()
+            $manifestLines += "$h  $rel"
+          }
+          $manifestLines | Set-Content -Encoding UTF8 (Join-Path $fbDir "MANIFEST.txt")
+
+      - name: Stage Windows artifacts, POS-LocalTest, and POS-Production-Kit
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-windows/pos-desktop | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-windows/pos-desktop-portable | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-windows/store-port-wizard | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-windows/master-server | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-windows/fdb-migrator-win32 | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-windows/local-test | Out-Null
+
+          $localKit = "dist-windows/POS-LocalTest"
+          $prodKit = "dist-windows/POS-Production-Kit"
+          New-Item -ItemType Directory -Force -Path "$localKit/fdb-migrator-win32", "$localKit/fbembed", "$localKit/installer", "$localKit/tools/local-test" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$prodKit/installer", "$prodKit/fdb-migrator-win32", "$prodKit/fbembed", "$prodKit/scripts", "$prodKit/tools/production-setup" | Out-Null
+
+          $bundleDir = $null
+          if (Test-Path "target/x86_64-pc-windows-msvc/release/bundle") {
+            $bundleDir = "target/x86_64-pc-windows-msvc/release/bundle"
+          } elseif (Test-Path "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle") {
+            $bundleDir = "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle"
+          }
+
+          if ($bundleDir) {
+            Copy-Item -Recurse -Force "$bundleDir/*" dist-windows/pos-desktop/
+            Get-ChildItem -Path $bundleDir -Recurse -Include "*.exe","*.msi" | ForEach-Object {
+              Copy-Item -Force $_.FullName "$localKit/installer/"
+              Copy-Item -Force $_.FullName "$prodKit/installer/"
+            }
+          } elseif (Test-Path "target/x86_64-pc-windows-msvc/release/pos-desktop.exe") {
+            Copy-Item -Force "target/x86_64-pc-windows-msvc/release/pos-desktop.exe" dist-windows/pos-desktop/
+          }
+
+          if (Test-Path "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/pos-desktop.exe") {
+            Copy-Item -Force "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/pos-desktop.exe" dist-windows/pos-desktop-portable/
+            Copy-Item -Force "apps/pos-desktop/src-tauri/target/x86_64-pc-windows-msvc/release/pos-desktop.exe" "$localKit/"
+          } elseif (Test-Path "target/x86_64-pc-windows-msvc/release/pos-desktop.exe") {
+            Copy-Item -Force "target/x86_64-pc-windows-msvc/release/pos-desktop.exe" dist-windows/pos-desktop-portable/
+            Copy-Item -Force "target/x86_64-pc-windows-msvc/release/pos-desktop.exe" "$localKit/"
+          }
+
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/store-port-wizard.exe" dist-windows/store-port-wizard/
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/store-port-wizard.exe" "$localKit/"
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/store-port-wizard.exe" "$prodKit/"
+
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/master-server.exe" dist-windows/master-server/
+          Copy-Item -Force "target/x86_64-pc-windows-msvc/release/master-server.exe" "$prodKit/"
+
+          Copy-Item -Force "target/i686-pc-windows-msvc/release/fdb-migrator.exe" dist-windows/fdb-migrator-win32/
+          Copy-Item -Force "target/i686-pc-windows-msvc/release/fdb-migrator.exe" "$localKit/fdb-migrator-win32/"
+          Copy-Item -Force "target/i686-pc-windows-msvc/release/fdb-migrator.exe" "$prodKit/fdb-migrator-win32/"
+
+          Copy-Item -Recurse -Force "dist-windows/fbembed/*" "$localKit/fbembed/"
+          Copy-Item -Recurse -Force "dist-windows/fbembed/*" "$localKit/fdb-migrator-win32/"
+          Copy-Item -Recurse -Force "dist-windows/fbembed/*" "$prodKit/fbembed/"
+          Copy-Item -Recurse -Force "dist-windows/fbembed/*" "$prodKit/fdb-migrator-win32/"
+
+          if (Test-Path "tools/local-test") {
+            Copy-Item -Recurse -Force "tools/local-test/*" dist-windows/local-test/
+            Get-ChildItem -Path "tools/local-test" -Filter "*.ps1" -File | ForEach-Object {
+              Copy-Item -Force $_.FullName "$localKit/tools/local-test/"
+            }
+            Get-ChildItem -Path "tools/local-test" -Filter "*.bat" -File | ForEach-Object {
+              Copy-Item -Force $_.FullName "$localKit/"
+            }
+          }
+          if (Test-Path "tools/production-setup") {
+            Get-ChildItem -Path "tools/production-setup" -Filter "*.ps1" -File | ForEach-Object {
+              Copy-Item -Force $_.FullName "$prodKit/tools/production-setup/"
+            }
+            Get-ChildItem -Path "tools/production-setup" -Filter "*.bat" -File | ForEach-Object {
+              Copy-Item -Force $_.FullName "$prodKit/"
+            }
+          }
+          if (Test-Path "apps/master-server/scripts") {
+            Copy-Item -Recurse -Force "apps/master-server/scripts/*" "$prodKit/scripts/"
+          }
+
+          if (Test-Path "docs/local-test-handbook.md") {
+            Copy-Item -Force "docs/local-test-handbook.md" dist-windows/local-test/
+            Copy-Item -Force "docs/local-test-handbook.md" "$localKit/local-test-handbook.md"
+          }
+          if (Test-Path "docs/cutover-runbook.md") {
+            Copy-Item -Force "docs/cutover-runbook.md" "$prodKit/cutover-runbook.md"
+          }
+
+          @"
+          Firebird 2.5.9 Win32 Embedded Reader Bundle Instructions
+          =========================================================
+          1. Obtain the official Firebird 2.5.9 Win32 (32-bit, x86) archives
+             (Firebird-2.5.9.27139-0_Win32_embed.zip and Firebird-2.5.9.27139-0_Win32.zip)
+             from firebirdsql.org / GitHub Releases (R2_5_9).
+          2. If not already bundled in fbembed/ and fdb-migrator-win32/, place
+             fbembed.dll, fbclient.dll, gbak.exe, isql.exe, icudt30.dll, icuin30.dll,
+             icuuc30.dll, ib_util.dll, firebird.msg, msvcr80.dll, msvcp80.dll,
+             Microsoft.VC80.CRT.manifest, and intl/fbintl.dll in the same directory as
+             32-bit fdb-migrator.exe.
+          3. Run fdb-migrator.exe on the store Windows PC to read legacy .FDB files
+             offline without installing a Firebird service.
+          "@ | Set-Content -Encoding UTF8 dist-windows/fdb-migrator-win32/README-fbembed.txt
+          Copy-Item -Force dist-windows/fdb-migrator-win32/README-fbembed.txt "$localKit/fdb-migrator-win32/README-fbembed.txt"
+          Copy-Item -Force dist-windows/fdb-migrator-win32/README-fbembed.txt "$prodKit/fdb-migrator-win32/README-fbembed.txt"
+
+      - name: Verify static CRT and Firebird 2.5.9 Win32 bundle
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find VC\Tools\MSVC\**\Hostx64\x64\dumpbin.exe | Select-Object -First 1
+          if (-not $dumpbin -or -not (Test-Path -LiteralPath $dumpbin -PathType Leaf)) {
+            throw "dumpbin.exe not found via vswhere.exe"
+          }
+
+          $exes = @(
+            "dist-windows/POS-LocalTest/pos-desktop.exe",
+            "dist-windows/POS-LocalTest/store-port-wizard.exe",
+            "dist-windows/POS-Production-Kit/master-server.exe",
+            "dist-windows/POS-LocalTest/fdb-migrator-win32/fdb-migrator.exe"
+          )
+          foreach ($exe in $exes) {
+            if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+              throw "Expected executable missing for CRT check: $exe"
+            }
+            $deps = (& $dumpbin /dependents $exe 2>&1 | Out-String)
+            if ($LASTEXITCODE -ne 0) {
+              throw "dumpbin /dependents failed for $exe (exit $LASTEXITCODE)"
+            }
+            if ($deps -match '(?i)\b(VCRUNTIME140(_1)?|MSVCP140)\.dll\b') {
+              throw "Dynamic VC++ CRT dependency detected in ${exe}: $($Matches[0])"
+            }
+          }
+
+          $fbRequired = @(
+            "fbembed.dll",
+            "fbclient.dll",
+            "gbak.exe",
+            "isql.exe",
+            "icudt30.dll",
+            "icuin30.dll",
+            "icuuc30.dll",
+            "ib_util.dll",
+            "firebird.msg",
+            "msvcr80.dll",
+            "msvcp80.dll",
+            "Microsoft.VC80.CRT.manifest",
+            "intl/fbintl.dll"
+          )
+          $fbDirs = @(
+            "dist-windows/POS-LocalTest/fbembed",
+            "dist-windows/POS-LocalTest/fdb-migrator-win32",
+            "dist-windows/POS-Production-Kit/fbembed",
+            "dist-windows/POS-Production-Kit/fdb-migrator-win32"
+          )
+          foreach ($dir in $fbDirs) {
+            foreach ($rel in $fbRequired) {
+              $p = Join-Path $dir $rel
+              if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+                throw "Missing Firebird 2.5.9 Win32 file: $p"
+              }
+            }
+          }
+
+          Push-Location "dist-windows/POS-LocalTest/fdb-migrator-win32"
+          try {
+            $gbakOut = (& .\gbak.exe -z 2>&1 | Out-String)
+            $gbakCode = $LASTEXITCODE
+            if (-not ($gbakCode -ne -1073741515 -and $gbakCode -ne -1073741701 -and $gbakOut -match 'gbak version')) {
+              throw "gbak.exe -z smoke test failed (exit=$gbakCode): $gbakOut"
+            }
+            $migOut = (& .\fdb-migrator.exe --help 2>&1 | Out-String)
+            if ($LASTEXITCODE -ne 0) {
+              throw "fdb-migrator.exe --help failed (exit=$LASTEXITCODE): $migOut"
+            }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Package and verify Windows release ZIPs
+        shell: pwsh
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $pythonCmd) {
+            $pythonCmd = Get-Command python3 -ErrorAction SilentlyContinue
+          }
+          if (-not $pythonCmd) {
+            throw "Python 3 is required to package release assets"
+          }
+          & $pythonCmd.Source tools/ci/publish_rolling_prerelease.py package `
+            --local-dir dist-windows/POS-LocalTest `
+            --prod-dir dist-windows/POS-Production-Kit `
+            --out-dir dist-windows/release-assets `
+            --repo $env:GITHUB_REPOSITORY `
+            --commit-sha $env:GITHUB_SHA `
+            --run-id $env:GITHUB_RUN_ID `
+            --run-attempt $env:GITHUB_RUN_ATTEMPT
+          if ($LASTEXITCODE -ne 0) {
+            throw "Packaging rolling prerelease ZIPs failed (exit $LASTEXITCODE)"
+          }
+
+      - name: Publish rolling prerelease
+        if: ${{ inputs.publish && github.repository == 'Seriouself4/POS' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+          if (-not $pythonCmd) {
+            $pythonCmd = Get-Command python3 -ErrorAction SilentlyContinue
+          }
+          if (-not $pythonCmd) {
+            throw "Python 3 is required to publish release assets"
+          }
+          & $pythonCmd.Source tools/ci/publish_rolling_prerelease.py publish `
+            --assets-dir dist-windows/release-assets `
+            --tag rolling
+          if ($LASTEXITCODE -ne 0) {
+            throw "Publishing rolling prerelease failed (exit $LASTEXITCODE)"
+          }

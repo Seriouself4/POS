@@ -27,7 +27,7 @@ Antes de comenzar el corte a producción, revise exactamente qué necesita cada 
 
 #### A. PC Master (Tienda Principal / Main Store)
 - [ ] **Windows 10 o Windows 11 (64-bit)** con permisos de Administrador (**cero requisito de VC++ Redistributable** gracias a CRT estático `+crt-static` en los 4 EXEs: `pos-desktop.exe`, `master-server.exe`, `store-port-wizard.exe`, `fdb-migrator.exe`).
-- [ ] **`POS-Production-Kit.zip`** descargado desde el artefacto `windows-artifacts` de GitHub Actions y descomprimido en `C:\POS-Kit\`.
+- [ ] **`POS-Production-Kit.zip`** descargado desde el prerelease `rolling` de GitHub Releases (o desde el release versionado permanente aprobado para producción), verificado con `SHA256SUMS.txt` y `build-info.json` antes de extraer, y descomprimido en `C:\POS-Kit\`.
 - [ ] **Tailscale VPN** instalado e iniciado sesión en la tailnet del negocio (`tailscale ip -4`).
 - [ ] **PostgreSQL 16 o 18 (Windows x64)** instalado en puerto `5432`, con contraseña `postgres` anotada y `...\PostgreSQL\16\bin` en el `PATH` del sistema.
 - [ ] **`zstd`** y **`age`** instalados (`winget install facebook.zstd` y `winget install FiloSottile.age`) y verificados en `PATH`.
@@ -74,24 +74,81 @@ Normalmente el paquete de GitHub Actions ya los incluye dentro de `fbembed\` y `
 
 ---
 
-## 1. Descarga 1-ZIP y Aviso SmartScreen / 1-ZIP Extraction & Windows SmartScreen
+## 1. Descarga, Verificación, Promoción y Aviso SmartScreen / Download, Verification, Promotion & SmartScreen
 
-### Español
-1. Descargue **`POS-Production-Kit.zip`** desde el artefacto `windows-artifacts` del workflow `.github/workflows/build-windows.yml`.
-2. Descomprímalo en una carpeta de trabajo (ej. **`C:\POS-Kit\`**) en la PC Master y copie el mismo kit (o la carpeta completa en USB) para llevarlo a Sucursal 2 y Sucursal 3.
-3. **Windows Defender SmartScreen:** Al ejecutar por primera vez cualquier `.bat`, `.exe` o el instalador NSIS de `POS Boutique`, si aparece **"Windows protegió su PC"**:
+> **Solo candidato / Candidate build only:** El prerelease `rolling` (`isPrerelease: true`, `isDraft: false`, `isLatest: false`) apunta al `commit_sha` exacto verificado de `refs/heads/main`. `SHA256SUMS.txt` se publica **al final** como señal de publicación completa. **Nunca** descargue archivos temporales internos (`__pos_stage_*`, `__pos_prev__*`, `__pos_prev_meta.json`); seleccione **únicamente los 4 archivos estables**: `POS-LocalTest.zip`, `POS-Production-Kit.zip`, `build-info.json` y `SHA256SUMS.txt`.
+
+### Español — Descarga y verificación antes de extraer
+1. **Opción A — GitHub UI (autenticado):** Abra el repositorio privado en GitHub -> **Releases** -> prerelease **`rolling`** (o el release versionado permanente `vX.Y.Z` tras promoción) y descargue **solo** los 4 archivos estables en una carpeta nueva vacía (ej. `C:\POS-Download-fresh\`):
+   - `POS-LocalTest.zip`
+   - `POS-Production-Kit.zip`
+   - `build-info.json`
+   - `SHA256SUMS.txt`
+   *(Ignore cualquier archivo `__pos_stage_*`, `__pos_prev__*` o `__pos_prev_meta.json`.)*
+2. **Opción B — GitHub CLI (`gh` autenticado):**
+   ```powershell
+   gh release download rolling -R Seriouself4/POS -D C:\POS-Download-fresh -p POS-LocalTest.zip -p POS-Production-Kit.zip -p build-info.json -p SHA256SUMS.txt
+   ```
+3. **Verifique SHA-256 y `commit_sha` ANTES de extraer:**
+   - **Windows (PowerShell):**
+     ```powershell
+     Set-Location C:\POS-Download-fresh
+     $expected = @{}
+     Get-Content .\SHA256SUMS.txt | Where-Object { $_ -match '\S' } | ForEach-Object {
+       $hash, $name = $_ -split '\s+', 2
+       $expected[$name] = $hash.ToUpper()
+     }
+     foreach ($f in 'POS-LocalTest.zip','POS-Production-Kit.zip','build-info.json') {
+       if (-not $expected.ContainsKey($f)) { throw "Falta $f en SHA256SUMS.txt" }
+       $actual = (Get-FileHash -Algorithm SHA256 .\$f).Hash.ToUpper()
+       if ($actual -ne $expected[$f]) { throw "SHA-256 no coincide para $f" }
+       Write-Host "OK: $f ($actual)"
+     }
+     $info = Get-Content .\build-info.json -Raw | ConvertFrom-Json
+     $rel = gh release view rolling -R Seriouself4/POS --json targetCommitish,isPrerelease | ConvertFrom-Json
+     Write-Host "build-info commit_sha: $($info.commit_sha)"
+     Write-Host "rolling targetCommitish: $($rel.targetCommitish) (isPrerelease=$($rel.isPrerelease))"
+     ```
+   - **Linux:**
+     ```bash
+     cd /tmp/pos-rolling-fresh
+     sha256sum -c SHA256SUMS.txt
+     jq -r '.commit_sha' build-info.json
+     gh release view rolling -R Seriouself4/POS --json targetCommitish,isPrerelease
+     ```
+   - Confirme que `build-info.json` `commit_sha` coincida **exactamente** tanto con el commit esperado de `main` como con `targetCommitish` del release/tag `rolling` (y `isPrerelease: true`). `build-info.json` contiene `schema_version`, `repo`, `tag`, `branch`, `commit_sha`, `run_id`, `run_attempt`, `run_url`, `built_at_utc` y `assets` (`sha256`, `size_bytes`).
+   - **En caso de fallo:** Si falta `SHA256SUMS.txt`, falla algún checksum o no coincide el `commit_sha`, **no extraiga ni despliegue**; descarte la carpeta y reintente desde cero en una carpeta nueva.
+4. **Descompresión y copia:** Descomprima **`POS-Production-Kit.zip`** en **`C:\POS-Kit\`** en la PC Master y copie el mismo kit verificado (o la carpeta completa en USB) para Sucursal 2 y Sucursal 3.
+5. **Windows Defender SmartScreen:** Al ejecutar por primera vez cualquier `.bat`, `.exe` o el instalador NSIS de `POS Boutique`, si aparece **"Windows protegió su PC"**:
    - Haga clic en **"Más información"** (*More info*).
    - Haga clic en **"Ejecutar de todas formas"** (*Run anyway*).
-4. **Contenido de `POS-Production-Kit\`:**
+6. **Contenido de `POS-Production-Kit\`:**
    - `1-Capturar-Hardware-Tienda.bat` — Captura perfil de hardware y sucursal en cada una de las 3 PCs.
    - `2-Preparar-Migracion-3-Tiendas.bat` — Toma segura de los 3 `PDVDATA.FDB`, inspección (`inspect`), revisión CSV y aplicación (`apply`) a PostgreSQL + SQLite semilla.
    - `3-Instalar-Servidor-Master.bat` — Genera clave `age` (`C:\POS\keys\backup-age-key.txt`), registra el Servicio Windows `PosMasterServer` y programa respaldo diario cifrado a Google Drive.
    - `installer\` — Instalador NSIS `.exe` de **`POS Boutique`** (`pos-desktop`).
    - `master-server.exe`, `store-port-wizard.exe`, `fdb-migrator-win32\` (con `fbembed/` si CI lo incluyó), `scripts\` (`apps/master-server/scripts/`) y `cutover-runbook.md`.
 
-### English
-1. Download **`POS-Production-Kit.zip`** from CI `windows-artifacts` and extract it to **`C:\POS-Kit\`** (no manual `mkdir` or `%APPDATA%` copying required).
-2. On **Windows Defender SmartScreen** (*"Windows protected your PC"*), click **"More info"** -> **"Run anyway"** for `.bat` scripts, CLI tools, and the NSIS `.exe` installer.
+### Español — Política de Promoción, Versionado y Rollback de Producción
+1. **Conservar el juego exacto antes de probar en VM:** Guarde intactos los 4 archivos descargados y verificados (`POS-LocalTest.zip`, `POS-Production-Kit.zip`, `build-info.json`, `SHA256SUMS.txt`) **antes** de iniciar la verificación en la VM Windows.
+2. **Promoción a release permanente (solo tras autorización explícita separada):** Después de completar la verificación en VM y recibir autorización explícita independiente, cree un **release versionado permanente** (ej. `vX.Y.Z`) apuntando exactamente a ese `commit_sha` verificado usando **esos mismos bytes conservados** (aunque el prerelease `rolling` ya haya avanzado a un commit posterior).
+3. **Verificación posterior a la promoción:** Vuelva a descargar los archivos desde el release permanente `vX.Y.Z` en una carpeta nueva y confirme que todos los resúmenes SHA-256 coinciden exactamente con los archivos conservados y con `SHA256SUMS.txt`.
+4. **Registro por sucursal y retención para rollback:** Registre en una bitácora de despliegue la **etiqueta de versión (`vX.Y.Z`)**, el **`commit_sha`** y el **SHA-256 de `POS-Production-Kit.zip`** desplegados en **Master**, **Sucursal 2** y **Sucursal 3**. Conserve el kit verificado de la versión anterior para eventual rollback de binarios.
+5. **Compatibilidad de bases de datos:** **Nunca asuma compatibilidad de downgrade de base de datos entre versiones** (SQLite o PostgreSQL). Un rollback entre versiones requiere verificar migraciones de esquema o restaurar un respaldo consistente previo.
+
+### English — Download, Verification, Production Promotion & Rollback Policy
+1. **Authenticated download (fresh directory):** Use GitHub UI (**Releases** -> **`rolling`** prerelease, selecting **only** the 4 stable files—never `__pos_stage_*`, `__pos_prev__*`, or `__pos_prev_meta.json`) or:
+   ```powershell
+   gh release download rolling -R Seriouself4/POS -D <fresh-dir> -p POS-LocalTest.zip -p POS-Production-Kit.zip -p build-info.json -p SHA256SUMS.txt
+   ```
+2. **Verify before extracting:** Check every entry in `SHA256SUMS.txt` (LF-delimited `<sha256>  <filename>`, covering both ZIPs and `build-info.json`, published last as completion signal) with PowerShell `Get-FileHash` (Windows) or `sha256sum -c SHA256SUMS.txt` (Linux). Compare `build-info.json` `commit_sha` against **both** the intended commit SHA and `gh release view rolling -R Seriouself4/POS --json targetCommitish,isPrerelease`. Treat `rolling` strictly as a candidate build; on any mismatch or missing `SHA256SUMS.txt`, discard the folder and retry from scratch in a fresh directory.
+3. **Extract & SmartScreen:** Extract **`POS-Production-Kit.zip`** to **`C:\POS-Kit\`** (no manual `mkdir` or `%APPDATA%` copying required). On **Windows Defender SmartScreen** (*"Windows protected your PC"*), click **"More info"** -> **"Run anyway"** for `.bat` scripts, CLI tools, and the NSIS `.exe` installer.
+4. **Production promotion & versioning:**
+   - Retain the exact downloaded 4-file set **before** VM testing.
+   - After VM verification and **separate explicit authorization**, create a permanent versioned release (e.g., `vX.Y.Z`) at that exact verified `commit_sha` using those same retained bytes (even if `rolling` has advanced).
+   - Re-download from the permanent release into a fresh directory and confirm identical SHA-256 digests.
+   - Record deployed version tag, `commit_sha`, and kit SHA-256 per store (**Master**, **Sucursal 2**, **Sucursal 3**) and keep the prior version's kit retained for rollback.
+   - **Never assume database downgrade compatibility across versions.**
 
 ---
 
