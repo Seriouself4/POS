@@ -237,7 +237,7 @@ jobs:
             }
           }
           if (Test-Path "tools/production-setup") {
-            Get-ChildItem -Path "tools/production-setup" -Filter "*.ps1" -File -Exclude "test-*.ps1" | ForEach-Object {
+            Get-ChildItem -Path "tools/production-setup" -Filter "*.ps1" -File | Where-Object { $_.Name -notlike "test-*.ps1" } | ForEach-Object {
               Copy-Item -Force $_.FullName "$prodKit/tools/production-setup/"
             }
             Get-ChildItem -Path "tools/production-setup" -Filter "*.bat" -File | ForEach-Object {
