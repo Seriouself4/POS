@@ -90,6 +90,9 @@ jobs:
       - name: Run CI publisher unit tests
         run: python3 -m unittest discover -s tools/ci -p "test_*.py" -v
 
+      - name: Run production cutover contract tests
+        run: python3 -m unittest discover -s tools/production-setup -p "test_*.py" -v
+
       - name: Run Rust workspace tests
         env:
           DATABASE_URL: postgres://postgres@127.0.0.1:55432/postgres

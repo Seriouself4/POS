@@ -304,6 +304,7 @@ async fn inspect_and_apply_creates_stubs_loads_postgres_and_exports_three_sqlite
                 line_total_cents: Money::from_cents(3000),
                 used_wholesale: false,
             }],
+            returned_items: vec![],
             payments: vec![LegacyMixedPayment {
                 payment_method: "cash".to_string(),
                 amount_cents: Money::from_cents(3000),
@@ -336,6 +337,7 @@ async fn inspect_and_apply_creates_stubs_loads_postgres_and_exports_three_sqlite
             reason: "Fondo extra".to_string(),
             created_at: ts(2026, 12, 9, 9),
         }],
+        returned_abonos: vec![],
     };
 
     let store2 = StoreExtract {
@@ -363,6 +365,7 @@ async fn inspect_and_apply_creates_stubs_loads_postgres_and_exports_three_sqlite
         sales_tickets: vec![],
         cortes: vec![],
         cash_movements: vec![],
+        returned_abonos: vec![],
     };
 
     let store3 = StoreExtract {
@@ -400,6 +403,7 @@ async fn inspect_and_apply_creates_stubs_loads_postgres_and_exports_three_sqlite
                 line_total_cents: Money::from_cents(18000),
                 used_wholesale: false,
             }],
+            returned_items: vec![],
             payments: vec![LegacyMixedPayment {
                 payment_method: "card".to_string(),
                 amount_cents: Money::from_cents(18000),
@@ -410,6 +414,7 @@ async fn inspect_and_apply_creates_stubs_loads_postgres_and_exports_three_sqlite
         }],
         cortes: vec![],
         cash_movements: vec![],
+        returned_abonos: vec![],
     };
 
     let master_json = fixtures_dir.join("master.json");
@@ -712,6 +717,7 @@ fn inspect_and_apply_sqlite_only_exports_master_db_with_app_settings() {
                 line_total_cents: Money::from_cents(15000),
                 used_wholesale: false,
             }],
+            returned_items: vec![],
             payments: vec![LegacyMixedPayment {
                 payment_method: "cash".to_string(),
                 amount_cents: Money::from_cents(15000),
@@ -744,6 +750,7 @@ fn inspect_and_apply_sqlite_only_exports_master_db_with_app_settings() {
             reason: "Fondo".to_string(),
             created_at: now - Duration::days(3),
         }],
+        returned_abonos: vec![],
     };
 
     let master_json = fixtures_dir.join("master.json");
@@ -875,6 +882,7 @@ fn reviewed_variant_stock_and_price_decrease_survive_restart() {
         sales_tickets: vec![],
         cortes: vec![],
         cash_movements: vec![],
+        returned_abonos: vec![],
     };
     write_json_fixture(&fixture, &store);
     inspect_stores(&[("shop".into(), fixture.clone())],&plan).unwrap();
@@ -966,6 +974,7 @@ fn dinventario_null_zero_and_negative_persist_accurately() {
         sales_tickets: vec![],
         cortes: vec![],
         cash_movements: vec![],
+        returned_abonos: vec![],
     };
     write_json_fixture(&fixture, &store);
     inspect_stores(&[("shop".into(), fixture)], &plan).unwrap();
@@ -1031,6 +1040,7 @@ fn split_barcode_ticket_lookup_and_layaway_payoff_rules() {
             line_total_cents: Money::from_cents(price),
             used_wholesale: false,
         }],
+        returned_items: vec![],
         payments: vec![LegacyMixedPayment {
             payment_method: "cash".into(),
             amount_cents: Money::from_cents(price),
@@ -1052,6 +1062,7 @@ fn split_barcode_ticket_lookup_and_layaway_payoff_rules() {
         sales_tickets: vec![mk_ticket(1, "M-1", 30000)],
         cortes: vec![],
         cash_movements: vec![],
+        returned_abonos: vec![],
     };
     let store2 = StoreExtract {
         store_code: "store2".into(),
@@ -1065,6 +1076,7 @@ fn split_barcode_ticket_lookup_and_layaway_payoff_rules() {
         sales_tickets: vec![mk_ticket(2, "S-1", 32000)],
         cortes: vec![],
         cash_movements: vec![],
+        returned_abonos: vec![],
     };
 
     let m_json = fixtures.join("master.json");
@@ -1162,6 +1174,7 @@ fn windows_cleanup_archives_reviewed_conflicts_and_rejects_stale_review() {
             sales_tickets: vec![],
             cortes: vec![],
             cash_movements: vec![],
+            returned_abonos: vec![],
         };
         write_json_fixture(&fixture, &store);
         inputs.push((code.to_owned(), fixture));

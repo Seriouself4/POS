@@ -16,7 +16,7 @@ use fdb_migrator::layaway_reconcile::{
     LegacyAbono, LegacyCreditTicket, LegacyCreditTicketItem, LegacyLayawayAccount,
 };
 use fdb_migrator::reconcile_store::{
-    export_sqlite_from_pg, reconcile_store_extract, record_baseline,
+    export_reconciled_seed, export_sqlite_from_pg, reconcile_store_extract, record_baseline,
 };
 
 fn ts(y: i32, m: u32, d: u32, h: u32) -> DateTime<Utc> {
@@ -257,6 +257,7 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
                 line_total_cents: Money::from_cents(20000),
                 used_wholesale: false,
             }],
+            returned_items: vec![],
             payments: vec![LegacyMixedPayment {
                 payment_method: "cash".into(),
                 amount_cents: Money::from_cents(20000),
@@ -289,6 +290,7 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
             reason: "Abono Maria".into(),
             created_at: ts(2026, 12, 20, 11),
         }],
+        returned_abonos: vec![],
     };
 
     // Refuse master without allow_master.
@@ -342,6 +344,99 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
             .await
             .is_err()
     );
+    let mut missing_lines = extract.clone();
+    missing_lines.sales_tickets[0].items[0].line_total_cents = Money::from_cents(19999);
+    assert!(
+        reconcile_store_extract(&pg, &missing_lines, true, "short-lines", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("line variance")
+    );
+    let mut invalid_close = extract.clone();
+    invalid_close.cortes[0].opened_at = ts(2026, 12, 20, 20);
+    assert!(
+        reconcile_store_extract(&pg, &invalid_close, true, "backwards", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("inconsistent corte")
+    );
+    // (a) Balanced gap ticket with returned_items is rejected.
+    let mut returned_gap_ticket = extract.clone();
+    returned_gap_ticket.sales_tickets[0]
+        .returned_items
+        .push(LegacySalesTicketItem {
+            barcode: "EXIST-1".into(),
+            product_name: "Nombre Viejo Store2".into(),
+            quantity: 1,
+            unit_price_cents: Money::from_cents(20000),
+            discount_cents: Money::ZERO,
+            line_total_cents: Money::from_cents(20000),
+            used_wholesale: false,
+        });
+    assert!(
+        reconcile_store_extract(&pg, &returned_gap_ticket, true, "gap-returned-item", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("returned/refunded items")
+    );
+    // (c) Gap returned abono is rejected.
+    let mut gap_returned_abono = extract.clone();
+    gap_returned_abono.returned_abonos.push(LegacyAbono {
+        abono_id: 999,
+        amount_cents: Money::from_cents(5000),
+        paid_at: ts(2026, 12, 20, 12),
+        reference: Some("cash".into()),
+    });
+    assert!(
+        reconcile_store_extract(&pg, &gap_returned_abono, true, "gap-returned-abono", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("returned or refunded abono")
+    );
+    // (d) Negative or refund-type gap cash movement is rejected.
+    let mut neg_movement = extract.clone();
+    neg_movement.cash_movements.push(LegacyCashMovement {
+        legacy_movement_id: 21,
+        legacy_corte_id: Some(10),
+        movement_type: "out".into(),
+        amount_cents: Money::from_cents(-500),
+        reason: "Devolucion".into(),
+        created_at: ts(2026, 12, 20, 12),
+    });
+    assert!(
+        reconcile_store_extract(&pg, &neg_movement, true, "gap-neg-movement", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("non-positive amount or refund/unknown type")
+    );
+    let mut refund_type_movement = extract.clone();
+    refund_type_movement.cash_movements.push(LegacyCashMovement {
+        legacy_movement_id: 22,
+        legacy_corte_id: Some(10),
+        movement_type: "unknown:d".into(),
+        amount_cents: Money::from_cents(500),
+        reason: "Devolucion".into(),
+        created_at: ts(2026, 12, 20, 12),
+    });
+    assert!(
+        reconcile_store_extract(
+            &pg,
+            &refund_type_movement,
+            true,
+            "gap-refund-type-movement",
+            None
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("non-positive amount or refund/unknown type")
+    );
+
     // First real run.
     let run1 = reconcile_store_extract(&pg, &extract, false, "final", Some(&dry.approval))
         .await
@@ -406,12 +501,58 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
     assert_eq!(run2.archive_revision, 2);
 
     assert!(run2.resumed);
+    assert!(run2.resumed);
+    assert_eq!(run1.gap, run2.gap);
+    let mut altered_stock = extract.clone();
+    altered_stock.products[0].stock_qty = Some(400);
+    assert!(
+        reconcile_store_extract(&pg, &altered_stock, true, "final", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("inconsistent")
+    );
+    let mut missing_stock = extract.clone();
+    missing_stock.products.pop();
+    assert!(
+        reconcile_store_extract(&pg, &missing_stock, true, "short-stock", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("missing baseline stock")
+    );
     let mut changed = extract.clone();
     changed.sales_tickets[0].items[0].quantity += 1;
     assert!(
         reconcile_store_extract(&pg, &changed, true, "changed", None)
             .await
             .is_err()
+    );
+    // (b) Historical baseline ticket gaining a returned item is rejected.
+    let mut retroactive_return = extract.clone();
+    retroactive_return.sales_tickets[0]
+        .returned_items
+        .push(LegacySalesTicketItem {
+            barcode: "EXIST-1".into(),
+            product_name: "Nombre Viejo Store2".into(),
+            quantity: -1,
+            unit_price_cents: Money::from_cents(20000),
+            discount_cents: Money::ZERO,
+            line_total_cents: Money::from_cents(-20000),
+            used_wholesale: false,
+        });
+    assert!(
+        reconcile_store_extract(
+            &pg,
+            &retroactive_return,
+            true,
+            "retroactive-return",
+            None
+        )
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("removed or changed ticket")
     );
     let mut truncated = extract.clone();
     truncated.sales_tickets.clear();
@@ -437,6 +578,170 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
         serde_json::to_value(&repeated.gap).unwrap()["2026-12-20"]["cents"],
         20000
     );
+    // The other branch has no missing days. Its exact initial file is still
+    // subject to a final review and the seed is invalidated by later stock changes.
+    let store4_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO stores (id, code, name, role, api_token_hash, is_active, created_at, updated_at)
+        VALUES ($1,'store4','Verde','satellite','hash-store4',TRUE,$2,$2)")
+        .bind(store4_id).bind(now).execute(&pg).await.unwrap();
+    let mut zero = baseline.clone();
+    zero.store_code = "store4".into();
+    zero.products.clear();
+    zero.departments.clear();
+    zero.layaway_accounts.clear();
+    zero.cortes = extract.cortes.clone();
+    zero.cortes[0].cash_sales_cents = Money::ZERO;
+    zero.cortes[0].layaway_payments_cents = Money::ZERO;
+    zero.cortes[0].expected_cash_cents = zero.cortes[0].opening_cash_cents;
+    zero.cortes[0].counted_cash_cents = zero.cortes[0].opening_cash_cents;
+    let mut tx = pg.begin().await.unwrap();
+    record_baseline(&mut tx, store4_id, &zero, "zero")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO cortes (id,store_id,opened_at,closed_at,opening_cash_cents,
+        expected_cash_cents,counted_cash_cents,is_readonly_archive)
+        VALUES ($1,$2,$3,$4,10000,10000,10000,TRUE)",
+    )
+    .bind(Uuid::new_v5(&Uuid::NAMESPACE_DNS, b"corte:store4:10"))
+    .bind(store4_id)
+    .bind(zero.cortes[0].opened_at)
+    .bind(zero.cortes[0].closed_at)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(reconcile_store_extract(&pg, &zero, true, "final", None)
+        .await
+        .is_err());
+    let zero_preview = reconcile_store_extract(&pg, &zero, true, "zero", None)
+        .await
+        .unwrap();
+    let zero_apply =
+        reconcile_store_extract(&pg, &zero, false, "zero", Some(&zero_preview.approval))
+            .await
+            .unwrap();
+    assert_eq!(zero_apply.sales_tickets_inserted, 0);
+    assert!(!zero_apply.resumed);
+    let enrollment = TempDir::new().unwrap();
+    assert!(
+        export_reconciled_seed(&pg, &zero_preview, enrollment.path(), None)
+            .await
+            .is_err()
+    );
+    // An in-flight sale on Blanco allocates its sequence before the transaction
+    // commits. The exported ticket and sync cursor must both include that sale.
+    let mut writer = pg.begin().await.unwrap();
+    let master_ticket = Uuid::new_v4();
+    sqlx::query("INSERT INTO sales_tickets (id, store_id, ticket_number, subtotal_cents, total_cents, sold_at)
+        VALUES ($1,$2,'BLANCO-1',500,500,$3)")
+        .bind(master_ticket).bind(master_id).bind(now).execute(&mut *writer).await.unwrap();
+    let seq: i64 = sqlx::query_scalar(
+        "INSERT INTO sync_events
+        (event_id,origin_store_id,origin_role,event_type,payload_json,occurred_at)
+        VALUES ($1,$2,'master','SaleCompleted','{}',$3) RETURNING server_seq",
+    )
+    .bind(Uuid::new_v4())
+    .bind(master_id)
+    .bind(now)
+    .fetch_one(&mut *writer)
+    .await
+    .unwrap();
+    let publish = export_reconciled_seed(&pg, &zero_apply, enrollment.path(), None);
+    let commit_sale = async {
+        for _ in 0..100 {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE relation='sync_events'::regclass
+                    AND mode='ShareLock' AND NOT granted)",
+            )
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+            if waiting {
+                writer.commit().await.unwrap();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("seed failed to wait for in-flight sale");
+    };
+    let (published, ()) = tokio::join!(publish, commit_sale);
+    let seed = published.unwrap();
+    {
+        let db = Connection::open(&seed).unwrap();
+        let cursor: String = db
+            .query_row(
+                "SELECT value FROM sync_state WHERE key=?1",
+                [format!("last_pulled_seq:{store4_id}")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cursor, seq.to_string());
+        let total: i64 = db
+            .query_row(
+                "SELECT total_cents FROM sales_tickets WHERE id=?1",
+                [master_ticket.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total, 500);
+    }
+    let digest: String =
+        sqlx::query_scalar("SELECT seed_sha256 FROM legacy_cutover WHERE store_id=$1")
+            .bind(store4_id)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+    assert_eq!(
+        digest,
+        pos_core::crypto::sha256_hex(&std::fs::read(&seed).unwrap())
+    );
+    let retry = reconcile_store_extract(&pg, &zero, false, "zero", Some(&zero_preview.approval))
+        .await
+        .unwrap();
+    assert_eq!(
+        export_reconciled_seed(&pg, &retry, enrollment.path(), None)
+            .await
+            .unwrap(),
+        seed
+    );
+    std::fs::write(&seed, b"corrupt").unwrap();
+    assert!(export_reconciled_seed(&pg, &retry, enrollment.path(), None)
+        .await
+        .is_err());
+    let mut refreshed = zero.clone();
+    refreshed
+        .products
+        .push(prod_rec("store4", "EXIST-1", "Nombre", None, 20000, 2));
+    let fresh_preview = reconcile_store_extract(&pg, &refreshed, true, "fresh", None)
+        .await
+        .unwrap();
+    let fresh = reconcile_store_extract(
+        &pg,
+        &refreshed,
+        false,
+        "fresh",
+        Some(&fresh_preview.approval),
+    )
+    .await
+    .unwrap();
+    assert!(fresh.archive_revision > zero_apply.archive_revision);
+    let digest: Option<String> =
+        sqlx::query_scalar("SELECT seed_sha256 FROM legacy_cutover WHERE store_id=$1")
+            .bind(store4_id)
+            .fetch_one(&pg)
+            .await
+            .unwrap();
+    assert!(digest.is_none());
+    assert!(export_reconciled_seed(&pg, &retry, enrollment.path(), None)
+        .await
+        .is_err());
+    export_reconciled_seed(&pg, &fresh, enrollment.path(), None)
+        .await
+        .unwrap();
+    assert!(reconcile_store_extract(&pg, &zero, true, "zero", None)
+        .await
+        .is_err());
     sqlx::query("UPDATE legacy_cutover SET status='live' WHERE store_id=$1")
         .bind(store2_id)
         .execute(&pg)

@@ -2,9 +2,7 @@
 .SYNOPSIS
     Punto de entrada único en español para instalar y cortar las 3 tiendas POS.
 .DESCRIPTION
-    Envuelve los scripts existentes con detección de solo lectura, selección única de tienda,
-    instalación resumida por rol, transferencia USB guiada, revisión de las 3 tiendas en Blanco
-    y verificación de paquete de retorno.
+Inspección local, recuperación de Blanco y vinculación de sucursales.
     Compatible estrictamente con Windows PowerShell 5.1.
 #>
 [CmdletBinding()]
@@ -13,7 +11,6 @@ param(
     [string]$StoreCode = "",
     [string]$WorkDir = "C:\POS",
     [string]$KitRoot = "",
-    [string]$UsbRoot = "",
     [string]$OfflineInstallersDir = "",
     [string]$ProbeOverridesPath = "",
     [switch]$NonInteractive,
@@ -21,7 +18,10 @@ param(
     [switch]$ConfirmInstallDeps,
     [switch]$ConfirmNoPostFreezeSales,
     [switch]$ResetDbUrl,
-    [switch]$OwnerApprove
+[switch]$OwnerApprove,
+[switch]$IncludeBranch,
+[switch]$ElevatedSetup,
+[string]$DesktopSid
 )
 
 Set-StrictMode -Version Latest
@@ -36,10 +36,10 @@ if ($StatusJson) {
         AsJson  = $true
     }
     if (-not [string]::IsNullOrWhiteSpace($KitRoot)) { $statusParams.KitRoot = $KitRoot }
-    if (-not [string]::IsNullOrWhiteSpace($UsbRoot)) { $statusParams.UsbRoot = $UsbRoot }
     if (-not [string]::IsNullOrWhiteSpace($StoreCode)) { $statusParams.StoreCode = $StoreCode }
     if (-not [string]::IsNullOrWhiteSpace($OfflineInstallersDir)) { $statusParams.OfflineInstallersDir = $OfflineInstallersDir }
     if (-not [string]::IsNullOrWhiteSpace($ProbeOverridesPath)) { $statusParams.ProbeOverridesPath = $ProbeOverridesPath }
+    if (-not [string]::IsNullOrWhiteSpace($DesktopSid)) { $statusParams.DesktopSid = $DesktopSid }
     & $statusScript @statusParams
     exit $LASTEXITCODE
 }
@@ -54,10 +54,10 @@ function Invoke-ReadOnlyStatus {
         AsJson  = $true
     }
     if (-not [string]::IsNullOrWhiteSpace($KitRoot)) { $statusParams.KitRoot = $KitRoot }
-    if (-not [string]::IsNullOrWhiteSpace($UsbRoot)) { $statusParams.UsbRoot = $UsbRoot }
     if (-not [string]::IsNullOrWhiteSpace($EffectiveStoreCode)) { $statusParams.StoreCode = $EffectiveStoreCode }
     if (-not [string]::IsNullOrWhiteSpace($OfflineInstallersDir)) { $statusParams.OfflineInstallersDir = $OfflineInstallersDir }
     if (-not [string]::IsNullOrWhiteSpace($ProbeOverridesPath)) { $statusParams.ProbeOverridesPath = $ProbeOverridesPath }
+    if (-not [string]::IsNullOrWhiteSpace($DesktopSid)) { $statusParams.DesktopSid = $DesktopSid }
     $raw = (& $statusScript @statusParams) | Out-String
     return ($raw | ConvertFrom-Json)
 }
@@ -77,6 +77,17 @@ function Prompt-YesNo {
 }
 
 $launchArguments = $PSBoundParameters
+$resolvedStoreCode = ""
+$effectiveKitRoot = Resolve-ProductionKitRoot -ScriptDir $PSScriptRoot -ExplicitKitRoot $KitRoot
+
+function Install-DesktopForCurrentUser {
+    $bundle = Join-Path $effectiveKitRoot "installer"
+    $nsis = @(Get-ChildItem -LiteralPath $bundle -File -Filter "*.exe")
+    if ($nsis.Count -ne 1) { throw "Extraiga el kit aprobado con un solo instalador de escritorio." }
+    $setup = Start-Process -FilePath $nsis[0].FullName -Wait -PassThru
+    if ($setup.ExitCode -ne 0) { throw "No se pudo completar la instalación de escritorio. Vuelva a abrir Empezar POS." }
+}
+
 function Request-UacElevationIfNeeded {
     param([switch]$Required)
     if (-not $Required -or [Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { return }
@@ -92,8 +103,13 @@ function Request-UacElevationIfNeeded {
         throw "Se requieren privilegios de Administrador para continuar en modo no interactivo."
     }
     Write-Host "Solicitando elevación UAC de Administrador..." -ForegroundColor Yellow
-    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"' + $PSCommandPath + '"'), "-ElevatedSetup", "-DesktopSid", $sid)
+    if (-not $launchArguments.ContainsKey("StoreCode") -and -not $IncludeBranch -and -not [string]::IsNullOrWhiteSpace($resolvedStoreCode)) {
+        $argList += @("-StoreCode", $resolvedStoreCode)
+    }
     foreach ($kv in $launchArguments.GetEnumerator()) {
+        if ($kv.Key -in @("DesktopSid","ElevatedSetup")) { continue }
         if ($kv.Value -is [switch]) {
             if ($kv.Value.IsPresent) { $argList += "-$($kv.Key)" }
         } else {
@@ -102,134 +118,89 @@ function Request-UacElevationIfNeeded {
             $argList += "`"$escaped`""
         }
     }
-    $elevated = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait -PassThru
+    try {
+        $elevated = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait -PassThru
+    } catch {
+        Write-Host "[ERROR] Elevación UAC cancelada o rechazada. Vuelva a abrir Empezar POS y acepte el aviso de Administrador para continuar." -ForegroundColor Red
+        exit 5
+    }
+    if ($elevated.ExitCode -eq 42) {
+        Install-DesktopForCurrentUser
+        exit 0
+    }
     exit $elevated.ExitCode
 }
 
-function Find-CutoverContext {
-    param([string[]]$CandidateRoots)
-    foreach ($root in $CandidateRoots) {
-        if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root -PathType Container)) {
-            continue
-        }
-        $ctxPath = Join-Path $root "cutover-context.json"
-        if (Test-Path -LiteralPath $ctxPath -PathType Leaf) {
-            try {
-                $parsed = Get-Content -LiteralPath $ctxPath -Raw -Encoding UTF8 | ConvertFrom-Json
-                return [PSCustomObject][ordered]@{
-                    path = $ctxPath
-                    data = $parsed
-                }
-            } catch {}
-        }
+function Start-Enrollment {
+    param([string]$DesktopSid, [switch]$Blanco)
+    if ($NonInteractive -or $DryRun -or $ProbeOverridesPath) { return }
+    if ($WorkDir -ne "C:\POS") { throw "El enrolamiento de producción requiere C:\POS." }
+    $folder = Join-Path $WorkDir "state"
+    if ($Blanco) {
+        $folder = Join-Path $folder "Blanco"
+        New-Item -ItemType Directory -Force -Path $folder | Out-Null
     }
-    return $null
+    if ((Get-Item -LiteralPath $folder).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Ruta de enrolamiento insegura." }
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true,$false)
+    foreach ($sid in @("S-1-5-18","S-1-5-32-544",$DesktopSid)) {
+        $identity = New-Object Security.Principal.SecurityIdentifier($sid)
+        $rights = if ($sid -eq $DesktopSid) { "ReadAndExecute" } else { "FullControl" }
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($identity,$rights,"ContainerInherit,ObjectInherit","None","Allow")))
+    }
+    $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier("S-1-5-32-544")))
+    Set-Acl -LiteralPath $folder -AclObject $acl
+    if ($Blanco) {
+        $source = Join-Path $WorkDir "migration/sqlite/pos-master.db"
+        $seed = Join-Path $folder "seed.sqlite3"
+        $digest = Get-FileSha256Lower -Path $source
+        if (-not (Test-Path -LiteralPath $seed)) { [IO.File]::Copy($source,$seed,$false) }
+        if ((Get-FileSha256Lower -Path $seed) -ne $digest) { throw "La semilla local cambió. Conserve ambos archivos para soporte." }
+        [IO.File]::WriteAllText((Join-Path $folder "sha256.txt"), $digest, [Text.Encoding]::ASCII)
+        Write-Host "Gómez Palacio y Carranza pendientes de corte final."
+    } else {
+        $dns = (Read-Host "Nombre DNS de Blanco confirmado por el dueño (equipo.red.ts.net)").Trim()
+        if ($dns -notmatch '^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$') { throw "Verifique el nombre de Blanco en Tailscale." }
+        $originFile = Join-Path $folder "enrollment-origin.txt"
+        if ((Test-Path -LiteralPath $originFile) -and [IO.File]::ReadAllText($originFile) -ne "https://$dns") { throw "Servidor distinto. Solicite revisión del dueño." }
+        [IO.File]::WriteAllText($originFile,"https://$dns",[Text.Encoding]::ASCII)
+    }
+    if ($ElevatedSetup) { exit 42 }
+    Write-Host "Inicie el instalador de la carpeta installer como usuario de caja."
 }
-
-function Verify-PackageManifest {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$ManifestPath,
-        [Parameter(Mandatory = $true)]
-        [string]$ExpectedStoreCode,
-        [string]$ExpectedCommitSha = ""
-    )
-
-    if (-not (Test-Path -LiteralPath $ManifestPath -PathType Leaf)) {
-        return [PSCustomObject][ordered]@{ ok = $false; reason_es = "No existe el manifiesto: $ManifestPath"; data = $null; sha256 = "" }
-    }
-    try {
-        $manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    } catch {
-        return [PSCustomObject][ordered]@{ ok = $false; reason_es = "Manifiesto JSON ilegible: $ManifestPath"; data = $null; sha256 = "" }
-    }
-
-    $mStore = [string](Get-ObjectPropertyValue -Object $manifest -Name "store_code" -Default "")
-    if ($mStore.Trim().ToLowerInvariant() -ne $ExpectedStoreCode.Trim().ToLowerInvariant()) {
-        return [PSCustomObject][ordered]@{
-            ok        = $false
-            reason_es = "El paquete pertenece a '$mStore' pero esta PC es '$ExpectedStoreCode'."
-            data      = $manifest
-            sha256    = ""
-        }
-    }
-
-    $mCommit = [string](Get-ObjectPropertyValue -Object $manifest -Name "kit_commit_sha" -Default "")
-    if (-not [string]::IsNullOrWhiteSpace($ExpectedCommitSha) -and -not [string]::IsNullOrWhiteSpace($mCommit)) {
-        if ($mCommit -ine $ExpectedCommitSha) {
-            return [PSCustomObject][ordered]@{
-                ok        = $false
-                reason_es = "La versión del paquete ($mCommit) no coincide con la del kit ($ExpectedCommitSha)."
-                data      = $manifest
-                sha256    = ""
-            }
-        }
-    }
-
-    $pkgDir = Split-Path -Parent $ManifestPath
-    $filesProp = Get-ObjectPropertyValue -Object $manifest -Name "files" -Default $null
-    if ($null -ne $filesProp) {
-        if ($filesProp -is [System.Array]) {
-            foreach ($entry in $filesProp) {
-                $rel = [string](Get-ObjectPropertyValue -Object $entry -Name "path" -Default "")
-                $expectedHash = [string](Get-ObjectPropertyValue -Object $entry -Name "sha256" -Default "")
-                if ([string]::IsNullOrWhiteSpace($rel)) { continue }
-                $full = Join-Path $pkgDir $rel
-                if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
-                    return [PSCustomObject][ordered]@{ ok = $false; reason_es = "Falta el archivo '$rel' del paquete."; data = $manifest; sha256 = "" }
-                }
-                if (-not [string]::IsNullOrWhiteSpace($expectedHash)) {
-                    $actualHash = Get-FileSha256Lower -Path $full
-                    if ($actualHash -ine $expectedHash.Trim()) {
-                        return [PSCustomObject][ordered]@{ ok = $false; reason_es = "El hash SHA-256 de '$rel' no coincide."; data = $manifest; sha256 = "" }
-                    }
-                }
-            }
-        } else {
-            foreach ($prop in $filesProp.PSObject.Properties) {
-                $rel = [string]$prop.Name
-                $expectedHash = [string]$prop.Value
-                $full = Join-Path $pkgDir $rel
-                if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
-                    return [PSCustomObject][ordered]@{ ok = $false; reason_es = "Falta el archivo '$rel' del paquete."; data = $manifest; sha256 = "" }
-                }
-                if (-not [string]::IsNullOrWhiteSpace($expectedHash)) {
-                    $actualHash = Get-FileSha256Lower -Path $full
-                    if ($actualHash -ine $expectedHash.Trim()) {
-                        return [PSCustomObject][ordered]@{ ok = $false; reason_es = "El hash SHA-256 de '$rel' no coincide."; data = $manifest; sha256 = "" }
-                    }
-                }
-            }
-        }
-    }
-
-    return [PSCustomObject][ordered]@{
-        ok        = $true
-        reason_es = ""
-        data      = $manifest
-        sha256    = (Get-FileSha256Lower -Path $ManifestPath)
-    }
-}
-
-function Build-FileHashMap {
-    param([string]$Directory)
-    $map = [ordered]@{}
-    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) {
-        return $map
-    }
-    Get-ChildItem -LiteralPath $Directory -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ine "transfer-manifest.json" -and $_.Name -ine "return-package-manifest.json" } |
-        Sort-Object Name |
-        ForEach-Object {
-            $map[$_.Name] = Get-FileSha256Lower -Path $_.FullName
-        }
-    return $map
-}
-
-$effectiveKitRoot = Resolve-ProductionKitRoot -ScriptDir $PSScriptRoot -ExplicitKitRoot $KitRoot
 $state = Read-CutoverState -WorkDir $WorkDir
 $kitInfo = Get-KitIdentity -KitRoot $effectiveKitRoot
 
+
+if ($IncludeBranch) {
+    Request-UacElevationIfNeeded -Required
+    if ($DryRun) { exit 0 }
+    if ($state.apply_state -ne "completed" -or $state.journal.service -ne "verified") {
+        throw "Primero termine la importación y el servicio de Blanco."
+    }
+    $code = (Read-Host "Sucursal (store2 = Gómez Palacio, store3 = Carranza)").Trim()
+    if ($code -notin @("store2","store3")) { throw "Seleccione store2 o store3." }
+    Add-PosCutoverToolPaths -WorkDir $WorkDir
+    $hostName = ((& tailscale.exe status --json | ConvertFrom-Json).Self.DNSName).TrimEnd(".")
+    if ($hostName -notmatch '^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$') { throw "Verifique el nombre HTTPS privado de Blanco." }
+    & tailscale.exe serve --bg --https=443 http://127.0.0.1:8091
+    if ($LASTEXITCODE) { throw "Active HTTPS privado en Tailscale y compruebe el puerto 443." }
+    Write-Host "Confirme este nombre en la PC de la sucursal: $hostName"
+    & (Join-Path $PSScriptRoot "reconcile-staggered-store.ps1") -WorkDir $WorkDir -StoreCode $code -ServerUrl $state.master_url
+    $sessionId = (Read-Host "Confirme la tienda y copie el identificador mostrado por la caja").Trim()
+    if ($sessionId -notmatch '^[a-f0-9]{64}$') { throw "Sesión inválida." }
+    $seed = Join-Path $WorkDir "enrollment/$code/pos-$code.db"
+    $credentials = Join-Path $WorkDir "migration/sqlite/store-credentials-$code.json"
+    $priorDb = $env:DATABASE_URL
+    try {
+        $env:DATABASE_URL = Read-ProtectedMasterDbUrl -SecretFile (Join-Path $WorkDir "keys/master-db.dpapi")
+        & (Join-Path $effectiveKitRoot "master-server.exe") --issue-pairing $code $sessionId $seed $credentials
+        if ($LASTEXITCODE) { throw "Compruebe el corte final y la sesión de la sucursal." }
+    } finally {
+        [Environment]::SetEnvironmentVariable("DATABASE_URL", $priorDb, "Process")
+    }
+    exit 0
+}
 # 1. Selección única de tienda
 $resolvedStoreCode = ""
 if (-not [string]::IsNullOrWhiteSpace($StoreCode)) {
@@ -241,16 +212,23 @@ if (-not [string]::IsNullOrWhiteSpace($StoreCode)) {
         Write-Host "[ERROR] Debe indicar -StoreCode (master, store2 o store3) en modo no interactivo." -ForegroundColor Red
         exit 2
     }
-    Write-Host "=== Empezar POS ===" -ForegroundColor Cyan
-    Write-Host "Seleccione la tienda física de esta computadora (solo se pregunta una vez):"
-    Write-Host "  1) Blanco"
+Write-Host "=== Empezar POS ===" -ForegroundColor Cyan
+Write-Host "Seleccione la operación para esta PC:"
+Write-Host "  1) Configurar Blanco"
     Write-Host "  2) Gómez Palacio"
     Write-Host "  3) Carranza"
-    $choice = Read-Host "Opción (1-3)"
+Write-Host "  4) Incorporar sucursal desde Blanco"
+$choice = Read-Host "Opción (1-4)"
     switch ($choice.Trim()) {
         "1" { $resolvedStoreCode = "master" }
         "2" { $resolvedStoreCode = "store2" }
         "3" { $resolvedStoreCode = "store3" }
+"4" {
+    $IncludeBranch = $true
+    $launchArguments["IncludeBranch"] = [switch]$true
+    & $PSCommandPath -IncludeBranch -WorkDir $WorkDir -KitRoot $effectiveKitRoot -DryRun:$DryRun
+    exit $LASTEXITCODE
+}
         default {
             Write-Host "[ERROR] Opción inválida. Vuelva a ejecutar Empezar POS." -ForegroundColor Red
             exit 2
@@ -262,12 +240,16 @@ $storeInfo = Get-StoreInfo -StoreCode $resolvedStoreCode
 if ($state.apply_state -ne "idle" -and $state.store_code -and $state.store_code -ne $storeInfo.code) {
     throw "La tienda seleccionada no coincide con el corte registrado."
 }
-if ($storeInfo.role -eq "master" -and -not $DryRun -and -not $ProbeOverridesPath) {
+if (-not $DryRun -and -not $ProbeOverridesPath) {
     Request-UacElevationIfNeeded -Required
+}
+if (-not $DryRun -and -not $ProbeOverridesPath -and -not $NonInteractive -and -not $DesktopSid) {
+    $DesktopSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 }
 
 # 2. Diagnóstico de solo lectura
 $status = Invoke-ReadOnlyStatus -EffectiveStoreCode $storeInfo.code
+if ($ProbeOverridesPath -and -not $DryRun) { throw "Diagnóstico simulado. Use -DryRun." }
 
 Write-Host ""
 Write-Host ("=== Empezar POS — {0} ({1}) ===" -f $storeInfo.name, $storeInfo.role) -ForegroundColor Cyan
@@ -317,11 +299,13 @@ if ($null -ne $status.blocker) {
         }
         Request-UacElevationIfNeeded -Required
         $offlineMatches = @(Get-OfflineInstallers -KitRoot $effectiveKitRoot -OfflineInstallersDir $OfflineInstallersDir -MissingTools $missing)
+        $secretFileForInstall = Join-Path (Join-Path $WorkDir "keys") "master-db.dpapi"
         foreach ($entry in $toInstall) {
             $match = $offlineMatches | Where-Object { $_.tool -eq $entry.tool -and $_.found } | Select-Object -First 1
             if ($null -ne $match) {
-                Write-Host ("Instalador offline encontrado para {0}: {1}" -f $entry.tool, $match.path) -ForegroundColor Cyan
-                Write-RedactedLog -WorkDir $WorkDir -Message "Instalador offline disponible para $($entry.tool): $($match.path)" | Out-Null
+                Write-Host ("Instalando {0} desde instalador offline: {1}" -f $entry.label_es, $match.path) -ForegroundColor Cyan
+                Write-RedactedLog -WorkDir $WorkDir -Message "Instalando $($entry.tool) desde instalador offline: $($match.path)" | Out-Null
+                Install-PosOfflineTool -Tool $entry.tool -InstallerPath $match.path -WorkDir $WorkDir -SecretFile $secretFileForInstall | Out-Null
             } elseif (Get-Command winget.exe -ErrorAction SilentlyContinue) {
                 Write-Host ("Instalando {0} con winget ({1})..." -f $entry.label_es, $entry.winget_id) -ForegroundColor Cyan
                 & winget.exe install --id $entry.winget_id --exact --accept-package-agreements --accept-source-agreements
@@ -330,13 +314,26 @@ if ($null -ne $status.blocker) {
                 }
             }
         }
+        Add-PosCutoverToolPaths -WorkDir $WorkDir
         $status = Invoke-ReadOnlyStatus -EffectiveStoreCode $storeInfo.code
+        $remainingMissing = @()
+        if ($null -ne $status.blocker) {
+            $remainingMissing = @(Get-ObjectPropertyValue -Object $status.blocker.details -Name "missing_tools" -Default @())
+        }
+        if ($remainingMissing.Count -gt 0) {
+            throw ("Herramientas aún faltantes tras la instalación: {0}. Revise los instaladores e intente nuevamente." -f ($remainingMissing -join ", "))
+        }
     }
+    if ($null -ne $status.blocker) { throw $status.blocker.message_es }
 }
-
 $setupMasterScript = Join-Path $PSScriptRoot "setup-master-production.ps1"
-$secretFile = Join-Path $WorkDir "keys/master-db.dpapi"
-$masterParams = @{ WorkDir = $WorkDir; DatabaseUrlSecretFile = $secretFile }
+$secretFile = Join-Path (Join-Path $WorkDir "keys") "master-db.dpapi"
+$masterParams = @{
+    WorkDir               = $WorkDir
+    DatabaseUrlSecretFile = $secretFile
+    ResetDbUrl            = $ResetDbUrl
+    NonInteractive        = $NonInteractive
+}
 
 function Complete-MasterSetup {
     param([string]$WorkDir)
@@ -346,16 +343,24 @@ function Complete-MasterSetup {
     }
     $current = Read-CutoverState -WorkDir $WorkDir
     $health = Invoke-ReadOnlyStatus -EffectiveStoreCode "master"
-    if ($health.checks.master_service.status -ne "ok") {
+    $healthChecks = Get-ObjectPropertyValue -Object $health -Name "checks" -Default $null
+    $masterSvcCheck = Get-ObjectPropertyValue -Object $healthChecks -Name "master_service" -Default $null
+    $masterSvcStatus = [string](Get-ObjectPropertyValue -Object $masterSvcCheck -Name "status" -Default "")
+    if ($masterSvcStatus -ne "ok") {
         throw "Revise el servicio PosMasterServer y su estado de salud. Se conservó la importación."
     }
-    if ($health.backup_health.status -eq "ok") { $current.journal.backup = "verified" }
-    if ($health.existing_installation.desktop_live_db) { $current.journal.enrollment = "existing" }
+    $backupHealthObj = Get-ObjectPropertyValue -Object $health -Name "backup_health" -Default $null
+    $backupHealthStatus = [string](Get-ObjectPropertyValue -Object $backupHealthObj -Name "status" -Default "")
+    if ($backupHealthStatus -eq "ok") { $current.journal.backup = "verified" }
+    $existingInstallObj = Get-ObjectPropertyValue -Object $health -Name "existing_installation" -Default $null
+    $hasDesktopLiveDb = [bool](Get-ObjectPropertyValue -Object $existingInstallObj -Name "desktop_live_db" -Default $false)
+    if ($hasDesktopLiveDb) { $current.journal.enrollment = "existing" }
     $current.journal.service = "verified"
     $current.stage = if ($current.journal.enrollment -eq "existing") { "verify_existing_enrollment" } else { "enrollment_pending" }
     $current.last_verified_at = Get-CutoverUtcNowIso
     $current.last_verified_summary = "Servidor de Blanco verificado. Compruebe el enrolamiento local."
     Write-CutoverState -WorkDir $WorkDir -State $current | Out-Null
+    if ($current.journal.enrollment -ne "existing") { Start-Enrollment -DesktopSid $DesktopSid -Blanco }
 }
 
 if ($null -ne $status.import_evidence) {
@@ -387,7 +392,24 @@ if ($null -ne $status.import_evidence) {
 
 if ($state.apply_state -in @("started","interrupted")) { exit 3 }
 if ($storeInfo.role -eq "master" -and $state.apply_state -eq "completed") {
-    Write-Host "Importación completada. Verifique el servicio, el respaldo y el enrolamiento de Blanco."
+    $existingInstall = Get-ObjectPropertyValue -Object $status -Name "existing_installation" -Default $null
+    $desktopLiveDb = [bool](Get-ObjectPropertyValue -Object $existingInstall -Name "desktop_live_db" -Default $false)
+    if ($state.journal.service -ne "verified") {
+        if (-not $DryRun -and -not $ProbeOverridesPath) {
+            $migrationWriter = Enter-CutoverWriter -WorkDir $WorkDir
+            try {
+                Complete-MasterSetup -WorkDir $WorkDir
+            } finally {
+                $migrationWriter.Dispose()
+            }
+        }
+    } elseif (-not $desktopLiveDb) {
+        if (-not $DryRun -and -not $ProbeOverridesPath) {
+            $migrator = Join-Path (Join-Path $effectiveKitRoot "fdb-migrator-win32") "fdb-migrator.exe"
+            Get-ImportEvidence -WorkDir $WorkDir -State $state -Migrator $migrator | Out-Null
+            Start-Enrollment -DesktopSid $DesktopSid -Blanco
+        }
+    }
     exit 0
 }
 $state.store_code = $storeInfo.code
@@ -401,199 +423,11 @@ if (-not $DryRun) {
     Write-CutoverState -WorkDir $WorkDir -State $state | Out-Null
 }
 
-# 4. Contexto de Blanco en sucursales (master_url + identidad del kit)
-$searchRoots = @()
-if (-not [string]::IsNullOrWhiteSpace($UsbRoot)) { $searchRoots += $UsbRoot }
-if ($null -ne $status.transfer_summary.removable_drives) {
-    foreach ($rd in $status.transfer_summary.removable_drives) {
-        if (-not [string]::IsNullOrWhiteSpace([string]$rd) -and ($searchRoots -notcontains [string]$rd)) {
-            $searchRoots += [string]$rd
-        }
-    }
-}
-if ($searchRoots -notcontains $effectiveKitRoot) { $searchRoots += $effectiveKitRoot }
-
 if ($storeInfo.role -eq "satellite") {
-    $ctx = Find-CutoverContext -CandidateRoots $searchRoots
-    if ($null -ne $ctx) {
-        $ctxMasterUrl = [string](Get-ObjectPropertyValue -Object $ctx.data -Name "master_url" -Default "")
-        $ctxCommit = [string](Get-ObjectPropertyValue -Object $ctx.data -Name "kit_commit_sha" -Default "")
-        $ctxTag = [string](Get-ObjectPropertyValue -Object $ctx.data -Name "kit_tag" -Default "")
-        $ctxSha = [string](Get-ObjectPropertyValue -Object $ctx.data -Name "kit_sha256" -Default "")
-        if (-not [string]::IsNullOrWhiteSpace($ctxMasterUrl)) { $state.master_url = $ctxMasterUrl }
-        if (-not [string]::IsNullOrWhiteSpace($ctxCommit)) { $state.kit_commit_sha = $ctxCommit }
-        if (-not [string]::IsNullOrWhiteSpace($ctxTag)) { $state.kit_tag = $ctxTag }
-        if (-not [string]::IsNullOrWhiteSpace($ctxSha)) { $state.kit_sha256 = $ctxSha }
-        if (-not $DryRun) {
-            Write-CutoverState -WorkDir $WorkDir -State $state | Out-Null
-        }
-        Write-Host ("Contexto heredado de Blanco: {0} (URL: {1})" -f $ctx.path, $state.master_url) -ForegroundColor Gray
-    }
+    Write-Host "Pendiente de corte final. Confirme su sucursal y solicite el código a Blanco."
+if (-not $DryRun) { Start-Enrollment -DesktopSid $DesktopSid }
+exit 0
 }
-
-# 5. Flujo de paquete de retorno (si existe para esta tienda)
-$returnPkg = $status.transfer_summary.matching_return_package
-if ($null -ne $returnPkg) {
-    $manifestPath = [string]$returnPkg.manifest_path
-    $verify = Verify-PackageManifest -ManifestPath $manifestPath -ExpectedStoreCode $storeInfo.code -ExpectedCommitSha ([string]$kitInfo.kit_commit_sha)
-    if (-not $verify.ok) {
-        Write-Host ("[ERROR] Paquete de retorno rechazado: {0}" -f $verify.reason_es) -ForegroundColor Red
-        exit 4
-    }
-
-    $pkgDir = Split-Path -Parent $manifestPath
-    $pendingPath = Join-Path (Join-Path $WorkDir "state") "pending-package.json"
-    $pendingPayload = [ordered]@{
-        schema_version  = 1
-        store_code      = $storeInfo.code
-        store_name      = $storeInfo.name
-        store_role      = $storeInfo.role
-        package_dir     = $pkgDir
-        manifest_path   = $manifestPath
-        manifest_sha256 = $verify.sha256
-        kit_commit_sha  = [string]$kitInfo.kit_commit_sha
-        kit_tag         = [string]$kitInfo.kit_tag
-        master_url      = [string]$state.master_url
-        verified_at     = (Get-CutoverUtcNowIso)
-    }
-
-    if ($DryRun) {
-        Write-Host "[DryRun] Paquete de retorno verificado. Se escribiría '$pendingPath'." -ForegroundColor Cyan
-    } else {
-        Write-AtomicUtf8File -Path $pendingPath -Content ($pendingPayload | ConvertTo-Json -Depth 6) -Context "pending-package.json"
-        $excludedExes = @("store-port-wizard.exe", "master-server.exe", "fdb-migrator.exe")
-        $installer = Get-ChildItem -LiteralPath $pkgDir -Filter "*.exe" -File -ErrorAction SilentlyContinue |
-            Where-Object { $excludedExes -notcontains $_.Name.ToLowerInvariant() } |
-            Select-Object -First 1
-        if ($null -ne $installer -and -not $NonInteractive) {
-            Write-Host ("Iniciando instalador verificado: {0}" -f $installer.Name) -ForegroundColor Cyan
-            Start-Process -FilePath $installer.FullName -Wait | Out-Null
-        }
-    }
-
-    $backupOk = ($null -ne $status.backup_health -and $status.backup_health.status -eq "ok")
-    $allThreeVerified = [bool]$status.transfer_summary.all_three_transfers_found
-    $custodyConfirmed = [bool]$state.offline_key_custody_confirmed
-    $enrolledOk = ($verify.ok -and ([string]$state.last_verified_summary -ne ""))
-
-    if ($enrolledOk -and $allThreeVerified -and $backupOk -and $custodyConfirmed) {
-        Write-Host ""
-        Write-Host "Listo para abrir" -ForegroundColor Green
-        Write-Host ("Tienda: {0}. El dueño decide cuándo iniciar ventas." -f $storeInfo.name) -ForegroundColor Green
-    } else {
-        Write-Host ""
-        Write-Host "Paquete de retorno verificado, pendiente completar validaciones finales antes de abrir:" -ForegroundColor Yellow
-        if (-not $enrolledOk) { Write-Host "  - Falta verificar enrolamiento e inicio en pos-desktop." }
-        if (-not $allThreeVerified) { Write-Host "  - Falta verificar las 3 tiendas (Blanco, Gómez Palacio, Carranza)." }
-        if (-not $backupOk) { Write-Host "  - Falta verificar el respaldo cifrado." }
-        if (-not $custodyConfirmed) { Write-Host "  - Falta confirmar custodia offline de la llave age." }
-    }
-    exit 0
-}
-
-# 6. Flujo de sucursal (pre-cierre / cierre)
-if ($storeInfo.role -eq "satellite") {
-    $targetUsb = ""
-    if (-not [string]::IsNullOrWhiteSpace($UsbRoot)) {
-        $targetUsb = $UsbRoot
-    } elseif ($null -ne $status.transfer_summary.removable_drives -and @($status.transfer_summary.removable_drives).Count -gt 0) {
-        $targetUsb = [string]@($status.transfer_summary.removable_drives)[0]
-    }
-    if ([string]::IsNullOrWhiteSpace($targetUsb)) {
-        Write-Host "[AVISO] Conecte la USB de transferencia o pase -UsbRoot para preparar el paquete de $($storeInfo.name)." -ForegroundColor Yellow
-        exit 0
-    }
-
-    $captureScript = Join-Path $PSScriptRoot "capture-store-hardware.ps1"
-    $transferDir = Join-Path (Join-Path $targetUsb "transfer") $storeInfo.code
-    $manifestPath = Join-Path $transferDir "transfer-manifest.json"
-
-    if ($DryRun) {
-        Write-Host ("[DryRun] Se ejecutaría '{0}' para {1} ({2}) y se escribiría '{3}'." -f $captureScript, $storeInfo.name, $storeInfo.code, $manifestPath) -ForegroundColor Cyan
-        Write-Host ("Lleva esta USB a Blanco — {0} ({1}) [EN ESPERA]" -f $storeInfo.name, $targetUsb) -ForegroundColor Green
-        exit 0
-    }
-
-    $captureParams = @{
-        WorkDir   = $WorkDir
-        StoreCode = $storeInfo.code
-        StoreName = $storeInfo.name
-        StoreRole = $storeInfo.role
-    }
-    if (-not [string]::IsNullOrWhiteSpace([string]$state.master_url)) {
-        $captureParams.MasterUrl = [string]$state.master_url
-    }
-    if ($NonInteractive) {
-        $captureParams.NonInteractive = $true
-    }
-    & $captureScript @captureParams
-
-    New-Item -ItemType Directory -Force -Path $transferDir | Out-Null
-    $profileSrc = Join-Path (Join-Path (Join-Path $WorkDir "profiles") $storeInfo.code) "store-profile.json"
-    if (Test-Path -LiteralPath $profileSrc -PathType Leaf) {
-        Copy-Item -LiteralPath $profileSrc -Destination (Join-Path $transferDir "store-profile.json") -Force
-    }
-    $closingSrc = Join-Path (Join-Path (Join-Path $WorkDir "exports") $storeInfo.code) "PDVDATA.FDB"
-    if (Test-Path -LiteralPath $closingSrc -PathType Leaf) {
-        Copy-Item -LiteralPath $closingSrc -Destination (Join-Path $transferDir "PDVDATA.FDB") -Force
-    }
-
-    $fileMap = Build-FileHashMap -Directory $transferDir
-    $manifest = [ordered]@{
-        schema_version = 1
-        store_code     = $storeInfo.code
-        store_name     = $storeInfo.name
-        store_role     = $storeInfo.role
-        kit_commit_sha = [string]$state.kit_commit_sha
-        kit_tag        = [string]$state.kit_tag
-        master_url     = [string]$state.master_url
-        captured_at    = (Get-CutoverUtcNowIso)
-        files          = $fileMap
-    }
-    Write-AtomicUtf8File -Path $manifestPath -Content ($manifest | ConvertTo-Json -Depth 6) -Context "transfer-manifest.json"
-    $state.stage = "waiting_for_return"
-    $state.last_verified_at = (Get-CutoverUtcNowIso)
-    $state.last_verified_summary = "Paquete de transferencia preparado en $targetUsb"
-    Write-CutoverState -WorkDir $WorkDir -State $state | Out-Null
-
-    Write-Host ""
-    Write-Host "Lleva esta USB a Blanco" -ForegroundColor Green
-    Write-Host ("  Tienda : {0}" -f $storeInfo.name)
-    Write-Host ("  USB    : {0}" -f $targetUsb)
-    Write-Host "  Estado : Esperando paquete de retorno desde Blanco"
-    exit 0
-}
-
-# 7. Flujo de Blanco (master)
-Write-Host ""
-Write-Host "Resumen de las 3 tiendas:" -ForegroundColor Cyan
-$verifiedTransfers = [ordered]@{}
-$missingTransfers = @()
-foreach ($st in (Get-AllStores)) {
-    $pkg = $status.transfer_summary.transfer_packages.($st.code)
-    if ($null -eq $pkg) {
-        $missingTransfers += $st.name
-        Write-Host ("  - {0,-15} | FALTANTE" -f $st.name) -ForegroundColor Yellow
-        $verifiedTransfers[$st.code] = $null
-    } else {
-        $v = Verify-PackageManifest -ManifestPath ([string]$pkg.manifest_path) -ExpectedStoreCode $st.code -ExpectedCommitSha ([string]$kitInfo.kit_commit_sha)
-        if ($v.ok) {
-            Write-Host ("  - {0,-15} | OK | capturado: {1} | sha256: {2}" -f $st.name, $pkg.captured_at, $v.sha256.Substring(0, 12)) -ForegroundColor Green
-            $verifiedTransfers[$st.code] = $v
-        } else {
-            $missingTransfers += $st.name
-            Write-Host ("  - {0,-15} | INVÁLIDO: {1}" -f $st.name, $v.reason_es) -ForegroundColor Red
-            $verifiedTransfers[$st.code] = $null
-        }
-    }
-}
-
-if ($missingTransfers.Count -gt 0) {
-    Write-Host ""
-    Write-Host ("Esperando paquetes válidos para: {0}" -f ($missingTransfers -join ", ")) -ForegroundColor Yellow
-    exit 0
-}
-
 $prepScript = Join-Path $PSScriptRoot "prepare-production-migration.ps1"
 if ($DryRun) {
     Write-Host ""
@@ -603,34 +437,8 @@ if ($DryRun) {
 
 Request-UacElevationIfNeeded -Required
 $prepParams = @{ WorkDir = $WorkDir; KitRoot = $effectiveKitRoot }
-$prepCmd = Get-Command $prepScript -ErrorAction SilentlyContinue
-if ($null -ne $prepCmd -and $prepCmd.Parameters.ContainsKey("Mode")) {
-    $prepParams.Mode = "Inspect"
-}
-Write-Host ""
-Write-Host "Inspeccionando datos de las 3 tiendas (sin escribir en PostgreSQL)..." -ForegroundColor Cyan
-& $prepScript @prepParams
-$inspection = Read-CutoverState -WorkDir $WorkDir
-if ($inspection.stage -ne "plan_approved" -or $inspection.revision -eq $state.revision -or -not $inspection.approval_manifest_sha256) {
-    Write-Host "Se requiere un plan aprobado para continuar." -ForegroundColor Yellow
-    exit 0
-}
-
-$noPostFreeze = $ConfirmNoPostFreezeSales.IsPresent -or (Prompt-YesNo -PromptText "¿Confirma que no hubo ventas posteriores al congelamiento en ninguna de las 3 tiendas?" -DefaultYes $false)
-if (-not $noPostFreeze) {
-    Write-Host "Corte detenido hasta confirmar ausencia de ventas posteriores al cierre." -ForegroundColor Yellow
-    exit 0
-}
-
-$approved = $OwnerApprove.IsPresent -or (Prompt-YesNo -PromptText "¿Aprueba el dueño aplicar la migración y configurar Blanco?" -DefaultYes $false)
-if (-not $approved) {
-    Write-Host "Aprobación rechazada. No se realizaron cambios en PostgreSQL." -ForegroundColor Yellow
-    exit 0
-}
-
-Request-UacElevationIfNeeded -Required
-
-& $prepScript -Mode Apply -WorkDir $WorkDir -KitRoot $effectiveKitRoot -ResetDbUrl:$ResetDbUrl
+& $prepScript @prepParams -Mode Interactive -ResetDbUrl:$ResetDbUrl -NonInteractive:$NonInteractive -ConfirmNoPostFreezeSales:$ConfirmNoPostFreezeSales
+if ((Read-CutoverState -WorkDir $WorkDir).apply_state -ne "completed") { exit 0 }
 $migrationWriter = Enter-CutoverWriter -WorkDir $WorkDir
 try {
     $current = Read-CutoverState -WorkDir $WorkDir

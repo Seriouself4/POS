@@ -581,3 +581,35 @@ pub async fn update_supervisor_pin(
     super::setup::require_complete(&state)?;
     update_supervisor_pin_headless(&state, confirm_pin, new_pin, supervisor_name)
 }
+
+#[tauri::command]
+pub async fn local_printers(state: tauri::State<'_, AppState>, cashier_nonce: String) -> Result<Vec<String>, String> {
+    let _guard = crate::cashier::authorize(&state, &cashier_nonce, "printer").await?;
+    super::setup::require_complete(&state)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+            .creation_flags(0x08000000)
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Printer -ErrorAction Stop | Select-Object -ExpandProperty Name"])
+            .output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            return Err("No se pudieron consultar las impresoras locales.".into());
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::trim).filter(|v|!v.is_empty()).map(str::to_owned).collect())
+    }
+    #[cfg(not(windows))]
+    Ok(Vec::new())
+}
+
+#[tauri::command]
+pub async fn test_receipt_printer(state: tauri::State<'_, AppState>, cashier_nonce: String) -> Result<(), String> {
+    let _guard = crate::cashier::authorize(&state, &cashier_nonce, "printer").await?;
+    super::setup::require_complete(&state)?;
+    let cfg = load_printer_config(&*state.conn()?)?;
+    if cfg.use_mock || (!cfg!(windows) && cfg.serial_port.is_none()) {
+        return Err("Guarda una impresora física para realizar la prueba.".into());
+    }
+    crate::hardware::dispatch_bytes(&cfg, &state.mock_printer, b"\x1b@POS - Prueba de ticket\n\n\n\n")
+}

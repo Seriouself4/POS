@@ -8,12 +8,62 @@ param(
     [string]$StoreCode,
     [string]$FdbPath,
     [string]$ServerUrl,
-    [string]$MigratorPath
+    [string]$MigratorPath,
+    [switch]$NonInteractive,
+    [switch]$ResetDbUrl,
+    [switch]$ElevatedRelaunch
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
-try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$launchArguments = $PSBoundParameters
+
+$commonPath = Join-Path $PSScriptRoot "cutover-common.ps1"
+$secretStorePath = Join-Path $PSScriptRoot "secret-store.ps1"
+if (-not (Test-Path -LiteralPath $commonPath -PathType Leaf)) {
+    throw "No se encontró el módulo requerido: '$commonPath'"
+}
+if (-not (Test-Path -LiteralPath $secretStorePath -PathType Leaf)) {
+    throw "No se encontró el módulo requerido: '$secretStorePath'"
+}
+. $commonPath
+. $secretStorePath
+
+function Request-ReconcileElevationIfNeeded {
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+        return
+    }
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        return
+    }
+    if ($NonInteractive) {
+        throw "Se requieren privilegios de Administrador para reconciliar una sucursal en modo no interactivo."
+    }
+    if ($ElevatedRelaunch) {
+        throw "No se obtuvieron privilegios de Administrador tras la elevación. Ejecute PowerShell como Administrador e intente de nuevo."
+    }
+    Write-Host "Solicitando elevación UAC de Administrador..." -ForegroundColor Yellow
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"' + $PSCommandPath + '"'), "-ElevatedRelaunch")
+    foreach ($kv in $launchArguments.GetEnumerator()) {
+        if ($kv.Key -ieq "ElevatedRelaunch") { continue }
+        if ($kv.Value -is [switch]) {
+            if ($kv.Value.IsPresent) { $argList += "-$($kv.Key)" }
+        } else {
+            $escaped = ($kv.Value.ToString()).Replace('"', '\"')
+            $argList += "-$($kv.Key)"
+            $argList += "`"$escaped`""
+        }
+    }
+    try {
+        $elevated = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait -PassThru
+    } catch {
+        Write-Host "Elevación UAC cancelada o rechazada. Haga clic derecho en el lanzador y seleccione 'Ejecutar como administrador'." -ForegroundColor Red
+        exit 1
+    }
+    exit $elevated.ExitCode
+}
 
 function Select-FileViaDialog {
     param(
@@ -61,11 +111,15 @@ function Get-ProductionKitRoot {
 
 function Copy-FirebirdRuntimeFiles {
     param([string]$SourceDir, [string]$TargetDir)
-    $rootFiles = @("fbembed.dll", "fbclient.dll", "gbak.exe", "isql.exe", "icudt30.dll", "icuin30.dll", "icuuc30.dll", "ib_util.dll", "firebird.msg", "msvcr80.dll", "msvcp80.dll", "Microsoft.VC80.CRT.manifest")
-    foreach ($f in $rootFiles) {
-        $src = Join-Path $SourceDir $f
+    foreach ($rel in (Get-Firebird13Files)) {
+        $src = Join-Path $SourceDir $rel
         if (Test-Path -LiteralPath $src -PathType Leaf) {
-            Copy-Item -LiteralPath $src -Destination (Join-Path $TargetDir $f) -Force
+            $dst = Join-Path $TargetDir $rel
+            $dstDir = Split-Path -Parent $dst
+            if (-not [string]::IsNullOrWhiteSpace($dstDir) -and -not (Test-Path -LiteralPath $dstDir -PathType Container)) {
+                New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+            }
+            Copy-Item -LiteralPath $src -Destination $dst -Force
         }
     }
     $targetFbembed = Join-Path $TargetDir "fbembed.dll"
@@ -73,18 +127,70 @@ function Copy-FirebirdRuntimeFiles {
     if ((Test-Path -LiteralPath $targetFbembed -PathType Leaf) -and (-not (Test-Path -LiteralPath $targetFbclient -PathType Leaf))) {
         Copy-Item -LiteralPath $targetFbembed -Destination $targetFbclient -Force
     }
-    $srcIntl = Join-Path $SourceDir "intl\fbintl.dll"
-    if (Test-Path -LiteralPath $srcIntl -PathType Leaf) {
-        $dstIntl = Join-Path $TargetDir "intl"
-        New-Item -ItemType Directory -Force -Path $dstIntl | Out-Null
-        Copy-Item -LiteralPath $srcIntl -Destination (Join-Path $dstIntl "fbintl.dll") -Force
+}
+
+function Test-Firebird13FilesPresent {
+    param([string]$TargetDir)
+    $missing = @()
+    foreach ($rel in (Get-Firebird13Files)) {
+        $p = Join-Path $TargetDir $rel
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+            $missing += $rel
+        }
+    }
+    return $missing
+}
+
+function Assert-Firebird13FilesPresent {
+    param([string]$TargetDir)
+    $missing = @(Test-Firebird13FilesPresent -TargetDir $TargetDir)
+    if ($missing.Count -gt 0) {
+        throw ("Faltan archivos requeridos del runtime Firebird 2.5.9 Win32 en '$TargetDir': " + ($missing -join ", "))
     }
 }
 
 function Expand-FirebirdZip {
     param([string]$ZipPath, [string]$FbembedDir, [string]$MigratorDir)
     Write-Host "Extrayendo '$ZipPath' en '$FbembedDir'..." -ForegroundColor Cyan
-    Expand-Archive -LiteralPath $ZipPath -DestinationPath $FbembedDir -Force
+    New-Item -ItemType Directory -Force -Path $FbembedDir | Out-Null
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    $destFull = [System.IO.Path]::GetFullPath($FbembedDir)
+    $destPrefix = $destFull.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        [long]$totalBytes = 0
+        foreach ($entry in $archive.Entries) {
+            if ($entry.FullName -match '(^[\\/]|:|(^|[\\/])\.\.([\\/]|$))') {
+                throw "Ruta insegura dentro del ZIP de Firebird: '$($entry.FullName)'."
+            }
+            $candidatePath = [System.IO.Path]::GetFullPath((Join-Path $destFull $entry.FullName))
+            if (-not $candidatePath.StartsWith($destPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Ruta fuera de destino dentro del ZIP de Firebird: '$($entry.FullName)'."
+            }
+            $totalBytes += [long]$entry.Length
+        }
+        $rootPath = [System.IO.Path]::GetPathRoot($destFull)
+        if (-not [string]::IsNullOrWhiteSpace($rootPath)) {
+            $disk = New-Object System.IO.DriveInfo($rootPath)
+            if ($totalBytes -gt ($disk.AvailableFreeSpace / 2)) {
+                throw "Espacio insuficiente para extraer '$ZipPath' en '$FbembedDir'."
+            }
+        }
+        foreach ($entry in $archive.Entries) {
+            $targetPath = [System.IO.Path]::GetFullPath((Join-Path $destFull $entry.FullName))
+            if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\")) {
+                New-Item -ItemType Directory -Force -Path $targetPath | Out-Null
+                continue
+            }
+            $parentDir = Split-Path -Parent $targetPath
+            if (-not [string]::IsNullOrWhiteSpace($parentDir) -and -not (Test-Path -LiteralPath $parentDir -PathType Container)) {
+                New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
+            }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+        }
+    } finally {
+        $archive.Dispose()
+    }
     $foundDll = Get-ChildItem -LiteralPath $FbembedDir -Filter "fbembed.dll" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $foundDll) {
         throw "El archivo ZIP '$ZipPath' no contiene fbembed.dll."
@@ -93,20 +199,23 @@ function Expand-FirebirdZip {
         Copy-FirebirdRuntimeFiles -SourceDir $foundDll.DirectoryName -TargetDir $FbembedDir
     }
     Copy-FirebirdRuntimeFiles -SourceDir $FbembedDir -TargetDir $MigratorDir
+    Assert-Firebird13FilesPresent -TargetDir $MigratorDir
 }
 
 function Ensure-FirebirdWin32Dlls {
-    param([string]$MigratorDir, [string]$FbembedDir)
+    param([string]$MigratorDir, [string]$FbembedDir, [switch]$NoPrompt)
     $fbembedInMigrator = Join-Path $MigratorDir "fbembed.dll"
     $fbclientInMigrator = Join-Path $MigratorDir "fbclient.dll"
     if (Test-Path -LiteralPath $fbembedInMigrator -PathType Leaf) {
         if (-not (Test-Path -LiteralPath $fbclientInMigrator -PathType Leaf)) {
             Copy-Item -LiteralPath $fbembedInMigrator -Destination $fbclientInMigrator -Force
         }
-        if ((-not (Test-Path -LiteralPath (Join-Path $FbembedDir "fbembed.dll") -PathType Leaf)) -or (-not (Test-Path -LiteralPath (Join-Path $FbembedDir "fbclient.dll") -PathType Leaf))) {
-            Copy-FirebirdRuntimeFiles -SourceDir $MigratorDir -TargetDir $FbembedDir
+        if ((Test-Firebird13FilesPresent -TargetDir $MigratorDir).Count -eq 0) {
+            if ((Test-Firebird13FilesPresent -TargetDir $FbembedDir).Count -gt 0) {
+                Copy-FirebirdRuntimeFiles -SourceDir $MigratorDir -TargetDir $FbembedDir
+            }
+            return
         }
-        return
     }
     $kitRoot = Get-ProductionKitRoot
     $dllDirs = @(
@@ -122,7 +231,9 @@ function Ensure-FirebirdWin32Dlls {
         if (Test-Path -LiteralPath (Join-Path $dir "fbembed.dll") -PathType Leaf) {
             Copy-FirebirdRuntimeFiles -SourceDir $dir -TargetDir $FbembedDir
             Copy-FirebirdRuntimeFiles -SourceDir $dir -TargetDir $MigratorDir
-            return
+            if ((Test-Firebird13FilesPresent -TargetDir $MigratorDir).Count -eq 0) {
+                return
+            }
         }
     }
     $zipDirs = @($FbembedDir, $WorkDir, $kitRoot, $PSScriptRoot)
@@ -135,39 +246,42 @@ function Ensure-FirebirdWin32Dlls {
             return
         }
     }
-    Write-Host "[AVISO] Falta fbembed.dll (Firebird 2.5.9 Win32 Embedded) en '$MigratorDir'." -ForegroundColor Yellow
-    Write-Host "  [D] Descargar Firebird-2.5.9.27139-0_Win32_embed.zip desde GitHub oficial"
-    Write-Host "  [B] Seleccionar ZIP o fbembed.dll manualmente"
-    Write-Host "  [C] Cancelar"
-    $choice = Read-Host "Seleccione una opción (D/B/C)"
-    if ($choice -match '^[Dd]$') {
-        $url = "https://github.com/FirebirdSQL/firebird/releases/download/R2_5_9/Firebird-2.5.9.27139-0_Win32_embed.zip"
-        $zipDest = Join-Path $FbembedDir "Firebird-2.5.9.27139-0_Win32_embed.zip"
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri $url -OutFile $zipDest -UseBasicParsing
-        Expand-FirebirdZip -ZipPath $zipDest -FbembedDir $FbembedDir -MigratorDir $MigratorDir
-        return
-    }
-    if ($choice -match '^[Bb]$') {
-        $picked = Select-FileViaDialog -Title "Seleccione Firebird-2.5.9.27139-0_Win32_embed.zip o fbembed.dll" -Filter "ZIP o fbembed.dll|*.zip;fbembed.dll|Todos (*.*)|*.*" -InitialDirectory "C:\"
-        if ([string]::IsNullOrWhiteSpace($picked)) { $picked = Read-Host "Ruta al ZIP o a fbembed.dll" }
-        if (-not [string]::IsNullOrWhiteSpace($picked) -and (Test-Path -LiteralPath $picked -PathType Leaf)) {
-            if ($picked -match '\.zip$') {
-                Expand-FirebirdZip -ZipPath $picked -FbembedDir $FbembedDir -MigratorDir $MigratorDir
-                return
-            } elseif ((Split-Path -Leaf $picked) -ieq "fbembed.dll") {
-                $srcDir = Split-Path -Parent $picked
-                Copy-FirebirdRuntimeFiles -SourceDir $srcDir -TargetDir $FbembedDir
-                Copy-FirebirdRuntimeFiles -SourceDir $srcDir -TargetDir $MigratorDir
-                return
+    if (-not $NoPrompt) {
+        Write-Host "[AVISO] Falta el paquete completo de Firebird 2.5.9 Win32 Embedded (13 archivos) en '$MigratorDir'." -ForegroundColor Yellow
+        Write-Host "  [D] Descargar Firebird-2.5.9.27139-0_Win32_embed.zip desde GitHub oficial"
+        Write-Host "  [B] Seleccionar ZIP o fbembed.dll manualmente"
+        Write-Host "  [C] Cancelar"
+        $choice = Read-Host "Seleccione una opción (D/B/C)"
+        if ($choice -match '^[Dd]$') {
+            $url = "https://github.com/FirebirdSQL/firebird/releases/download/R2_5_9/Firebird-2.5.9.27139-0_Win32_embed.zip"
+            $zipDest = Join-Path $FbembedDir "Firebird-2.5.9.27139-0_Win32_embed.zip"
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            Invoke-WebRequest -Uri $url -OutFile $zipDest -UseBasicParsing
+            Expand-FirebirdZip -ZipPath $zipDest -FbembedDir $FbembedDir -MigratorDir $MigratorDir
+            return
+        }
+        if ($choice -match '^[Bb]$') {
+            $picked = Select-FileViaDialog -Title "Seleccione Firebird-2.5.9.27139-0_Win32_embed.zip o fbembed.dll" -Filter "ZIP o fbembed.dll|*.zip;fbembed.dll|Todos (*.*)|*.*" -InitialDirectory "C:\"
+            if ([string]::IsNullOrWhiteSpace($picked)) { $picked = Read-Host "Ruta al ZIP o a fbembed.dll" }
+            if (-not [string]::IsNullOrWhiteSpace($picked) -and (Test-Path -LiteralPath $picked -PathType Leaf)) {
+                if ($picked -match '\.zip$') {
+                    Expand-FirebirdZip -ZipPath $picked -FbembedDir $FbembedDir -MigratorDir $MigratorDir
+                    return
+                } elseif ((Split-Path -Leaf $picked) -ieq "fbembed.dll") {
+                    $srcDir = Split-Path -Parent $picked
+                    Copy-FirebirdRuntimeFiles -SourceDir $srcDir -TargetDir $FbembedDir
+                    Copy-FirebirdRuntimeFiles -SourceDir $srcDir -TargetDir $MigratorDir
+                    Assert-Firebird13FilesPresent -TargetDir $MigratorDir
+                    return
+                }
             }
         }
     }
-    throw "Falta fbembed.dll (Firebird 2.5.9 Win32 Embedded) para fdb-migrator.exe en '$MigratorDir'."
+    Assert-Firebird13FilesPresent -TargetDir $MigratorDir
 }
 
 function Resolve-Migrator {
-    param([string]$ExplicitPath, [string]$BaseWorkDir)
+    param([string]$ExplicitPath, [string]$BaseWorkDir, [switch]$NoPrompt)
     $kitRoot = Get-ProductionKitRoot
     $candidates = @()
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) { $candidates += $ExplicitPath }
@@ -187,7 +301,7 @@ function Resolve-Migrator {
             break
         }
     }
-    if (-not $resolved) {
+    if (-not $resolved -and -not $NoPrompt) {
         $selected = Select-FileViaDialog -Title "Seleccione fdb-migrator.exe (Win32 x86)" -Filter "fdb-migrator.exe|fdb-migrator.exe|Ejecutables (*.exe)|*.exe" -InitialDirectory $BaseWorkDir
         if (-not [string]::IsNullOrWhiteSpace($selected) -and (Test-Path -LiteralPath $selected -PathType Leaf)) {
             $resolved = (Resolve-Path -LiteralPath $selected).Path
@@ -201,7 +315,7 @@ function Resolve-Migrator {
     if (-not $resolved) {
         throw "No se encontró fdb-migrator.exe. Pase -MigratorPath o cópielo en '$BaseWorkDir\tools\fdb-migrator.exe'."
     }
-    Ensure-FirebirdWin32Dlls -MigratorDir (Split-Path -Parent $resolved) -FbembedDir (Join-Path $BaseWorkDir "fbembed")
+    Ensure-FirebirdWin32Dlls -MigratorDir (Split-Path -Parent $resolved) -FbembedDir (Join-Path $BaseWorkDir "fbembed") -NoPrompt:$NoPrompt
     return $resolved
 }
 
@@ -295,11 +409,6 @@ function Discover-MasterEnvironment {
     return $result
 }
 
-function Get-FileSha256Lower {
-    param([string]$Path)
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
-}
-
 function Restore-FbkToTempFdb {
     param(
         [string]$FbkPath,
@@ -344,16 +453,38 @@ function Import-ExportedDbToRaw {
         if ($ext -eq ".zip") {
             New-Item -ItemType Directory -Force -Path $tempWorkDir | Out-Null
             Write-Host "[$StoreKey] Extrayendo archivo ZIP '$SourcePath'..." -ForegroundColor Cyan
-            Expand-Archive -LiteralPath $SourcePath -DestinationPath $tempWorkDir -Force
-            $innerMatches = @(Get-ChildItem -LiteralPath $tempWorkDir -Recurse -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Extension -imatch '^\.(fdb|fbk)$' })
-            if ($innerMatches.Count -eq 0) {
-                throw "El archivo ZIP '$SourcePath' para '$StoreKey' no contiene ningún archivo .fdb ni .fbk."
+            Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+            $archive = [System.IO.Compression.ZipFile]::OpenRead($SourcePath)
+            try {
+                $matchesDb = @($archive.Entries | Where-Object { $_.FullName -match '\.(fdb|fbk)$' })
+                if ($matchesDb.Count -eq 0) {
+                    throw "El archivo ZIP '$SourcePath' para '$StoreKey' no contiene ningún archivo .fdb ni .fbk."
+                }
+                if ($matchesDb.Count -gt 1) {
+                    throw "Ambigüedad: el archivo ZIP '$SourcePath' para '$StoreKey' contiene múltiples archivos .fdb/.fbk."
+                }
+                $entry = $matchesDb[0]
+                if ($entry.FullName -match '(^[\\/]|:|(^|[\\/])\.\.([\\/]|$))') {
+                    throw "Ruta de archivo ZIP insegura: '$($entry.FullName)'."
+                }
+                $tempFull = [System.IO.Path]::GetFullPath($tempWorkDir)
+                $tempPrefix = $tempFull.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
+                $rootPath = [System.IO.Path]::GetPathRoot($tempFull)
+                if (-not [string]::IsNullOrWhiteSpace($rootPath)) {
+                    $disk = New-Object System.IO.DriveInfo($rootPath)
+                    if ([long]$entry.Length -gt ($disk.AvailableFreeSpace / 2)) {
+                        throw "Espacio insuficiente para descomprimir la base de '$StoreKey'."
+                    }
+                }
+                $destination = [System.IO.Path]::GetFullPath((Join-Path $tempFull ("source" + [System.IO.Path]::GetExtension($entry.Name))))
+                if (-not $destination.StartsWith($tempPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Ruta fuera de destino al extraer archivo ZIP de '$StoreKey'."
+                }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $true)
+                $inner = Get-Item -LiteralPath $destination
+            } finally {
+                $archive.Dispose()
             }
-            if ($innerMatches.Count -gt 1) {
-                throw "Ambigüedad: el archivo ZIP '$SourcePath' para '$StoreKey' contiene múltiples archivos .fdb/.fbk."
-            }
-            $inner = $innerMatches[0]
             if ($inner.Extension -ieq ".fbk") {
                 $fdbToCopy = Restore-FbkToTempFdb -FbkPath $inner.FullName -MigratorDir $MigratorDir -TempDir $tempWorkDir
             } else {
@@ -391,24 +522,34 @@ function Import-ExportedDbToRaw {
 
 function Resolve-SatelliteStoreCode {
     param(
-        [string]$ExplicitCode
+        [string]$ExplicitCode,
+        [switch]$NoPrompt
     )
 
-    $allowedSatellites = @("gomez", "carranza")
     $candidate = $ExplicitCode
     if ([string]::IsNullOrWhiteSpace($candidate)) {
-        $candidate = Read-Host "Código de la sucursal que terminó de vender en el sistema anterior"
+        if ($NoPrompt) {
+            throw "Falta -StoreCode en modo no interactivo. Use 'store2' (Gómez Palacio) o 'store3' (Carranza)."
+        }
+        $candidate = Read-Host "Código de la sucursal que terminó de vender en el sistema anterior (store2/gomez o store3/carranza)"
     }
     $candidate = $candidate.Trim().ToLowerInvariant()
-    if ($candidate -notmatch '^[a-z0-9_-]+$') { throw "Código de sucursal inválido." }
-    return $candidate
+    switch ($candidate) {
+        "gomez"    { return "store2" }
+        "store2"   { return "store2" }
+        "carranza" { return "store3" }
+        "store3"   { return "store3" }
+        "master"   { throw "La tienda 'master' (Blanco) no se reconcilia como sucursal rezagada. Use 'store2' o 'store3'." }
+        default    { throw "Código de sucursal inválido: '$candidate'. Use 'store2' (Gómez Palacio/gomez) o 'store3' (Carranza/carranza)." }
+    }
 }
 
 function Resolve-NewerFdbPath {
     param(
         [string]$ExplicitPath,
         [string]$SelectedStore,
-        [string]$InitialDirectory
+        [string]$InitialDirectory,
+        [switch]$NoPrompt
     )
 
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
@@ -416,6 +557,10 @@ function Resolve-NewerFdbPath {
             throw "No se encontró el archivo indicado en -FdbPath: '$ExplicitPath'"
         }
         return (Resolve-Path -LiteralPath $ExplicitPath).Path
+    }
+
+    if ($NoPrompt) {
+        throw "Falta -FdbPath para '$SelectedStore' en modo no interactivo."
     }
 
     Write-Host ""
@@ -438,25 +583,24 @@ function Resolve-NewerFdbPath {
     return (Resolve-Path -LiteralPath $manual).Path
 }
 
+Request-ReconcileElevationIfNeeded
+Add-PosCutoverToolPaths -WorkDir $WorkDir
+
 Write-Host "Reconciliación final de sucursal. Cierre el último corte y detenga las ventas anteriores."
+$keysDir = Join-Path $WorkDir "keys"
+$secretFile = Join-Path $keysDir "master-db.dpapi"
 $discovered = Discover-MasterEnvironment
-$PostgresUrl = $discovered.DatabaseUrl
-if ([string]::IsNullOrWhiteSpace($PostgresUrl)) {
-        $securePg = Read-Host "No se detectó DATABASE_URL. Ingrese POSTGRES_URL (ej. postgres://pos:PASSWORD@127.0.0.1:5432/pos_master)" -AsSecureString
-        $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($securePg)
-        try {
-            $PostgresUrl = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr)
-        } finally {
-            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-        }
+$fallbackDbUrl = ""
+if (-not $ResetDbUrl -and -not (Test-ProtectedMasterDbUrl -SecretFile $secretFile) -and -not [string]::IsNullOrWhiteSpace($discovered.DatabaseUrl)) {
+    $fallbackDbUrl = $discovered.DatabaseUrl
 }
-if ([string]::IsNullOrWhiteSpace($PostgresUrl)) { throw "Falta DATABASE_URL." }
+$PostgresUrl = Resolve-PosDatabaseLogin -SecretFile $secretFile -ExplicitUrl $fallbackDbUrl -ResetDbUrl:$ResetDbUrl -NoPrompt:$NonInteractive
 
 if ([string]::IsNullOrWhiteSpace($ServerUrl)) {
     if (-not [string]::IsNullOrWhiteSpace($discovered.PublicBaseUrl)) {
         $ServerUrl = $discovered.PublicBaseUrl
         Write-Host ("PUBLIC_BASE_URL detectada desde {0}: {1}" -f $discovered.PublicBaseSource, $ServerUrl) -ForegroundColor Green
-    } else {
+    } elseif (-not $NonInteractive) {
         $promptServerUrl = Read-Host "PUBLIC_BASE_URL no detectada. Ingrese la URL del servidor Master (ej. https://pos.ejemplo.ts.net, Enter para omitir)"
         if (-not [string]::IsNullOrWhiteSpace($promptServerUrl)) {
             $ServerUrl = $promptServerUrl.Trim()
@@ -465,14 +609,14 @@ if ([string]::IsNullOrWhiteSpace($ServerUrl)) {
 }
 
 
-$resolvedStore = Resolve-SatelliteStoreCode -ExplicitCode $StoreCode
+$resolvedStore = Resolve-SatelliteStoreCode -ExplicitCode $StoreCode -NoPrompt:$NonInteractive
 $inbox = Join-Path $WorkDir ("inbox\" + $resolvedStore)
 New-Item -ItemType Directory -Force -Path $inbox | Out-Null
-$resolvedFdb = Resolve-NewerFdbPath -ExplicitPath $FdbPath -SelectedStore $resolvedStore -InitialDirectory $inbox
+$resolvedFdb = Resolve-NewerFdbPath -ExplicitPath $FdbPath -SelectedStore $resolvedStore -InitialDirectory $inbox -NoPrompt:$NonInteractive
 if (-not $resolvedFdb.StartsWith(([IO.Path]::GetFullPath($inbox) + "\"), [StringComparison]::OrdinalIgnoreCase)) {
     throw "Reciba el archivo por Tailscale en $inbox antes de continuar."
 }
-$migratorExe = Resolve-Migrator -ExplicitPath $MigratorPath -BaseWorkDir $WorkDir
+$migratorExe = Resolve-Migrator -ExplicitPath $MigratorPath -BaseWorkDir $WorkDir -NoPrompt:$NonInteractive
 $migratorDir = Split-Path -Parent $migratorExe
 $env:POS_FB_WIN32_DIR = $migratorDir
 $exportDir = Join-Path $WorkDir ("enrollment\" + $resolvedStore)
@@ -483,7 +627,7 @@ function Invoke-Reconciliation {
     param([string[]]$Options)
     $savedEncoding = $OutputEncoding
     try {
-        $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+        $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
         $json = $PostgresUrl | & $migratorExe @Options
     } finally {
         $OutputEncoding = $savedEncoding
@@ -502,6 +646,16 @@ try {
     $common = @("reconcile-store", "--source-file", $resolvedFdb, "--store-code", $resolvedStore, "--fdb", $raw, "--postgres-url-stdin")
     $preview = Invoke-Reconciliation -Options ($common + @("--dry-run"))
     $preview | ConvertTo-Json -Depth 8 | Out-Host
+    if ($preview.source_sha256 -cne $sourceDigest) { throw "El envío cambió. Repita la revisión." }
+    Write-Host "Verifique la sucursal contra la base anterior. SHA-256 inicial $($preview.baseline_sha256)"
+    Write-Host "Último ticket anterior $($preview.previous_ticket) | corte anterior $($preview.previous_corte)"
+    if ($NonInteractive) {
+        throw "La confirmación final del corte de sucursal requiere revisión interactiva."
+    }
+    if ($null -eq $preview.previous_ticket -and $null -eq $preview.previous_corte) {
+        $baseline = Read-Host "Sin historial de tickets o cortes. Compare el inventario inicial con el reporte de la sucursal y escriba el SHA-256 inicial verificado"
+        if ($baseline -ine $preview.baseline_sha256) { throw "La sucursal requiere revisión." }
+    }
     Write-Host "Compare con el reporte de la sucursal las fechas, importes, pagos y último corte. SHA-256 del envío $sourceDigest"
     $confirm = Read-Host "Confirme el fin de las ventas anteriores y la coincidencia del corte. Escriba la sucursal seguida del número de corte, separados por espacio"
     if ($confirm -cne "$resolvedStore $($preview.last_corte)") { throw "Revisión cancelada." }
@@ -509,10 +663,32 @@ try {
     $apply = $common + @("--approval", $preview.approval, "--export-sqlite-dir", $exportDir)
     if ($ServerUrl) { $apply += @("--server-url", $ServerUrl) }
     $result = Invoke-Reconciliation -Options $apply
-    $pesos = ($result.gap.PSObject.Properties | ForEach-Object { $_.Value.cents } | Measure-Object -Sum).Sum / 100
-    $days = @($result.daily.PSObject.Properties.Name | Sort-Object)
-    Write-Host ("{0} | {1} a {2} | {3} tickets nuevos | {4:N2} pesos | último corte {5} | revisión {6}" -f $resolvedStore, $days[0], $days[-1], $result.sales_tickets_inserted, $pesos, $result.last_corte, $result.archive_revision)
+    $gapProps = @()
+    if ($null -ne $result.gap) {
+        $gapProps = @($result.gap.PSObject.Properties)
+    }
+    [double]$centsTotal = 0
+    [long]$tickets = 0
+    foreach ($gp in $gapProps) {
+        if ($null -ne $gp.Value) {
+            $cVal = Get-ObjectPropertyValue -Object $gp.Value -Name "cents" -Default 0
+            $tVal = Get-ObjectPropertyValue -Object $gp.Value -Name "tickets" -Default 0
+            if ($null -ne $cVal) { $centsTotal += [double]$cVal }
+            if ($null -ne $tVal) { $tickets += [long]$tVal }
+        }
+    }
+    $pesos = $centsTotal / 100
+    $days = @()
+    if ($null -ne $result.daily) {
+        $days = @($result.daily.PSObject.Properties | ForEach-Object { $_.Name } | Sort-Object)
+    }
+    $dateRange = if ($days.Count -gt 0) { "$($days[0]) a $($days[-1])" } else { "sin movimientos nuevos" }
+    Write-Host ("{0} | {1} | {2} tickets nuevos | {3:N2} pesos | último corte {4} | revisión {5}" -f $resolvedStore, $dateRange, $tickets, $pesos, $result.last_corte, $result.archive_revision)
     Write-Host "Si se reanudan ventas anteriores, repita con la exportación final antes de inscribir la terminal."
 } finally {
-    Remove-Item -LiteralPath $privateDir -Recurse -Force
+    $PostgresUrl = $null
+    Clear-PgEnvVars
+    if (-not [string]::IsNullOrWhiteSpace($privateDir) -and (Test-Path -LiteralPath $privateDir)) {
+        Remove-Item -LiteralPath $privateDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }

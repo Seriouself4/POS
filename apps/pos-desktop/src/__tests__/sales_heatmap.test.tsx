@@ -113,7 +113,7 @@ describe('Sales heatmap HM-B', () => {
         const button = metric(name);
         const grid = screen.getByRole('grid', { name: 'Ventas por día y hora' });
         const format = index === 1 ? (value: number) => value === 0 ? '$0' : formatCents(value) : String;
-        const cells = within(grid).getAllByRole('gridcell');
+        const cells = Array.from(grid.querySelectorAll<HTMLElement>('[role="gridcell"]'));
         expect(cells).toHaveLength(168);
         const total = (includeApprox ? [5, 23500, 8] : [4, 15500, 4])[index];
         expect(button).toHaveTextContent(format(total));
@@ -129,7 +129,7 @@ describe('Sales heatmap HM-B', () => {
         }
         const mondayTotal = expected[index][0] + expected[index][1];
         const marginalFormat = index === 1 ? formatCents : String;
-        const rows = within(grid).getAllByRole('row');
+        const rows = Array.from(grid.querySelectorAll<HTMLElement>('tr'));
         expect(rows[1].lastElementChild).toHaveTextContent(marginalFormat(mondayTotal));
         expect(rows.at(-1)?.children[11]).toHaveTextContent(marginalFormat(expected[index][0]));
         expect(rows.at(-1)?.children[13]).toHaveTextContent(marginalFormat(expected[index][1]));

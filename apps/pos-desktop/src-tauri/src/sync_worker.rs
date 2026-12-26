@@ -1507,6 +1507,7 @@ pub fn spawn_sync_worker(state: AppState, app_handle: Option<tauri::AppHandle>) 
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
+            crate::commands::setup::pairing::flush_pending_activation(&state.db_path).await;
             let _ = sync_once_with_app(&state, app_handle.as_ref()).await;
         }
     });

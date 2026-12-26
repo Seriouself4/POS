@@ -139,15 +139,21 @@ function Add-PosToolPaths {
     $candidates = @(
         "C:\POS\tools\bin",
         "C:\POS\tools",
-        (Join-Path $PSScriptRoot "..\tools")
+        (Join-Path $PSScriptRoot "..\tools"),
+        "C:\Program Files\PostgreSQL\18\bin"
     )
+    $pgDirs = @()
     foreach ($pgRoot in @("C:\Program Files\PostgreSQL", "C:\Program Files (x86)\PostgreSQL")) {
         if (Test-Path -LiteralPath $pgRoot) {
-            Get-ChildItem -LiteralPath $pgRoot -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
-                ForEach-Object { $candidates += (Join-Path $_.FullName "bin") }
+            $pgDirs += @(Get-ChildItem -LiteralPath $pgRoot -Directory -ErrorAction SilentlyContinue)
         }
     }
+    $pgDirs |
+        Sort-Object -Property @(
+            @{ Expression = { if ($_.Name -match '^(\d+)') { [int]$Matches[1] } else { -1 } }; Descending = $true },
+            @{ Expression = { $_.Name }; Descending = $true }
+        ) |
+        ForEach-Object { $candidates += (Join-Path $_.FullName "bin") }
     $wingetRoots = @()
     if ($env:LOCALAPPDATA) {
         $wingetRoots += (Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Links")

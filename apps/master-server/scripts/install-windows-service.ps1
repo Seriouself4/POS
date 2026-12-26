@@ -171,6 +171,7 @@ try {
     $serviceEnv = @(
         "DATABASE_URL=$effectiveDatabaseUrl",
         "BIND_ADDR=$BindAddr",
+        "PAIRING_BIND_ADDR=127.0.0.1:8091",
         "UPDATER_DIR=$UpdaterDir",
         "BACKUP_LOCAL_DIR=$BackupLocalDir",
         "BACKUP_AGE_RECIPIENT=$BackupAgeRecipient",

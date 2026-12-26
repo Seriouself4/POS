@@ -4,7 +4,7 @@
 .DESCRIPTION
     Ejecuta escenarios sinteticos con directorios temporales, -ProbeOverridesPath y secretos
     sinteticos. No toca C:\POS, PostgreSQL real, servicios de Windows ni archivos originales.
-    Codigo de salida 0 cuando los 11 escenarios pasan; distinto de 0 si alguno falla.
+    Codigo de salida 0 cuando todos los escenarios pasan; distinto de 0 si alguno falla.
 #>
 [CmdletBinding()]
 param()
@@ -16,6 +16,8 @@ $scriptDir = $PSScriptRoot
 $startScript = Join-Path $scriptDir "start-pos-cutover.ps1"
 $statusScript = Join-Path $scriptDir "cutover-status.ps1"
 $prepScript = Join-Path $scriptDir "prepare-production-migration.ps1"
+$masterSetupScript = Join-Path $scriptDir "setup-master-production.ps1"
+$reconcileScript = Join-Path $scriptDir "reconcile-staggered-store.ps1"
 $commonScript = Join-Path $scriptDir "cutover-common.ps1"
 
 . $commonScript
@@ -77,7 +79,6 @@ function New-SyntheticKit {
 
     $requiredRoot = @(
         "Empezar-POS.bat",
-        "1-Capturar-Hardware-Tienda.bat",
         "2-Preparar-Migracion-3-Tiendas.bat",
         "3-Instalar-Servidor-Master.bat",
         "master-server.exe",
@@ -156,7 +157,6 @@ function New-BaseProbeOverrides {
         backup_user_signed_in   = $true
         last_backup_status      = "missing"
         offline_installers      = @()
-        removable_drives        = @()
     }
 }
 
@@ -166,7 +166,6 @@ function Invoke-StatusFixture {
         [string]$KitDir,
         [string]$StoreCode,
         [string]$OverridesPath,
-        [string]$UsbRoot = "",
         [string]$OfflineInstallersDir = ""
     )
     $params = @{
@@ -176,7 +175,6 @@ function Invoke-StatusFixture {
         StoreCode          = $StoreCode
         ProbeOverridesPath = $OverridesPath
     }
-    if (-not [string]::IsNullOrWhiteSpace($UsbRoot)) { $params.UsbRoot = $UsbRoot }
     if (-not [string]::IsNullOrWhiteSpace($OfflineInstallersDir)) { $params.OfflineInstallersDir = $OfflineInstallersDir }
     $raw = (& $startScript @params 2>&1 | Out-String)
     $allCapturedOutput.Add($raw)
@@ -203,58 +201,93 @@ function Invoke-StartFixture {
     }
 }
 
-function New-TransferFixtureSet {
+function New-ApprovedPlanFixture {
     param(
-        [string]$TransferRoot,
-        [string]$SessionId = "sess-2026-12-26",
-        [string]$MasterFdbContent = "fdb-master-unique",
-        [string]$Store2FdbContent = "fdb-store2-unique",
-        [string]$Store3FdbContent = "fdb-store3-unique",
-        [string]$MasterManifestCode = "master",
-        [string]$Store2SessionId = "",
-        [string]$CapturedAt = "2026-12-26T02:00:00Z"
+        [string]$WorkDir,
+        [string]$CommitSha = $TestCommitSha
     )
-    if (Test-Path -LiteralPath $TransferRoot) {
-        Remove-Item -LiteralPath $TransferRoot -Recurse -Force
+    $migDir = Join-Path $WorkDir "migration"
+    $rawDir = Join-Path $migDir "raw"
+    $planDir = Join-Path $migDir "plan"
+    New-Item -ItemType Directory -Force -Path $rawDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $planDir | Out-Null
+
+    $inputHashes = @()
+    foreach ($code in @("master", "store2", "store3")) {
+        $rawPath = Join-Path $rawDir ($code + "-PDVDATA.FDB")
+        Set-Content -LiteralPath $rawPath -Value ("synthetic-fdb-content-" + $code) -Encoding UTF8
+        $inputHashes += [ordered]@{
+            store_code = $code
+            path       = $rawPath
+            sha256     = (Get-FileSha256Lower -Path $rawPath)
+        }
     }
-    $defs = @(
-        @{ code = "master"; name = "Blanco"; role = "master"; fdb = $MasterFdbContent; mCode = $MasterManifestCode; sess = $SessionId },
-        @{ code = "store2"; name = "Gomez Palacio"; role = "satellite"; fdb = $Store2FdbContent; mCode = "store2"; sess = if ($Store2SessionId) { $Store2SessionId } else { $SessionId } },
-        @{ code = "store3"; name = "Carranza"; role = "satellite"; fdb = $Store3FdbContent; mCode = "store3"; sess = $SessionId }
-    )
-    foreach ($d in $defs) {
-        $dir = Join-Path $TransferRoot $d.code
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        $profilePath = Join-Path $dir "store-profile.json"
-        $profileObj = [ordered]@{
-            store_code = $d.code
-            store_name = $d.name
-            store_role = $d.role
-        }
-        Write-AtomicUtf8File -Path $profilePath -Content ($profileObj | ConvertTo-Json -Depth 4) -Context "store-profile.json"
-        $exportPath = Join-Path $dir "PDVDATA.FDB"
-        Set-Content -LiteralPath $exportPath -Value $d.fdb -Encoding UTF8 -NoNewline
-        $manifest = [ordered]@{
-            schema_version     = 1
-            store_code         = $d.mCode
-            store_name         = $d.name
-            store_role         = $d.role
-            session_id         = $d.sess
-            captured_at        = $CapturedAt
-            export_captured_at = $CapturedAt
-            profile_sha256     = (Get-FileSha256Lower -Path $profilePath)
-            export_file        = "PDVDATA.FDB"
-            export_sha256      = (Get-FileSha256Lower -Path $exportPath)
-            kit_commit_sha     = $TestCommitSha
-            build_commit_sha   = $TestCommitSha
-            files              = [ordered]@{
-                "store-profile.json" = (Get-FileSha256Lower -Path $profilePath)
-                "PDVDATA.FDB"        = (Get-FileSha256Lower -Path $exportPath)
-            }
-        }
-        Write-AtomicUtf8File -Path (Join-Path $dir "transfer-manifest.json") -Content ($manifest | ConvertTo-Json -Depth 6) -Context "transfer-manifest.json"
+
+    $manifestPath = Join-Path $planDir "plan-manifest.json"
+    $snapshotPath = Join-Path $planDir "plan-snapshot.json"
+    $reviewPath = Join-Path $planDir "cleanup-review.csv"
+    $approvedCsvPath = Join-Path $planDir "cleanup-approved.csv"
+    $approvalPath = Join-Path $planDir "approval-manifest.json"
+
+    Write-AtomicUtf8File -Path $manifestPath -Content '{"schema_version":1,"cleanup_mode":"catalog_cleanup"}' -Context "plan-manifest.json"
+    Write-AtomicUtf8File -Path $snapshotPath -Content '{"schema_version":1,"stores":3}' -Context "plan-snapshot.json"
+    Set-Content -LiteralPath $reviewPath -Value "sku,action`nA1,keep" -Encoding UTF8
+
+    $approvalObj = [ordered]@{
+        schema_version                  = 1
+        session_id                      = "sess-approved-1"
+        build_commit                    = $CommitSha
+        cleanup_mode                    = "catalog_cleanup"
+        no_post_freeze_sales_confirmed  = $true
+        plan_manifest_sha256            = (Get-FileSha256Lower -Path $manifestPath)
+        plan_snapshot_sha256            = (Get-FileSha256Lower -Path $snapshotPath)
+        cleanup_review_sha256           = (Get-FileSha256Lower -Path $reviewPath)
+        cleanup_approved_sha256         = $null
+        input_hashes                    = $inputHashes
+    }
+    Write-AtomicUtf8File -Path $approvalPath -Content ($approvalObj | ConvertTo-Json -Depth 6) -Context "approval-manifest.json"
+
+    $state = Get-DefaultCutoverState -StoreCode "master"
+    $state.store_code = "master"
+    $state.store_name = "Blanco"
+    $state.store_role = "master"
+    $state.stage = "plan_approved"
+    $state.apply_state = "idle"
+    $state.master_url = "http://100.64.0.10:8080"
+    $state.approval_manifest_sha256 = Get-FileSha256Lower -Path $approvalPath
+    $statePath = Write-CutoverState -WorkDir $WorkDir -State $state
+
+    return [PSCustomObject][ordered]@{
+        WorkDir             = $WorkDir
+        RawDir              = $rawDir
+        PlanDir             = $planDir
+        PlanManifestPath    = $manifestPath
+        PlanSnapshotPath    = $snapshotPath
+        CleanupReviewPath   = $reviewPath
+        CleanupApprovedPath = $approvedCsvPath
+        ApprovalPath        = $approvalPath
+        Store2RawPath       = (Join-Path $rawDir "store2-PDVDATA.FDB")
+        StatePath           = $statePath
     }
 }
+
+function Get-FunctionAstExtent {
+    param(
+        [string]$ScriptPath,
+        [string]$FunctionName
+    )
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$tokens, [ref]$errors)
+    Assert-Condition (@($errors).Count -eq 0) ("Parse errors in {0}: {1}" -f $ScriptPath, (@($errors) -join "; "))
+    $fn = $ast.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $FunctionName
+    }, $true)
+    Assert-Condition ($null -ne $fn) ("Function '{0}' not found in {1}" -f $FunctionName, $ScriptPath)
+    return $fn.Extent.Text
+}
+
 
 try {
     New-Item -ItemType Directory -Force -Path $tempRoot | Out-Null
@@ -316,101 +349,40 @@ try {
         Add-FixtureResult -Name "2. Missing dependencies (role-scoped)" -Passed $false -Detail $_.Exception.Message
     }
 
-    # Scenario 3: Wrong USB / swapped store / duplicate FDB hash / stale session / ambiguous media
+    # Scenario 3: Direct exports & no legacy USB transfer/return fields in state/status
     try {
         $work = Join-Path $tempRoot "s3-work"
         $ovPath = Join-Path $tempRoot "s3-overrides.json"
-        $ov = New-BaseProbeOverrides
-        Write-OverrideFile -Path $ovPath -Overrides $ov
+        Write-OverrideFile -Path $ovPath -Overrides (New-BaseProbeOverrides)
+        $report = Invoke-StatusFixture -WorkDir $work -KitDir $kitDir -StoreCode "master" -OverridesPath $ovPath
+        Assert-Condition ($report.stage -eq "review_migration") "Blanco must accept three direct exports"
 
-        $usb = Join-Path $tempRoot "s3-usb"
-        $transfer = Join-Path $usb "transfer"
-        $dummyMig = Join-Path $tempRoot "s3-dummy-migrator.exe"
-        Set-Content -LiteralPath $dummyMig -Value "dummy" -Encoding UTF8
-
-        $cases = @(
-            @{ label = "swapped store"; fn = { New-TransferFixtureSet -TransferRoot $transfer -MasterManifestCode "store2" } },
-            @{ label = "duplicate hash"; fn = { New-TransferFixtureSet -TransferRoot $transfer -MasterFdbContent "same-bytes" -Store2FdbContent "same-bytes" } },
-            @{ label = "stale session"; fn = { New-TransferFixtureSet -TransferRoot $transfer -SessionId "sess-a" -Store2SessionId "sess-old" } },
-            @{ label = "ambiguous media"; fn = {
-                New-TransferFixtureSet -TransferRoot $transfer
-                Set-Content -LiteralPath (Join-Path (Join-Path $transfer "store2") "EXTRA.FDB") -Value "extra" -Encoding UTF8
-            } }
-        )
-
-        foreach ($c in $cases) {
-            & $c.fn
-            $failedAsExpected = $false
-            try {
-                $out = (& $prepScript -Mode Inspect -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -TransferRoot $transfer -MigratorPath $dummyMig 2>&1 | Out-String)
-                $allCapturedOutput.Add($out)
-                if ($LASTEXITCODE -ne 0) { $failedAsExpected = $true }
-            } catch {
-                $allCapturedOutput.Add($_.Exception.Message)
-                $failedAsExpected = $true
-            }
-            Assert-Condition $failedAsExpected ("Case '" + $c.label + "' should have blocked")
+        $defaultState = Get-DefaultCutoverState -StoreCode "master"
+        $legacyFields = @("transfer_summary", "return_package_ready", "return_manifest", "usb_bundle_path", "waiting_for_transfer")
+        foreach ($field in $legacyFields) {
+            Assert-Condition ($null -eq $report.PSObject.Properties[$field]) ("Legacy USB/return field '{0}' found in status output" -f $field)
+            Assert-Condition (-not $defaultState.Contains($field)) ("Legacy USB/return field '{0}' found in default cutover state" -f $field)
         }
-
-        # Wrong USB return package on start-pos-cutover.ps1
-        $badRetDir = Join-Path (Join-Path $usb "usb-bundles") "store2"
-        New-Item -ItemType Directory -Force -Path $badRetDir | Out-Null
-        $badRetManifest = [ordered]@{
-            schema_version = 1
-            store_code     = "store3"
-            kit_commit_sha = $TestCommitSha
-            files          = [ordered]@{}
-        }
-        Write-AtomicUtf8File -Path (Join-Path $badRetDir "return-package-manifest.json") -Content ($badRetManifest | ConvertTo-Json -Depth 4) -Context "return-package-manifest.json"
-        $retRun = Invoke-StartFixture -Params @{
-            WorkDir            = $work
-            KitRoot            = $kitDir
-            StoreCode          = "store2"
-            UsbRoot            = $usb
-            ProbeOverridesPath = $ovPath
-            NonInteractive     = $true
-            DryRun             = $true
-        }
-        Assert-Condition ($retRun.ExitCode -eq 4) "Wrong USB return package must exit 4, got $($retRun.ExitCode)"
-
-        $pgDumpCheck = Join-Path (Join-Path $work "usb-bundles") "master"
-        $bundleFiles = @(Get-ChildItem -LiteralPath $pgDumpCheck -File -ErrorAction SilentlyContinue)
-        Assert-Condition ($bundleFiles.Count -eq 0) "Zero bundle files should be written on rejected transfers"
-        Add-FixtureResult -Name "3. Wrong USB / swapped / dup hash / stale / ambiguous" -Passed $true
+        Add-FixtureResult -Name "3. Direct exports & no legacy USB transfer/return fields" -Passed $true
     } catch {
-        Add-FixtureResult -Name "3. Wrong USB / swapped / dup hash / stale / ambiguous" -Passed $false -Detail $_.Exception.Message
+        Add-FixtureResult -Name "3. Direct exports & no legacy USB transfer/return fields" -Passed $false -Detail $_.Exception.Message
     }
 
     # Scenario 4: Changed snapshot / tampered cleanup-review.csv / unexpected cleanup-approved.csv
     try {
         $work = Join-Path $tempRoot "s4-work"
-        $planDir = Join-Path (Join-Path $work "migration") "plan"
-        New-Item -ItemType Directory -Force -Path $planDir | Out-Null
-        $auditFile = Join-Path $planDir "audit-summary.json"
-        $cleanupReview = Join-Path $planDir "cleanup-review.csv"
-        $cleanupApproved = Join-Path $planDir "cleanup-approved.csv"
-        $approvalFile = Join-Path $planDir "approval-manifest.json"
+        $fx = New-ApprovedPlanFixture -WorkDir $work
 
-        Set-Content -LiteralPath $auditFile -Value '{"ok":true}' -Encoding UTF8
-        Set-Content -LiteralPath $cleanupReview -Value "sku,action`nA1,keep" -Encoding UTF8
-        $origAuditSha = Get-FileSha256Lower -Path $auditFile
-        $origReviewSha = Get-FileSha256Lower -Path $cleanupReview
-
-        $approvalObj = [ordered]@{
-            schema_version               = 1
-            session_id                   = "sess-1"
-            build_commit                 = $TestCommitSha
-            audit_summary_sha256         = $origAuditSha
-            cleanup_review_csv_sha256    = $origReviewSha
-            cleanup_approved_csv_sha256  = $null
-        }
-        Write-AtomicUtf8File -Path $approvalFile -Content ($approvalObj | ConvertTo-Json -Depth 4) -Context "approval-manifest.json"
+        # Valid baseline passes DryRun Apply
+        $validOut = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ApprovalPath $fx.ApprovalPath -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
+        $allCapturedOutput.Add($validOut)
+        Assert-Condition ($LASTEXITCODE -eq 0 -and $validOut -match "\[DRY-RUN\]") "Valid approved plan should pass Apply -DryRun"
 
         # Tamper cleanup-review.csv
-        Set-Content -LiteralPath $cleanupReview -Value "sku,action`nA1,delete" -Encoding UTF8
+        Set-Content -LiteralPath $fx.CleanupReviewPath -Value "sku,action`nA1,delete" -Encoding UTF8
         $tamperedBlocked = $false
         try {
-            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ApprovalPath $approvalFile 2>&1 | Out-String)
+            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ApprovalPath $fx.ApprovalPath -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
             $allCapturedOutput.Add($out)
             if ($LASTEXITCODE -ne 0) { $tamperedBlocked = $true }
         } catch {
@@ -420,11 +392,11 @@ try {
         Assert-Condition $tamperedBlocked "Tampered cleanup-review.csv must invalidate approval"
 
         # Restore cleanup-review.csv, add unexpected cleanup-approved.csv
-        Set-Content -LiteralPath $cleanupReview -Value "sku,action`nA1,keep" -Encoding UTF8
-        Set-Content -LiteralPath $cleanupApproved -Value "sku,action`nA1,override" -Encoding UTF8
+        Set-Content -LiteralPath $fx.CleanupReviewPath -Value "sku,action`nA1,keep" -Encoding UTF8
+        Set-Content -LiteralPath $fx.CleanupApprovedPath -Value "sku,action`nA1,override" -Encoding UTF8
         $unexpectedBlocked = $false
         try {
-            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ApprovalPath $approvalFile 2>&1 | Out-String)
+            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ApprovalPath $fx.ApprovalPath -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
             $allCapturedOutput.Add($out)
             if ($LASTEXITCODE -ne 0) { $unexpectedBlocked = $true }
         } catch {
@@ -444,23 +416,18 @@ try {
         $ov = New-BaseProbeOverrides
         Write-OverrideFile -Path $ovPath -Overrides $ov
 
-        $usb = Join-Path $tempRoot "s5-usb"
-        New-TransferFixtureSet -TransferRoot (Join-Path $usb "transfer")
 
         $run = Invoke-StartFixture -Params @{
             WorkDir                  = $work
             KitRoot                  = $kitDir
             StoreCode                = "master"
-            UsbRoot                  = $usb
             ProbeOverridesPath       = $ovPath
             NonInteractive           = $true
             ConfirmNoPostFreezeSales = $true
             DryRun                   = $true
         }
         Assert-Condition ($run.ExitCode -eq 0) "Declined/non-approved dry run should exit 0, got $($run.ExitCode)"
-        $bundlesDir = Join-Path $work "usb-bundles"
-        $hasBundles = (Test-Path -LiteralPath $bundlesDir -PathType Container) -and (@(Get-ChildItem -LiteralPath $bundlesDir -Recurse -File -ErrorAction SilentlyContinue).Count -gt 0)
-        Assert-Condition (-not $hasBundles) "Zero bundle files may exist when approval is not granted"
+Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $work "migration/sqlite"))) "Unexpected seed"
         Add-FixtureResult -Name "5. Declined approval exits cleanly with zero writes" -Passed $true
     } catch {
         Add-FixtureResult -Name "5. Declined approval exits cleanly with zero writes" -Passed $false -Detail $_.Exception.Message
@@ -672,9 +639,242 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
         Add-FixtureResult -Name "10. Existing live DB & service (EXISTING_LIVE_INSTALL)" -Passed $false -Detail $_.Exception.Message
     }
 
-    # Scenario 11: Synthetic secret scan across all generated files and captured output
+    # Scenario 11: Valid approved-plan Interactive resume & invalidated plan detection
     try {
-        $logWork = Join-Path $tempRoot "s11-work"
+        $work = Join-Path $tempRoot "s11-approved-resume"
+        $fx = New-ApprovedPlanFixture -WorkDir $work
+
+        # 11a. Valid approved plan resumes in Interactive mode when user answers "S"
+        $resumeOut = ("S" | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $prepScript -Mode Interactive -DryRun -WorkDir $work -KitRoot $kitDir -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
+        $resumeCode = $LASTEXITCODE
+        $allCapturedOutput.Add($resumeOut)
+        Assert-Condition ($resumeCode -eq 0) ("Interactive approved-plan resume failed with exit {0}: {1}" -f $resumeCode, $resumeOut)
+        Assert-Condition ($resumeOut -match "Continuar con la migración aprobada") "Interactive resume must prompt to continue approved migration"
+        Assert-Condition ($resumeOut -match "\[DRY-RUN\]") "Interactive resume with S must enter Apply DryRun"
+
+        # 11b. Source FDB hash mismatch invalidates plan (Interactive warning + Apply rejection)
+        $origStore2 = Get-Content -LiteralPath $fx.Store2RawPath -Raw
+        Set-Content -LiteralPath $fx.Store2RawPath -Value "tampered-store2-fdb-bytes" -Encoding UTF8
+        $missingMasterStop = Join-Path $work "nonexistent-master-stop-inspect.fdb"
+        $warnOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $prepScript -Mode Interactive -DryRun -WorkDir $work -KitRoot $kitDir -MasterFdb $missingMasterStop 2>&1 | Out-String)
+        $allCapturedOutput.Add($warnOut)
+        Assert-Condition ($warnOut -match "La aprobación ya no coincide con los archivos o el plan" -and $warnOut -match "Cambió la base de store2") ("Interactive invalidation must report source hash mismatch, got: {0}" -f $warnOut)
+
+        $srcBlocked = $false
+        try {
+            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
+            $allCapturedOutput.Add($out)
+            if ($LASTEXITCODE -ne 0 -and $out -match "store2") { $srcBlocked = $true }
+        } catch {
+            $allCapturedOutput.Add($_.Exception.Message)
+            if ($_.Exception.Message -match "store2") { $srcBlocked = $true }
+        }
+        Assert-Condition $srcBlocked "Source hash mismatch must invalidate approved plan"
+        Set-Content -LiteralPath $fx.Store2RawPath -Value $origStore2 -NoNewline -Encoding UTF8
+
+        # 11c. Plan manifest mismatch invalidates plan
+        $origManifest = Get-Content -LiteralPath $fx.PlanManifestPath -Raw
+        Write-AtomicUtf8File -Path $fx.PlanManifestPath -Content '{"schema_version":1,"cleanup_mode":"tampered"}' -Context "plan-manifest.json"
+        $manifestBlocked = $false
+        try {
+            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
+            $allCapturedOutput.Add($out)
+            if ($LASTEXITCODE -ne 0 -and $out -match "plan o las decisiones") { $manifestBlocked = $true }
+        } catch {
+            $allCapturedOutput.Add($_.Exception.Message)
+            if ($_.Exception.Message -match "plan o las decisiones") { $manifestBlocked = $true }
+        }
+        Assert-Condition $manifestBlocked "Plan manifest mismatch must invalidate approved plan"
+        Write-AtomicUtf8File -Path $fx.PlanManifestPath -Content $origManifest -Context "plan-manifest.json"
+
+        # 11d. Target store mismatch invalidates plan
+        $badState = Read-CutoverState -WorkDir $work
+        $badState.store_code = "store2"
+        Write-CutoverState -WorkDir $work -State $badState | Out-Null
+        $targetBlocked = $false
+        try {
+            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
+            $allCapturedOutput.Add($out)
+            if ($LASTEXITCODE -ne 0 -and $out -match "otra tienda") { $targetBlocked = $true }
+        } catch {
+            $allCapturedOutput.Add($_.Exception.Message)
+            if ($_.Exception.Message -match "otra tienda") { $targetBlocked = $true }
+        }
+        Assert-Condition $targetBlocked "Target store mismatch must invalidate approved plan"
+        Add-FixtureResult -Name "11. Approved-plan Interactive resume & invalidation (source/manifest/target)" -Passed $true
+    } catch {
+        Add-FixtureResult -Name "11. Approved-plan Interactive resume & invalidation (source/manifest/target)" -Passed $false -Detail $_.Exception.Message
+    }
+
+    # Scenario 12: Off-PATH tool detection in cutover-status.ps1 (<WorkDir>\tools\bin + read-only)
+    try {
+        $work = Join-Path $tempRoot "s12-offpath"
+        $toolsBin = Join-Path (Join-Path $work "tools") "bin"
+        $emptyPathDir = Join-Path $tempRoot "s12-empty-path"
+        New-Item -ItemType Directory -Force -Path $toolsBin | Out-Null
+        New-Item -ItemType Directory -Force -Path $emptyPathDir | Out-Null
+
+        foreach ($exeName in @("zstd.exe", "age.exe", "age-keygen.exe", "pos-synth-offpath-probe.exe")) {
+            Set-Content -LiteralPath (Join-Path $toolsBin $exeName) -Value "stub" -Encoding UTF8
+        }
+
+        $ovPath = Join-Path $tempRoot "s12-overrides.json"
+        $ov = New-BaseProbeOverrides
+        $ov.tools = @{
+            tailscale  = $true
+            psql       = $true
+            pg_dump    = $true
+            pg_restore = $true
+        }
+        Write-OverrideFile -Path $ovPath -Overrides $ov
+
+        $beforeFiles = @((Get-ChildItem -LiteralPath $work -Recurse -File | Sort-Object FullName | ForEach-Object { $_.FullName + "|" + (Get-FileSha256Lower -Path $_.FullName) })) -join "`n"
+
+        $prevPath = $env:PATH
+        try {
+            $env:PATH = $emptyPathDir
+            $rawStatus = (& $statusScript -AsJson -WorkDir $work -KitRoot $kitDir -StoreCode "master" -ProbeOverridesPath $ovPath -DesktopSid "S-1-5-21-0-0-0-1001" 2>&1 | Out-String)
+            $allCapturedOutput.Add($rawStatus)
+            $st = $rawStatus | ConvertFrom-Json
+            Assert-Condition ($st.checks.zstd.status -eq "ok") ("Expected off-PATH zstd.exe detected, got: {0}" -f $st.checks.zstd.status)
+            Assert-Condition ($st.checks.age.status -eq "ok") ("Expected off-PATH age.exe/age-keygen.exe detected, got: {0}" -f $st.checks.age.status)
+
+            # Direct read-only check of Find-CutoverToolExecutable with a unique binary name only in <WorkDir>\tools\bin
+            $findFnText = Get-FunctionAstExtent -ScriptPath $statusScript -FunctionName "Find-CutoverToolExecutable"
+            $mutatingPattern = '\b(Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Copy-Item|Move-Item|Rename-Item|Set-Acl|Write-CutoverState|Write-AtomicUtf8File)\b'
+            Assert-Condition ($findFnText -notmatch $mutatingPattern) "Find-CutoverToolExecutable must be strictly read-only"
+
+            $probeSb = [scriptblock]::Create($findFnText + "`nFind-CutoverToolExecutable -CommandNames @('pos-synth-offpath-probe.exe') -SearchWorkDir `$args[0]")
+            $foundExe = & $probeSb $work
+            $expectedExe = Join-Path $toolsBin "pos-synth-offpath-probe.exe"
+            Assert-Condition ($foundExe -eq $expectedExe) ("Expected Find-CutoverToolExecutable to return '{0}', got '{1}'" -f $expectedExe, $foundExe)
+        } finally {
+            $env:PATH = $prevPath
+        }
+
+        $afterFiles = @((Get-ChildItem -LiteralPath $work -Recurse -File | Sort-Object FullName | ForEach-Object { $_.FullName + "|" + (Get-FileSha256Lower -Path $_.FullName) })) -join "`n"
+        Assert-Condition ($beforeFiles -eq $afterFiles) "cutover-status.ps1 must remain strictly read-only when probing off-PATH tools"
+        Add-FixtureResult -Name "12. Off-PATH tool detection in cutover-status.ps1 (tools\bin + read-only)" -Passed $true
+    } catch {
+        Add-FixtureResult -Name "12. Off-PATH tool detection in cutover-status.ps1 (tools\bin + read-only)" -Passed $false -Detail $_.Exception.Message
+    }
+
+    # Scenario 13: UAC / -NonInteractive guards, -ResetDbUrl forwarding & completed Blanco strict-mode safety
+    try {
+        # 13a. Static AST/contract checks for UAC & -NonInteractive guards across all 4 scripts
+        $startText = Get-Content -LiteralPath $startScript -Raw
+        $masterText = Get-Content -LiteralPath $masterSetupScript -Raw
+        $prepText = Get-Content -LiteralPath $prepScript -Raw
+        $reconcileText = Get-Content -LiteralPath $reconcileScript -Raw
+
+        $startUacFn = Get-FunctionAstExtent -ScriptPath $startScript -FunctionName "Request-UacElevationIfNeeded"
+        Assert-Condition ($startUacFn -match 'if\s*\(\$NonInteractive\)') "start-pos-cutover.ps1 must guard UAC with -NonInteractive"
+        Assert-Condition ($startUacFn -match 'exit\s+5') "start-pos-cutover.ps1 UAC cancel catch must exit 5"
+        Assert-Condition ($startUacFn -match '"-DesktopSid"') "start-pos-cutover.ps1 UAC relaunch must forward -DesktopSid"
+        Assert-Condition ($startText -match 'ResetDbUrl\s*=\s*\$ResetDbUrl' -and $startText -match 'NonInteractive\s*=\s*\$NonInteractive') "start-pos-cutover.ps1 must forward -ResetDbUrl and -NonInteractive in masterParams"
+        Assert-Condition ($startText -match '-ResetDbUrl:\$ResetDbUrl' -and $startText -match '-NonInteractive:\$NonInteractive') "start-pos-cutover.ps1 must forward -ResetDbUrl and -NonInteractive to prepare-production-migration.ps1"
+
+        Assert-Condition ($masterText -match 'if\s*\(\$NonInteractive\)\s*\{[^}]*exit\s+5') "setup-master-production.ps1 must guard UAC with -NonInteractive and exit 5"
+        Assert-Condition ($masterText -match 'catch\s*\{[^}]*exit\s+5') "setup-master-production.ps1 UAC cancel catch must exit 5"
+
+        $prepUacFn = Get-FunctionAstExtent -ScriptPath $prepScript -FunctionName "Request-MigrationElevationIfNeeded"
+        Assert-Condition ($prepUacFn -match 'if\s*\(\$NonInteractive\)' -and $prepUacFn -match 'if\s*\(\$ElevatedRelaunch\)') "prepare-production-migration.ps1 must guard UAC with -NonInteractive and single-relaunch guard"
+
+        $recUacFn = Get-FunctionAstExtent -ScriptPath $reconcileScript -FunctionName "Request-ReconcileElevationIfNeeded"
+        Assert-Condition ($recUacFn -match 'if\s*\(\$NonInteractive\)' -and $recUacFn -match 'if\s*\(\$ElevatedRelaunch\)') "reconcile-staggered-store.ps1 must guard UAC with -NonInteractive and single-relaunch guard"
+
+        # 13b. Live non-admin -NonInteractive guard verification when running unelevated
+        $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            $mOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $masterSetupScript -NonInteractive 2>&1 | Out-String)
+            $mCode = $LASTEXITCODE
+            $allCapturedOutput.Add($mOut)
+            Assert-Condition ($mCode -eq 5) ("Non-admin setup-master-production.ps1 -NonInteractive must exit 5, got {0}" -f $mCode)
+
+            $uacWork = Join-Path $tempRoot "s13-uac-work"
+            $pOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $prepScript -Mode Apply -NonInteractive -WorkDir $uacWork -KitRoot $kitDir 2>&1 | Out-String)
+            $pCode = $LASTEXITCODE
+            $allCapturedOutput.Add($pOut)
+            Assert-Condition ($pCode -ne 0 -and $pOut -match "Administrador") "Non-admin prepare-production-migration.ps1 -NonInteractive must fail fast without UAC"
+
+            $rOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $reconcileScript -NonInteractive -StoreCode "store2" -WorkDir $uacWork 2>&1 | Out-String)
+            $rCode = $LASTEXITCODE
+            $allCapturedOutput.Add($rOut)
+            Assert-Condition ($rCode -ne 0 -and $rOut -match "Administrador") "Non-admin reconcile-staggered-store.ps1 -NonInteractive must fail fast without UAC"
+        }
+
+        # 13c. Completed Blanco existing_installation strict-mode safety (both desktop_live_db=$false and $true)
+        foreach ($desktopLive in @($false, $true)) {
+            $bWork = Join-Path $tempRoot ("s13-blanco-" + $desktopLive.ToString().ToLowerInvariant())
+            $bOvPath = Join-Path $tempRoot ("s13-blanco-ov-" + $desktopLive.ToString().ToLowerInvariant() + ".json")
+            $bOv = New-BaseProbeOverrides
+            $bOv.service_exists = $true
+            $bOv.service_running = $true
+            $bOv.local_health_ok = $true
+            $bOv.remote_health_ok = $true
+            $bOv.pg_has_live_data = $true
+            $bOv.desktop_live_db = $desktopLive
+            Write-OverrideFile -Path $bOvPath -Overrides $bOv
+
+            $bState = Get-DefaultCutoverState -StoreCode "master"
+            $bState.store_code = "master"
+            $bState.store_name = "Blanco"
+            $bState.store_role = "master"
+            $bState.apply_state = "completed"
+            $bState.journal.database = "committed"
+            $bState.journal.service = "verified"
+            Write-CutoverState -WorkDir $bWork -State $bState | Out-Null
+
+            $bRun = Invoke-StartFixture -Params @{
+                WorkDir            = $bWork
+                KitRoot            = $kitDir
+                StoreCode          = "master"
+                ProbeOverridesPath = $bOvPath
+                NonInteractive     = $true
+            }
+            Assert-Condition ($bRun.ExitCode -eq 0) ("Completed Blanco recovery (desktop_live_db={0}) failed with exit {1}: {2}" -f $desktopLive, $bRun.ExitCode, $bRun.Output)
+            Assert-Condition ($bRun.Output -notmatch "property .+ cannot be found") "Completed Blanco recovery hit StrictMode property error"
+        }
+
+        Add-FixtureResult -Name "13. UAC/-NonInteractive guards, -ResetDbUrl & completed Blanco StrictMode" -Passed $true
+    } catch {
+        Add-FixtureResult -Name "13. UAC/-NonInteractive guards, -ResetDbUrl & completed Blanco StrictMode" -Passed $false -Detail $_.Exception.Message
+    }
+
+    # Scenario 14: reconcile-staggered-store.ps1 --postgres-url-stdin contract & store code normalization
+    try {
+        $recText = Get-Content -LiteralPath $reconcileScript -Raw
+        Assert-Condition ($recText -match '--postgres-url-stdin') "reconcile-staggered-store.ps1 must pass DB URL via --postgres-url-stdin"
+        $forbiddenArg = "--postgres-url" + " "
+        Assert-Condition (-not $recText.Contains($forbiddenArg)) "reconcile-staggered-store.ps1 must never pass DB URL via CLI argument"
+
+        $normFnText = Get-FunctionAstExtent -ScriptPath $reconcileScript -FunctionName "Resolve-SatelliteStoreCode"
+        $normRunner = [scriptblock]::Create($normFnText + "`nResolve-SatelliteStoreCode -ExplicitCode `$args[0] -NoPrompt")
+
+        Assert-Condition ((& $normRunner "gomez") -eq "store2") "gomez must normalize to store2"
+        Assert-Condition ((& $normRunner "GOMEZ") -eq "store2") "GOMEZ must normalize to store2"
+        Assert-Condition ((& $normRunner "store2") -eq "store2") "store2 must normalize to store2"
+        Assert-Condition ((& $normRunner "carranza") -eq "store3") "carranza must normalize to store3"
+        Assert-Condition ((& $normRunner "CARRANZA") -eq "store3") "CARRANZA must normalize to store3"
+        Assert-Condition ((& $normRunner "store3") -eq "store3") "store3 must normalize to store3"
+
+        foreach ($badCode in @("master", "unknown", "")) {
+            $threw = $false
+            try {
+                & $normRunner $badCode | Out-Null
+            } catch {
+                $threw = $true
+            }
+            Assert-Condition $threw ("Expected Resolve-SatelliteStoreCode to reject '{0}'" -f $badCode)
+        }
+        Add-FixtureResult -Name "14. reconcile-staggered-store.ps1 --postgres-url-stdin & store normalization" -Passed $true
+    } catch {
+        Add-FixtureResult -Name "14. reconcile-staggered-store.ps1 --postgres-url-stdin & store normalization" -Passed $false -Detail $_.Exception.Message
+    }
+
+    # Scenario 15: Synthetic secret scan across all generated files and captured output
+    try {
+        $logWork = Join-Path $tempRoot "s15-work"
         $syntheticMsg = "DB=postgres://pos:$SynthPgPass@127.0.0.1:5432/pos_master token=$SynthAdminTok key=$SynthAgeKey"
         Write-RedactedLog -WorkDir $logWork -Message $syntheticMsg | Out-Null
 
@@ -697,9 +897,9 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
             }
         }
         Assert-Condition ($leaks.Count -eq 0) ($leaks -join "; ")
-        Add-FixtureResult -Name "11. Synthetic secret scan (zero leaks in files & output)" -Passed $true
+        Add-FixtureResult -Name "15. Synthetic secret scan (zero leaks in files & output)" -Passed $true
     } catch {
-        Add-FixtureResult -Name "11. Synthetic secret scan (zero leaks in files & output)" -Passed $false -Detail $_.Exception.Message
+        Add-FixtureResult -Name "15. Synthetic secret scan (zero leaks in files & output)" -Passed $false -Detail $_.Exception.Message
     }
 } finally {
     if (Test-Path -LiteralPath $tempRoot) {

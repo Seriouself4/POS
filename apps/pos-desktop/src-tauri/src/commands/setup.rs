@@ -1,6 +1,7 @@
 //! The adjacent journal survives replacement of the business database. A matching
 //! installation ID in the original file prevents a stale journal reopening setup.
 use super::config::{self, StoreCredentialsSidecar};
+pub mod pairing;
 use crate::{
     cashier,
     db::{active_store_id, get_setting, set_setting, AppState},
@@ -382,7 +383,7 @@ fn install_bundle(
 fn install_bundle_bytes(
     state: &AppState,
     db_bytes: Option<Vec<u8>>,
-    credentials: Option<String>,
+    _credentials: Option<String>,
 ) -> Result<()> {
     if state.db_path.as_os_str().is_empty() {
         return Err("Cannot import into in-memory database".into());
@@ -399,6 +400,7 @@ fn install_bundle_bytes(
             .map_err(err)?;
         return Ok(());
     }
+    if db_bytes.is_none() { return Err("Se requiere la base inicial verificada.".into()); }
     if kind != "staged" {
         return Err(CLOSED.into());
     }
@@ -411,12 +413,42 @@ fn install_bundle_bytes(
         .map_err(err)?;
     let signed = config::verify_profile(&json, None)?;
     let profile = &signed.payload;
+    let tmp = prepare_seed(state,db_bytes.ok_or(CLOSED)?)?;
+    let c=reopen(&tmp.0)?;
+    let current=active_store_id(&c)?;
+    let role = format!("{:?}", profile.store_role).to_lowercase();
+    check_store(&c,&current,&profile.store_code,&role)?;
+    let url=get_setting(&c,"server_url")?.unwrap_or_default();
+    let token=get_setting(&c,"sync_token")?.unwrap_or_default();
+    let signed_url = signed
+        .payload
+        .master_api_url
+        .trim()
+        .trim_end_matches('/')
+        .to_owned();
+    config::apply_profile(&c, &signed, false)?;
+    if signed_url.is_empty() && !url.trim().is_empty() {
+        set_setting(&c, "server_url", url.trim().trim_end_matches('/'))?;
+    }
+    set_setting(&c, "sync_token", &token)?;
+    finalize_seed(state,&j,&c,&installation,&signed_url)?;
+    drop(c);
+    swap(state,&tmp.0,&j)
+}
+
+fn check_store(c:&Connection,current:&str,code:&str,role:&str)->Result<()> {
+    if !c.query_row("SELECT EXISTS(SELECT 1 FROM stores WHERE id=?1 AND code=?2 COLLATE NOCASE AND role=?3 AND is_active=1)",params![current,code,role],|r|r.get::<_,bool>(0)).map_err(err)? || Uuid::parse_str(current).is_err() {
+        return Err("La sucursal o el rol de la base no coincide con el perfil.".into())
+    }
+    Ok(())
+}
+
+fn prepare_seed(state:&AppState,bytes:Vec<u8>)->Result<Temporary>{
     let tmp = Temporary(sibling(
         &state.db_path,
         &format!(".import-{}", Uuid::new_v4()),
     ));
-    let seeded = db_bytes.is_some();
-    if let Some(bytes) = db_bytes {
+    {
         if !bytes.starts_with(b"SQLite format 3\0") {
             return Err("Archivo SQLite inválido.".into());
         }
@@ -436,57 +468,15 @@ fn install_bundle_bytes(
         }
     }
     let c = reopen(&tmp.0)?;
-    if seeded && marker(&c)?.is_some() {
+    if marker(&c)?.is_some() {
         return Err("La base ya fue utilizada en una instalación.".into());
     }
     if c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check UNION ALL SELECT 1 FROM sync_outbox UNION ALL SELECT 1 FROM cashier_accounts)",[],|r|r.get::<_,bool>(0)).map_err(err)? {return Err("La base no es una semilla válida.".into())}
-    let role = format!("{:?}", profile.store_role).to_lowercase();
-    let current = active_store_id(&c)?;
-    let url = get_setting(&c, "server_url")?.unwrap_or_default();
-    let token = get_setting(&c, "sync_token")?.unwrap_or_default();
-    if seeded && (!c.query_row("SELECT EXISTS(SELECT 1 FROM stores WHERE id=?1 AND code=?2 COLLATE NOCASE AND role=?3 AND is_active=1)",params![current,profile.store_code,role],|r|r.get::<_,bool>(0)).map_err(err)? || Uuid::parse_str(&current).is_err()) {return Err("La sucursal o el rol de la base no coincide con el perfil.".into())}
-    let mut signed = signed;
-    let signed_url = signed
-        .payload
-        .master_api_url
-        .trim()
-        .trim_end_matches('/')
-        .to_owned();
-    if !seeded {
-        let creds: StoreCredentialsSidecar = serde_json::from_str(
-            credentials
-                .as_deref()
-                .ok_or("Se requieren las credenciales de la sucursal.")?,
-        )
-        .map_err(err)?;
-        if !creds
-            .store_code
-            .eq_ignore_ascii_case(&signed.payload.store_code)
-        {
-            return Err("Credenciales de otra sucursal.".into());
-        }
-        signed.payload.store_id = creds.store_id;
-        c.execute(
-            "UPDATE stores SET code='UNUSED-BOOTSTRAP',is_active=0 WHERE id=?1",
-            [&current],
-        )
-        .map_err(err)?;
-        config::apply_profile(&c, &signed, false)?;
-        set_setting(&c, "sync_token", creds.bearer_token.trim())?;
-        if signed_url.is_empty() && !creds.master_api_url.trim().is_empty() {
-            set_setting(
-                &c,
-                "server_url",
-                creds.master_api_url.trim().trim_end_matches('/'),
-            )?;
-        }
-    } else {
-        config::apply_profile(&c, &signed, false)?;
-        if signed_url.is_empty() && !url.trim().is_empty() {
-            set_setting(&c, "server_url", url.trim().trim_end_matches('/'))?;
-        }
-        set_setting(&c, "sync_token", &token)?;
-    }
+    drop(c);
+    Ok(tmp)
+}
+
+fn finalize_seed(state:&AppState,j:&Connection,c:&Connection,installation:&str,signed_url:&str)->Result<()>{
     let d = cashier::Device::load(&c)?;
     if d.url.is_empty() || d.key.trim().is_empty() {
         return Err("Faltan servidor o credenciales de la sucursal.".into());
@@ -505,7 +495,7 @@ fn install_bundle_bytes(
     let trusted = if signed_url.is_empty() {
         d.url.as_str()
     } else {
-        signed_url.as_str()
+        signed_url
     };
     set_setting(&c, "server_url", trusted)?;
     j.execute(
@@ -521,8 +511,7 @@ fn install_bundle_bytes(
     set_setting(&c, "installed_bundle", &installation)?;
     c.execute("DELETE FROM cashier_cache", []).map_err(err)?;
     checkpoint(&c)?;
-    drop(c);
-    swap(state, &tmp.0, &j)
+    Ok(())
 }
 fn sha256_file_hex(path: &Path) -> Result<String> {
     let mut f = File::open(path).map_err(err)?;
@@ -902,6 +891,7 @@ pub async fn install_verified_package(
         .as_deref()
         .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
     let _guard = cashier::authorize(&state, nonce, "admin").await?;
+    if !local_path(&state.db_path) {return Err(CLOSED.into());}
     install_verified_package_headless(&state, &package_dir, expected_store_code.as_deref())
 }
 
@@ -912,6 +902,7 @@ pub async fn finish_setup(
     credentials_json: Option<String>,
 ) -> Result<()> {
     let _guard = cashier::authorize(&state, &cashier_nonce, "admin").await?;
+    if stage(&*state.conn()?)? != "hardware" { return Err(CLOSED.into()); }
     install_bundle(&state, None, credentials_json)
 }
 

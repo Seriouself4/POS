@@ -23,8 +23,12 @@ pub struct Snapshot {
     tickets: BTreeMap<i64, String>,
     cortes: BTreeMap<i64, String>,
     movements: BTreeMap<i64, String>,
+    #[serde(default)]
+    returned_abonos: BTreeMap<i64, String>,
     last_ticket: Option<i64>,
     last_corte: Option<i64>,
+    #[serde(default)]
+    stock_barcodes: std::collections::BTreeSet<String>,
     pub days: Daily,
 }
 
@@ -49,6 +53,7 @@ impl Snapshot {
             tickets: BTreeMap::new(),
             cortes: BTreeMap::new(),
             movements: BTreeMap::new(),
+            returned_abonos: BTreeMap::new(),
             last_ticket: s
                 .sales_tickets
                 .iter()
@@ -59,6 +64,12 @@ impl Snapshot {
                 .iter()
                 .max_by_key(|c| (c.opened_at, c.legacy_corte_id))
                 .map(|c| c.legacy_corte_id),
+            stock_barcodes: s
+                .products
+                .iter()
+                .filter(|p| p.stock_qty.is_some())
+                .map(|p| p.barcode.trim().to_owned())
+                .collect(),
             days: Daily::new(),
         };
         for t in &s.sales_tickets {
@@ -94,7 +105,10 @@ impl Snapshot {
                 .entry(m.created_at.date_naive().to_string())
                 .or_default();
             d.movements += 1;
-            d.movement_cents += m.amount_cents.cents();
+            d.movement_cents += m.amount_cents.cents().max(0);
+        }
+        for a in &s.returned_abonos {
+            insert(&mut result.returned_abonos, a.abono_id, a)?;
         }
         Ok(result)
     }
@@ -105,6 +119,7 @@ impl Snapshot {
             ("ticket", &self.tickets, &next.tickets),
             ("corte", &self.cortes, &next.cortes),
             ("movement", &self.movements, &next.movements),
+            ("returned abono", &self.returned_abonos, &next.returned_abonos),
         ] {
             for (id, digest) in baseline {
                 ensure!(
@@ -113,12 +128,35 @@ impl Snapshot {
                 );
             }
         }
+        ensure!(
+            self.stock_barcodes.is_subset(&next.stock_barcodes),
+            "missing baseline stock records: review required"
+        );
+        let mut seen = HashSet::new();
+        for product in &s.products {
+            ensure!(
+                !product.barcode.trim().is_empty() && seen.insert(product.barcode.trim()),
+                "missing or ambiguous barcode {}: review required",
+                product.barcode
+            );
+            ensure!(
+                !product.tracks_inventory || product.stock_qty.is_some(),
+                "missing stock for barcode {}",
+                product.barcode
+            );
+        }
         let last = s
             .cortes
             .iter()
             .max_by_key(|c| (c.opened_at, c.legacy_corte_id))
             .context("missing final corte")?;
         let close = last.closed_at.context("final corte is still open")?;
+        ensure!(
+            s.cortes.iter().all(|c| c
+                .closed_at
+                .is_some_and(|end| end >= c.opened_at && end <= close)),
+            "unfinished or inconsistent corte: review required"
+        );
         ensure!(
             s.sales_tickets.iter().all(|t| t.sold_at <= close)
                 && s.cash_movements.iter().all(|m| m.created_at <= close),
@@ -129,9 +167,16 @@ impl Snapshot {
                 continue;
             }
             ensure!(
+                t.returned_items.is_empty(),
+                "ticket {} has returned/refunded items: review required",
+                t.legacy_ticket_id
+            );
+            ensure!(
                 t.status == "completed"
                     && t.total_cents.cents() >= 0
                     && !t.items.is_empty()
+                    && !t.payments.is_empty()
+                    && t.payments.iter().all(|p| p.amount_cents.cents() >= 0)
                     && t.items
                         .iter()
                         .all(|i| i.quantity > 0 && i.line_total_cents.cents() >= 0),
@@ -139,13 +184,45 @@ impl Snapshot {
                 t.legacy_ticket_id
             );
             ensure!(
+                t.items
+                    .iter()
+                    .map(|line| i128::from(line.line_total_cents.cents()))
+                    .sum::<i128>()
+                    == i128::from(t.total_cents.cents()),
+                "ticket {} line variance: review refunds and discounts",
+                t.legacy_ticket_id
+            );
+            ensure!(
                 t.payments
                     .iter()
-                    .map(|p| p.amount_cents.cents())
-                    .sum::<i64>()
-                    == t.total_cents.cents(),
+                    .map(|p| i128::from(p.amount_cents.cents()))
+                    .sum::<i128>()
+                    == i128::from(t.total_cents.cents()),
                 "ticket {} payment variance",
                 t.legacy_ticket_id
+            );
+        }
+        for m in &s.cash_movements {
+            if self.movements.contains_key(&m.legacy_movement_id) {
+                continue;
+            }
+            ensure!(
+                m.amount_cents.cents() > 0
+                    && matches!(
+                        m.movement_type.as_str(),
+                        "in" | "out" | "layaway_payment"
+                    ),
+                "movement {} has non-positive amount or refund/unknown type ({}): review required",
+                m.legacy_movement_id,
+                m.movement_type
+            );
+        }
+        for a in &s.returned_abonos {
+            ensure!(
+                self.returned_abonos.contains_key(&a.abono_id),
+                "returned or refunded abono {} ({} cents): review required",
+                a.abono_id,
+                a.amount_cents.cents()
             );
         }
         Ok(())
@@ -200,7 +277,19 @@ pub async fn prepare(
     ensure!(!live, "branch already has POS activity");
     let revision: i64 = row.get("revision");
     let mut evidence: serde_json::Value = row.get("evidence");
-    let other:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM legacy_cutover WHERE store_id<>$1 AND (evidence->'baseline'->>'source_sha256'=$2 OR evidence->'final'->>'source_sha256'=$2))").bind(report.store_id).bind(source).fetch_one(&mut **tx).await?;
+    report.baseline_sha256 = evidence["baseline"]["source_sha256"]
+        .as_str()
+        .context("missing baseline digest")?
+        .to_owned();
+    report.source_sha256 = source.to_owned();
+    let other: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM legacy_cutover WHERE store_id<>$1 AND
+            (evidence->'baseline'->>'source_sha256'=$2 OR evidence->'final'->>'source_sha256'=$2))",
+    )
+    .bind(report.store_id)
+    .bind(source)
+    .fetch_one(&mut **tx)
+    .await?;
     ensure!(!other, "file belongs to another branch");
     let previous: Snapshot = serde_json::from_value(
         evidence
@@ -208,15 +297,28 @@ pub async fn prepare(
             .unwrap_or(&evidence["baseline"])
             .clone(),
     )?;
+    if source != previous.source_sha256 {
+        ensure!(
+            !evidence["superseded"]
+                .as_array()
+                .is_some_and(|history| history.iter().any(|digest| digest == source)),
+            "stale export: a newer branch snapshot has already been approved"
+        );
+    }
     let next = Snapshot::new(s, source)?;
+    report.previous_ticket = previous.last_ticket;
+    report.previous_corte = previous.last_corte;
     previous.compare(s, &next)?;
     verify_pg(tx, report.store_id, &previous.days).await?;
 
+    let extract_digest = fingerprint(s)?;
     if status == "reconciled" && source == previous.source_sha256 {
         ensure!(
-            next.tickets == previous.tickets
+            evidence["extract_sha256"].as_str() == Some(extract_digest.as_str())
+                && next.tickets == previous.tickets
                 && next.cortes == previous.cortes
-                && next.movements == previous.movements,
+                && next.movements == previous.movements
+                && next.returned_abonos == previous.returned_abonos,
             "source inconsistent with committed receipt"
         );
         report.approval = evidence["approval"]
@@ -255,8 +357,22 @@ pub async fn prepare(
         }
     }
     if report.resumed {
+        if let Some(committed) = evidence.get("gap") {
+            report.gap = serde_json::from_value(committed.clone())?;
+        }
         return Ok(None);
     }
+    if source != previous.source_sha256 {
+        if evidence.get("superseded").is_none() {
+            evidence["superseded"] = json!([]);
+        }
+        evidence["superseded"]
+            .as_array_mut()
+            .context("invalid cutover history")?
+            .push(json!(previous.source_sha256));
+    }
+    evidence["gap"] = json!(report.gap);
+    evidence["extract_sha256"] = json!(extract_digest);
     evidence["final"] = json!(next);
     evidence["approval"] = json!(report.approval);
     Ok(Some(evidence))

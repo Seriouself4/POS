@@ -97,7 +97,7 @@ function Get-DefaultCutoverState {
     }
 
     return [ordered]@{
-        schema_version                   = 2
+        schema_version                   = 3
         store_code                       = $code
         store_name                       = $storeName
         store_role                       = $storeRole
@@ -176,10 +176,14 @@ function ConvertTo-NormalizedCutoverState {
             if ([string]::IsNullOrWhiteSpace($storeName)) { $storeName = $info.name }
             if ([string]::IsNullOrWhiteSpace($storeRole)) { $storeRole = $info.role }
         } catch {}
-    }
+}
+$stage = [string](Get-ObjectPropertyValue -Object $Raw -Name "stage" -Default "select_store")
+if ($stage -in @("waiting_for_transfer","waiting_for_return","bundles_ready","capture_hardware","return_package_ready")) {
+    $stage = if ($applyState -eq "completed") { "verify_existing_enrollment" } else { "select_store" }
+}
 
     return [ordered]@{
-        schema_version                   = 2
+        schema_version                   = 3
         store_code                       = $storeCode
         store_name                       = $storeName
         store_role                       = $storeRole
@@ -187,7 +191,7 @@ function ConvertTo-NormalizedCutoverState {
         kit_tag                          = [string](Get-ObjectPropertyValue -Object $Raw -Name "kit_tag" -Default "")
         kit_sha256                       = [string](Get-ObjectPropertyValue -Object $Raw -Name "kit_sha256" -Default "")
         master_url                       = [string](Get-ObjectPropertyValue -Object $Raw -Name "master_url" -Default "")
-        stage                            = [string](Get-ObjectPropertyValue -Object $Raw -Name "stage" -Default "select_store")
+        stage = $stage
         apply_state                      = $applyState
         journal                          = Get-ObjectPropertyValue -Object $Raw -Name "journal" -Default $default.journal
         apply_started_at                 = [string](Get-ObjectPropertyValue -Object $Raw -Name "apply_started_at" -Default "")
@@ -815,10 +819,10 @@ function Get-ApprovedOfflineInstallerCatalog {
         },
         [PSCustomObject][ordered]@{
             tool             = "postgresql"
-            label_es         = "PostgreSQL 16 o 18 (psql, pg_dump, pg_restore)"
-            patterns         = @("postgresql-16*windows-x64*.exe", "postgresql-18*windows-x64*.exe", "postgresql-*windows-x64*.exe")
-            suggested_file   = "postgresql-16.*-windows-x64.exe"
-            winget_id        = "PostgreSQL.PostgreSQL.16"
+            label_es         = "PostgreSQL 18 o 16 (psql, pg_dump, pg_restore)"
+            patterns         = @("postgresql-18*windows-x64*.exe", "postgresql-16*windows-x64*.exe", "postgresql-*windows-x64*.exe")
+            suggested_file   = "postgresql-18.*-windows-x64.exe"
+            winget_id        = "PostgreSQL.PostgreSQL.18"
             roles            = @("master")
         },
         [PSCustomObject][ordered]@{
@@ -901,26 +905,28 @@ function Add-PosCutoverToolPaths {
     )
 
     $candidates = @(
-        (Join-Path $WorkDir "tools"),
         "C:\POS\tools\bin",
+        (Join-Path (Join-Path $WorkDir "tools") "bin"),
+        (Join-Path $WorkDir "tools"),
         "C:\POS\tools",
+        "C:\Program Files\PostgreSQL\18\bin",
         "C:\Program Files\Tailscale"
     )
     foreach ($pgRoot in @("C:\Program Files\PostgreSQL", "C:\Program Files (x86)\PostgreSQL")) {
         if (Test-Path -LiteralPath $pgRoot -PathType Container) {
             Get-ChildItem -LiteralPath $pgRoot -Directory -ErrorAction SilentlyContinue |
-                Sort-Object Name -Descending |
+                Sort-Object -Property @{ Expression = { $v = 0; if ([int]::TryParse($_.Name, [ref]$v)) { $v } else { -1 } }; Descending = $true }, @{ Expression = { $_.Name }; Descending = $true } |
                 ForEach-Object { $candidates += (Join-Path $_.FullName "bin") }
         }
     }
     $wingetRoots = @()
     if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-        $localWinget = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet"
+        $localWinget = Join-Path (Join-Path $env:LOCALAPPDATA "Microsoft") "WinGet"
         $wingetRoots += (Join-Path $localWinget "Links")
         $wingetRoots += (Join-Path $localWinget "Packages")
     }
     if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
-        $progWinget = Join-Path $env:ProgramData "Microsoft\WinGet"
+        $progWinget = Join-Path (Join-Path $env:ProgramData "Microsoft") "WinGet"
         $wingetRoots += (Join-Path $progWinget "Packages")
     }
     foreach ($root in $wingetRoots) {
@@ -948,13 +954,343 @@ function Add-PosCutoverToolPaths {
     }
 }
 
+function Resolve-PsqlExecutable {
+    [CmdletBinding()]
+    param()
+
+    $cmd = Get-Command psql.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source) -and (Test-Path -LiteralPath $cmd.Source -PathType Leaf)) {
+        return $cmd.Source
+    }
+    $candidates = @("C:\Program Files\PostgreSQL\18\bin")
+    foreach ($pgRoot in @("C:\Program Files\PostgreSQL", "C:\Program Files (x86)\PostgreSQL")) {
+        if (Test-Path -LiteralPath $pgRoot -PathType Container) {
+            Get-ChildItem -LiteralPath $pgRoot -Directory -ErrorAction SilentlyContinue |
+                Sort-Object -Property @{ Expression = { $v = 0; if ([int]::TryParse($_.Name, [ref]$v)) { $v } else { -1 } }; Descending = $true }, @{ Expression = { $_.Name }; Descending = $true } |
+                ForEach-Object { $candidates += (Join-Path $_.FullName "bin") }
+        }
+    }
+    foreach ($dir in ($candidates | Select-Object -Unique)) {
+        $exe = Join-Path $dir "psql.exe"
+        if (Test-Path -LiteralPath $exe -PathType Leaf) {
+            return $exe
+        }
+    }
+    return ""
+}
+
+function Set-PosToolsBinAcl {
+    [CmdletBinding()]
+    param(
+        [string]$Path = "C:\POS\tools\bin"
+    )
+
+    $parent = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrWhiteSpace($parent)) {
+        if (Test-Path -LiteralPath $parent) {
+            if (([System.IO.File]::GetAttributes($parent) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Ruta de herramientas insegura (punto de reanálisis): $parent"
+            }
+        } else {
+            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        }
+    }
+
+    if (Test-Path -LiteralPath $Path) {
+        if (([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Ruta de herramientas insegura (punto de reanálisis): $Path"
+        }
+        if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+            throw "La ruta de herramientas no es un directorio: $Path"
+        }
+    } else {
+        New-Item -ItemType Directory -Force -Path $Path | Out-Null
+    }
+
+    if (([System.IO.File]::GetAttributes($Path) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Ruta de herramientas insegura (punto de reanálisis): $Path"
+    }
+
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $systemSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
+    $adminsSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
+    $usersSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-545")
+    $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit"
+    $prop = [System.Security.AccessControl.PropagationFlags]::None
+    $allow = [System.Security.AccessControl.AccessControlType]::Allow
+
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($systemSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($adminsSid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow)))
+    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($usersSid, [System.Security.AccessControl.FileSystemRights]::ReadAndExecute, $inherit, $prop, $allow)))
+    $acl.SetOwner($adminsSid)
+    Set-Acl -LiteralPath $Path -AclObject $acl
+    return $Path
+}
+
+function New-PosManagedDatabasePassword {
+    [CmdletBinding()]
+    param(
+        [int]$Length = 32
+    )
+
+    if ($Length -lt 16) { $Length = 16 }
+    $alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+    $maxByte = [int]([Math]::Floor(256 / $alphabet.Length) * $alphabet.Length)
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    try {
+        $chars = New-Object System.Collections.Generic.List[char]
+        $buf = New-Object byte[] 64
+        while ($chars.Count -lt $Length) {
+            $rng.GetBytes($buf)
+            foreach ($b in $buf) {
+                if ([int]$b -lt $maxByte) {
+                    $chars.Add($alphabet[[int]$b % $alphabet.Length])
+                    if ($chars.Count -ge $Length) { break }
+                }
+            }
+        }
+        return (-join $chars.ToArray())
+    } finally {
+        $rng.Dispose()
+    }
+}
+
+function Install-PosOfflineTool {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Tool,
+        [Parameter(Mandatory = $true)]
+        [string]$InstallerPath,
+        [string]$WorkDir = "C:\POS",
+        [string]$SecretFile = ""
+    )
+
+    if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
+        throw "No se encontró el instalador offline para '$Tool': $InstallerPath"
+    }
+
+    if ([string]::IsNullOrWhiteSpace($SecretFile)) {
+        $SecretFile = Join-Path (Join-Path $WorkDir "keys") "master-db.dpapi"
+    }
+
+    $toolLower = $Tool.Trim().ToLowerInvariant()
+    $ext = [System.IO.Path]::GetExtension($InstallerPath).ToLowerInvariant()
+
+    if ($toolLower -eq "zstd" -or $toolLower -eq "age") {
+        $toolsBin = Set-PosToolsBinAcl -Path "C:\POS\tools\bin"
+        $wanted = if ($toolLower -eq "zstd") { @("zstd.exe") } else { @("age.exe", "age-keygen.exe") }
+
+        if ($ext -eq ".zip") {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $resolvedBin = [System.IO.Path]::GetFullPath($toolsBin).TrimEnd('\') + '\'
+            $extracted = @{}
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($InstallerPath)
+            try {
+                foreach ($entry in $zip.Entries) {
+                    $fullName = [string]$entry.FullName
+                    $norm = $fullName -replace '\\', '/'
+                    if ([string]::IsNullOrWhiteSpace($norm)) { continue }
+                    if ($norm.StartsWith("/") -or $norm -match '^[A-Za-z]:' -or (($norm -split '/') -contains '..')) {
+                        throw "Entrada ZIP insegura ('$fullName') en $InstallerPath."
+                    }
+                    if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+                    $entryLower = $entry.Name.ToLowerInvariant()
+                    if ($wanted -contains $entryLower) {
+                        $destPath = Join-Path $toolsBin $entryLower
+                        $resolvedDest = [System.IO.Path]::GetFullPath($destPath)
+                        if (-not $resolvedDest.StartsWith($resolvedBin, [System.StringComparison]::OrdinalIgnoreCase)) {
+                            throw "Ruta de extracción insegura para '$entryLower'."
+                        }
+                        if ((Test-Path -LiteralPath $destPath) -and (([System.IO.File]::GetAttributes($destPath) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                            throw "Archivo destino inseguro (punto de reanálisis): $destPath"
+                        }
+                        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
+                        $extracted[$entryLower] = $true
+                    }
+                }
+            } finally {
+                $zip.Dispose()
+            }
+            foreach ($req in $wanted) {
+                if (-not $extracted.ContainsKey($req)) {
+                    throw "El archivo ZIP '$InstallerPath' no contiene '$req'."
+                }
+            }
+            Set-PosToolsBinAcl -Path $toolsBin | Out-Null
+            return $toolsBin
+        }
+
+        if ($ext -eq ".exe") {
+            if ($toolLower -eq "zstd") {
+                $destPath = Join-Path $toolsBin "zstd.exe"
+                if ((Test-Path -LiteralPath $destPath) -and (([System.IO.File]::GetAttributes($destPath) -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)) {
+                    throw "Archivo destino inseguro (punto de reanálisis): $destPath"
+                }
+                Copy-Item -LiteralPath $InstallerPath -Destination $destPath -Force
+                Set-PosToolsBinAcl -Path $toolsBin | Out-Null
+                return $toolsBin
+            }
+            throw "Para age utilice el archivo ZIP oficial (age-*-windows-amd64.zip) que incluye age.exe y age-keygen.exe."
+        }
+
+        throw "Formato de instalador offline no admitido para '$Tool': $InstallerPath"
+    }
+
+    if ($toolLower -eq "tailscale") {
+        if ($ext -eq ".msi") {
+            $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", ('"' + $InstallerPath + '"'), "/qn", "/norestart") -Wait -PassThru
+            if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+                throw "El instalador MSI de Tailscale falló (código $($proc.ExitCode))."
+            }
+            return $InstallerPath
+        }
+        if ($ext -eq ".exe") {
+            $proc = Start-Process -FilePath $InstallerPath -ArgumentList @("/install", "/quiet", "/norestart") -Wait -PassThru
+            if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+                throw "El instalador de Tailscale falló (código $($proc.ExitCode))."
+            }
+            return $InstallerPath
+        }
+        throw "Formato de instalador offline no admitido para Tailscale: $InstallerPath"
+    }
+
+    if ($toolLower -eq "postgresql") {
+        if ($ext -ne ".exe") {
+            throw "Formato de instalador offline no admitido para PostgreSQL: $InstallerPath"
+        }
+
+        $existingPgServices = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "postgresql*" })
+        $pgPortAlreadyOpen = $false
+        $tcp = $null
+        try {
+            $tcp = New-Object System.Net.Sockets.TcpClient
+            $iar = $tcp.BeginConnect("127.0.0.1", 5432, $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne(800, $false)) {
+                $tcp.EndConnect($iar)
+                $pgPortAlreadyOpen = $true
+            }
+        } catch {} finally {
+            if ($null -ne $tcp) { $tcp.Close() }
+        }
+        $hadExistingPg = ($existingPgServices.Count -gt 0 -or $pgPortAlreadyOpen)
+
+        if ($hadExistingPg) {
+            Add-PosCutoverToolPaths -WorkDir $WorkDir
+            if (-not [string]::IsNullOrWhiteSpace((Resolve-PsqlExecutable))) {
+                return $InstallerPath
+            }
+            throw "Ya existe una instancia o servicio de PostgreSQL en este equipo. Verifique la instalación existente sin sobrescribir la base."
+        }
+
+        $pgPass = New-PosManagedDatabasePassword
+        $optDir = Join-Path ([System.IO.Path]::GetTempPath()) ("pos-pg-opt-" + [Guid]::NewGuid().ToString("N"))
+        $optFile = Join-Path $optDir "pg-options.txt"
+        try {
+            $acl = New-Object System.Security.AccessControl.DirectorySecurity
+            $acl.SetAccessRuleProtection($true, $false)
+            $inherit = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit"
+            $prop = [System.Security.AccessControl.PropagationFlags]::None
+            $allow = [System.Security.AccessControl.AccessControlType]::Allow
+            foreach ($sidText in @("S-1-5-18", "S-1-5-32-544")) {
+                $sid = New-Object System.Security.Principal.SecurityIdentifier($sidText)
+                $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, [System.Security.AccessControl.FileSystemRights]::FullControl, $inherit, $prop, $allow)))
+            }
+            $acl.SetOwner((New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")))
+            [System.IO.Directory]::CreateDirectory($optDir, $acl) | Out-Null
+            Set-Acl -LiteralPath $optDir -AclObject $acl
+
+            $optLines = @(
+                "mode=unattended",
+                "unattendedmodeui=none",
+                "superpassword=$pgPass",
+                "serverport=5432",
+                "disable-components=pgAdmin,stackbuilder"
+            )
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($optFile, ($optLines -join "`r`n") + "`r`n", $utf8NoBom)
+
+            $proc = Start-Process -FilePath $InstallerPath -ArgumentList @("--optionfile", ('"' + $optFile + '"')) -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+                throw "El instalador desatendido de PostgreSQL falló (código $($proc.ExitCode))."
+            }
+        } finally {
+            if (Test-Path -LiteralPath $optFile -PathType Leaf) {
+                try { [System.IO.File]::WriteAllBytes($optFile, (New-Object byte[] 64)) } catch {}
+                Remove-Item -LiteralPath $optFile -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $optDir -PathType Container) {
+                Remove-Item -LiteralPath $optDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        Add-PosCutoverToolPaths -WorkDir $WorkDir
+        $psqlExe = Resolve-PsqlExecutable
+        if ([string]::IsNullOrWhiteSpace($psqlExe)) {
+            throw "PostgreSQL finalizó pero no se encontró psql.exe."
+        }
+
+        $dbUrl = "postgresql://postgres:{0}@127.0.0.1:5432/pos_master" -f [System.Uri]::EscapeDataString($pgPass)
+        $loginState = "DB_UNAVAILABLE"
+        for ($attempt = 0; $attempt -lt 10; $attempt++) {
+            $loginState = Test-PosDatabaseLogin -Url $dbUrl
+            if ($loginState -eq "OK" -or $loginState -eq "DB_MISSING") { break }
+            Start-Sleep -Seconds 2
+        }
+
+        if ($loginState -eq "DB_MISSING") {
+            $target = Parse-PostgresUrl -Url $dbUrl
+            $target.Database = "postgres"
+            $before = Set-PgEnvVars -Parsed $target
+            $prevTimeout = $env:PGCONNECT_TIMEOUT
+            $prevLocale = $env:LC_ALL
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $env:PGCONNECT_TIMEOUT = '5'
+                $env:LC_ALL = 'C'
+                'CREATE DATABASE "pos_master";' | & $psqlExe -w -X -q -v ON_ERROR_STOP=1 2>$null | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    throw "No se pudo crear la base inicial pos_master."
+                }
+            } finally {
+                $ErrorActionPreference = $prevEap
+                Clear-PgEnvVars -Previous $before
+                $env:PGCONNECT_TIMEOUT = $prevTimeout
+                $env:LC_ALL = $prevLocale
+            }
+            $loginState = Test-PosDatabaseLogin -Url $dbUrl
+        }
+
+        if ($loginState -ne "OK") {
+            throw "PostgreSQL se instaló pero no se pudo validar pos_master ($loginState)."
+        }
+
+        if (-not (Get-Command Save-ProtectedMasterDbUrl -ErrorAction SilentlyContinue)) {
+            $secretStorePath = Join-Path $PSScriptRoot "secret-store.ps1"
+            if (Test-Path -LiteralPath $secretStorePath -PathType Leaf) {
+                . $secretStorePath
+            }
+        }
+        if (Get-Command Save-ProtectedMasterDbUrl -ErrorAction SilentlyContinue) {
+            Save-ProtectedMasterDbUrl -SecretFile $SecretFile -DatabaseUrl $dbUrl | Out-Null
+        }
+        return $InstallerPath
+    }
+
+    throw "Herramienta offline desconocida: $Tool"
+}
+
 function Read-PosDatabaseUrl {
     Write-Host "PostgreSQL local 127.0.0.1:5432/pos_master. No use la dirección de sincronización Tailscale."
     $values = @()
     foreach ($pair in @("Servidor|127.0.0.1","Puerto|5432","Usuario|postgres","Base|pos_master")) {
         $label, $default = $pair.Split('|')
         $value = Read-Host "$label [$default]"
+        if ($null -eq $value) { $value = "" }
         if ($value -match '[\x00-\x1f\x7f]') { throw "DB_INPUT: Hay caracteres de control." }
+        $value = $value.Trim()
         if (-not $value) { $value = $default }
         $values += $value
     }
@@ -962,10 +1298,11 @@ function Read-PosDatabaseUrl {
     if ($server -notmatch '^[a-zA-Z0-9.-]+$' -or $port -notmatch '^\d{1,5}$' -or [int]$port -lt 1 -or [int]$port -gt 65535 -or
         $db -notmatch '^[A-Za-z_][A-Za-z0-9_-]*$' -or [string]::IsNullOrWhiteSpace($user)) { throw "DB_INPUT: Revise servidor, puerto, usuario y base." }
     $secure = Read-Host "Contraseña (clic derecho para pegar en PowerShell 5.1, vacía para cancelar)" -AsSecureString
+    if ($null -eq $secure) { throw "DB_INPUT: Entrada vacía o caracteres de control." }
     $pass = [Net.NetworkCredential]::new("", $secure).Password
-    if (-not $pass -or $pass -match '[\x00-\x1f\x7f]') { throw "DB_INPUT: Entrada vacía o caracteres de control." }
+    if ([string]::IsNullOrEmpty($pass) -or $pass -match '[\x00-\x1f\x7f]') { throw "DB_INPUT: Entrada vacía o caracteres de control." }
     if ($pass -match '[<>]' -and (Read-Host "¿La contraseña contiene literalmente < o >? [S/N]") -ine "S") { throw "Cancelado." }
-    return ("postgresql://{0}:{1}@{2}:{3}/{4}" -f [Uri]::EscapeDataString($user), [Uri]::EscapeDataString($pass), $server, $port, $db)
+    return ("postgresql://{0}:{1}@{2}:{3}/{4}" -f [Uri]::EscapeDataString($user), [Uri]::EscapeDataString($pass), $server, $port, [Uri]::EscapeDataString($db))
 }
 
 function Test-PosDatabaseLogin {
@@ -973,22 +1310,25 @@ function Test-PosDatabaseLogin {
     $parsed = Parse-PostgresUrl -Url $Url
     if (-not $parsed.Database -or -not $parsed.User -or -not $parsed.Password -or
         $parsed.Database -match '[=\x00-\x1f]' -or $parsed.Password -match '[\x00-\x1f\x7f]') { throw "DB_INPUT: Verifique la credencial." }
-    $client = Get-Command psql.exe -CommandType Application -ErrorAction SilentlyContinue
-    if (-not $client) { throw "DB_TOOLS: Instale psql." }
+    $psqlExe = Resolve-PsqlExecutable
+    if ([string]::IsNullOrWhiteSpace($psqlExe)) { throw "DB_TOOLS: Instale psql." }
     $prev = Set-PgEnvVars -Parsed $parsed
     $timeout = $env:PGCONNECT_TIMEOUT
     $locale = $env:LC_ALL
+    $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
         $env:PGCONNECT_TIMEOUT = '5'
         $env:LC_ALL = 'C'
-        $lines = & $client.Source -w -X -qAt -v ON_ERROR_STOP=1 -c 'SELECT current_database()' 2>&1
-        if ($LASTEXITCODE -eq 0 -and ($lines -ccontains $parsed.Database)) { return "OK" }
+        $lines = & $psqlExe -w -X -qAt -v ON_ERROR_STOP=1 -c 'SELECT current_database()' 2>&1
+        $trimmedLines = @($lines | ForEach-Object { ([string]$_).Trim() })
+        if ($LASTEXITCODE -eq 0 -and ($trimmedLines -ccontains $parsed.Database)) { return "OK" }
         $message = $lines | Out-String
-        if ($message -match 'authentication failed|no password supplied|autenticaci.n|contrase.a') { return "DB_AUTH" }
+        if ($message -match 'authentication failed|no password supplied|role .* does not exist|rol .* no existe|autenticaci.n|contrase.a') { return "DB_AUTH" }
         if ($message -match 'database .* does not exist|base de datos .* no existe') { return "DB_MISSING" }
         return "DB_UNAVAILABLE"
     } finally {
+        $ErrorActionPreference = $prevEap
         Clear-PgEnvVars -Previous $prev
         $env:PGCONNECT_TIMEOUT = $timeout
         $env:LC_ALL = $locale
@@ -1013,16 +1353,27 @@ function Resolve-PosDatabaseLogin {
             if ((Read-Host "No existe $name en $($target.Host). ¿Crear esta base vacía? [S/N]") -ine "S") {
                 throw "Cancelado. La credencial anterior se conserva."
             }
+            $psqlExe = Resolve-PsqlExecutable
+            if ([string]::IsNullOrWhiteSpace($psqlExe)) { throw "DB_TOOLS: Instale psql." }
             $target.Database = "postgres"
             $before = Set-PgEnvVars -Parsed $target
+            $prevTimeout = $env:PGCONNECT_TIMEOUT
+            $prevLocale = $env:LC_ALL
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
             try {
+                $env:PGCONNECT_TIMEOUT = '5'
+                $env:LC_ALL = 'C'
                 $query = 'CREATE DATABASE "' + $name + '";'
-                $query | & psql.exe -w -X -q -v ON_ERROR_STOP=1 2>$null | Out-Null
-                if ($LASTEXITCODE) { throw "DB_CREATE" }
+                $query | & $psqlExe -w -X -q -v ON_ERROR_STOP=1 2>$null | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "DB_CREATE" }
             } catch {
                 throw "DB_CREATE: Verifique el permiso para crear bases."
             } finally {
+                $ErrorActionPreference = $prevEap
                 Clear-PgEnvVars -Previous $before
+                $env:PGCONNECT_TIMEOUT = $prevTimeout
+                $env:LC_ALL = $prevLocale
             }
             $category = Test-PosDatabaseLogin -Url $candidate
         }
@@ -1036,6 +1387,15 @@ function Resolve-PosDatabaseLogin {
             $cached = $false
             continue
         }
-        throw "$category - Verifique el servicio, la base y la contraseña. Use -ResetDbUrl para corregir la credencial."
+        if ($category -eq "DB_AUTH") {
+            throw "DB_AUTH: Autenticación rechazada por PostgreSQL. Use -ResetDbUrl para corregir la credencial."
+        }
+        if ($category -eq "DB_MISSING") {
+            throw "DB_MISSING: La base de datos configurada no existe en PostgreSQL."
+        }
+        if ($category -eq "DB_UNAVAILABLE") {
+            throw "DB_UNAVAILABLE: No se pudo conectar al servicio PostgreSQL. Verifique que el servicio esté iniciado."
+        }
+        throw "${category}: Verifique el servicio, la base y la contraseña. Use -ResetDbUrl para corregir la credencial."
     }
 }

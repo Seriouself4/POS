@@ -12,7 +12,7 @@ import {
   updateSupervisorPin,
   updateSyncConfig,
 } from '../lib/ipc';
-import { useCan } from '../lib/session';
+import { protectedInvoke, useCan } from '../lib/session';
 import type { LabelPrinterConfigDto, StoreStatusDto } from '../types/pos';
 
 interface ConfigViewProps {
@@ -54,6 +54,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
   const [supervisorName, setSupervisorName] = useState('');
   const [savingPin, setSavingPin] = useState(false);
 
+  const [queues, setQueues] = useState<string[]>([]);
   const [printerName, setPrinterName] = useState(storeStatus.printerName ?? '');
   const [serialPort, setSerialPort] = useState('');
   const [cashDrawerEnabled, setCashDrawerEnabled] = useState(
@@ -544,9 +545,19 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
             style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
           >
             <div className="field">
+              <button type="button" className="btn" onClick={async () => {
+                try {
+                  const printers = await protectedInvoke<string[]>('local_printers');
+                  setQueues(printers);
+                  if (!printers.length) onNotify('No se detectaron impresoras locales.', true);
+                } catch (e) { onNotify(String(e), true); }
+              }}>Buscar impresoras locales</button>
+              <datalist id="local-queues">
+                {queues.map(queue => <option key={queue} value={queue} />)}
+              </datalist>
               <label htmlFor="cfg-printer-name">Nombre de impresora</label>
               <input
-                id="cfg-printer-name"
+                id="cfg-printer-name" list="local-queues"
                 type="text"
                 value={printerName}
                 onChange={(e) => setPrinterName(e.target.value)}
@@ -582,6 +593,13 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               >
                 {savingPrinter ? 'Guardando...' : 'Guardar Configuración'}
               </button>
+              <button type="button" className="btn" disabled={savingPrinter}
+                onClick={async () => {
+                  try {
+                    await protectedInvoke('test_receipt_printer');
+                    onNotify('Prueba enviada a la impresora guardada.');
+                  } catch (e) { onNotify(String(e), true); }
+                }}>Probar impresora guardada</button>
             </div>
           </form>
         </div>
@@ -600,7 +618,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                 Nombre de impresora de etiquetas
               </label>
               <input
-                id="cfg-label-printer-name"
+                id="cfg-label-printer-name" list="local-queues"
                 type="text"
                 value={labelPrinterName}
                 onChange={(e) => setLabelPrinterName(e.target.value)}

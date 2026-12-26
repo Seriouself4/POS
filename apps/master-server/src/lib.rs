@@ -3,4 +3,5 @@
 pub mod auth;
 pub mod backup;
 pub mod crypto;
+pub mod enrollment;
 pub mod routes;

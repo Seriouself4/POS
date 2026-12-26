@@ -2,10 +2,7 @@
 .SYNOPSIS
     Prepara, inspecciona, aprueba y aplica la migración de producción para 3 tiendas (master, store2, store3).
 .DESCRIPTION
-    Valida transferencias firmadas (transfer-manifest.json + store-profile.json), copia
-    exportados Firebird a copias privadas escribibles, ejecuta fdb-migrator inspect/apply
-    sin exponer DATABASE_URL en argumentos de línea de comandos ni transcripciones, verifica
-    los 4 artefactos obligatorios de cada paquete USB y genera return-package-manifest.json.
+Importa tres exportaciones locales en copias privadas y verifica el comprobante de PostgreSQL.
     Compatible estrictamente con Windows PowerShell 5.1.
 #>
 [CmdletBinding()]
@@ -21,9 +18,7 @@ param(
     [string]$InstallerPath,
     [string]$CodigosPath,
     [string]$KitRoot,
-    [string]$TransferRoot,
     [string]$ApprovalPath,
-    [string]$SessionId,
     [string]$BuildCommit,
     [string]$CutoffAt,
     [switch]$ConfirmNoPostFreezeSales,
@@ -31,12 +26,14 @@ param(
     [switch]$DryRun,
     [switch]$SqliteOnly,
     [switch]$ResetDbUrl,
-    [switch]$Apply
+    [switch]$Apply,
+    [switch]$ElevatedRelaunch
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
+$launchArguments = $PSBoundParameters
 
 $commonPath = Join-Path $PSScriptRoot "cutover-common.ps1"
 $secretStorePath = Join-Path $PSScriptRoot "secret-store.ps1"
@@ -150,216 +147,93 @@ function Read-JsonFile {
     return ($raw | ConvertFrom-Json)
 }
 
-function Assert-StoreProfileFile {
+function Test-SafeZipArchive {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$ProfilePath,
+        [string]$ZipPath,
         [Parameter(Mandatory = $true)]
-        $StoreInfo
+        [string]$CheckDriveDir,
+        [string]$Context = "archivo ZIP"
     )
 
-    $profile = Read-JsonFile -Path $ProfilePath
-    $payload = Get-ObjectPropertyValue -Object $profile -Name "payload" -Default $null
-    if ($null -eq $payload) {
-        throw "El perfil '$ProfilePath' no contiene el objeto 'payload'."
-    }
-    $profileCode = [string](Get-ObjectPropertyValue -Object $payload -Name "store_code" -Default "")
-    $profileRole = [string](Get-ObjectPropertyValue -Object $payload -Name "store_role" -Default "")
-    if ($profileCode.Trim().ToLowerInvariant() -ne $StoreInfo.code) {
-        throw "Perfil intercambiado en '$ProfilePath': store_code='$profileCode', esperado '$($StoreInfo.code)'."
-    }
-    if (-not [string]::IsNullOrWhiteSpace($profileRole) -and ($profileRole.Trim().ToLowerInvariant() -ne $StoreInfo.role)) {
-        throw "Rol inválido en perfil '$ProfilePath': store_role='$profileRole', esperado '$($StoreInfo.role)'."
-    }
-    return $profile
-}
-
-function Resolve-EffectiveTransferRoot {
-    param(
-        [string]$ExplicitTransferRoot,
-        [string]$BaseWorkDir,
-        [string]$ResolvedKitRoot
-    )
-
-    if (-not [string]::IsNullOrWhiteSpace($ExplicitTransferRoot)) {
-        if (-not (Test-Path -LiteralPath $ExplicitTransferRoot -PathType Container)) {
-            throw "No se encontró la carpeta -TransferRoot indicada: '$ExplicitTransferRoot'"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        [long]$totalBytes = 0
+        foreach ($entry in $archive.Entries) {
+            if ($entry.FullName -match '(^[\\/]|:|(^|[\\/])\.\.([\\/]|$))') {
+                throw "Ruta insegura dentro de ${Context}: '$($entry.FullName)'."
+            }
+            $totalBytes += [long]$entry.Length
         }
-        return (Resolve-Path -LiteralPath $ExplicitTransferRoot).Path
-    }
-
-    $autoCandidates = @(
-        (Join-Path $BaseWorkDir "transfer"),
-        (Join-Path $ResolvedKitRoot "transfer")
-    ) | Select-Object -Unique
-    foreach ($dir in $autoCandidates) {
-        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
-        $manifests = @(Get-ChildItem -LiteralPath $dir -Filter "transfer-manifest.json" -Recurse -File -ErrorAction SilentlyContinue)
-        if ($manifests.Count -gt 0) {
-            return (Resolve-Path -LiteralPath $dir).Path
-        }
-    }
-    return ""
-}
-
-function Validate-TransferBundle {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$RootDir,
-        [string]$ExpectedSessionId = ""
-    )
-
-    $allStores = Get-AllStores
-    $allManifests = @(Get-ChildItem -LiteralPath $RootDir -Filter "transfer-manifest.json" -Recurse -File -ErrorAction SilentlyContinue)
-    if ($allManifests.Count -eq 0) {
-        throw "No se encontró ningún transfer-manifest.json dentro de '$RootDir'."
-    }
-
-    $byCode = @{}
-    foreach ($mf in $allManifests) {
-        $mObj = Read-JsonFile -Path $mf.FullName
-        $mCode = [string](Get-ObjectPropertyValue -Object $mObj -Name "store_code" -Default "")
-        $mCodeNorm = $mCode.Trim().ToLowerInvariant()
-        if ([string]::IsNullOrWhiteSpace($mCodeNorm)) {
-            throw "transfer-manifest.json sin store_code: '$($mf.FullName)'"
-        }
-        if (-not $byCode.ContainsKey($mCodeNorm)) {
-            $byCode[$mCodeNorm] = @()
-        }
-        $byCode[$mCodeNorm] += [PSCustomObject]@{
-            ManifestPath = $mf.FullName
-            ManifestDir  = $mf.DirectoryName
-            Manifest     = $mObj
-        }
-    }
-
-    $validated = @{}
-    $seenExportHashes = @{}
-    $seenSessionIds = @()
-    $parsedTimestamps = @()
-
-    foreach ($st in $allStores) {
-        $storeDir = Join-Path $RootDir $st.code
-        if (-not (Test-Path -LiteralPath $storeDir -PathType Container)) {
-            throw "Falta la carpeta de transferencia para '$($st.name)' ($($st.code)): '$storeDir'."
-        }
-
-        $folderManifests = @(Get-ChildItem -LiteralPath $storeDir -Filter "transfer-manifest.json" -Recurse -File -ErrorAction SilentlyContinue)
-        if ($folderManifests.Count -eq 0) {
-            throw "Falta transfer-manifest.json para '$($st.name)' ($($st.code)) en '$storeDir'."
-        }
-        if ($folderManifests.Count -gt 1) {
-            throw "Ambigüedad: se encontraron múltiples transfer-manifest.json para '$($st.name)' ($($st.code)) en '$storeDir'."
-        }
-
-        if ($byCode.ContainsKey($st.code) -and $byCode[$st.code].Count -gt 1) {
-            throw "Ambigüedad: existen múltiples transfer-manifest.json con store_code='$($st.code)' en '$RootDir'."
-        }
-
-        $manifestPath = $folderManifests[0].FullName
-        $manifestDir = $folderManifests[0].DirectoryName
-        $manifest = Read-JsonFile -Path $manifestPath
-
-        $mCode = ([string](Get-ObjectPropertyValue -Object $manifest -Name "store_code" -Default "")).Trim().ToLowerInvariant()
-        $mRole = ([string](Get-ObjectPropertyValue -Object $manifest -Name "store_role" -Default "")).Trim().ToLowerInvariant()
-        if ($mCode -ne $st.code) {
-            throw "Tienda intercambiada en '$manifestPath': store_code='$mCode', carpeta esperada '$($st.code)'."
-        }
-        if ($mRole -ne $st.role) {
-            throw "Rol inválido en '$manifestPath': store_role='$mRole', esperado '$($st.role)'."
-        }
-
-        $profilePath = Join-Path $manifestDir "store-profile.json"
-        $null = Assert-StoreProfileFile -ProfilePath $profilePath -StoreInfo $st
-        $expectedProfileSha = ([string](Get-ObjectPropertyValue -Object $manifest -Name "profile_sha256" -Default "")).Trim().ToLowerInvariant()
-        if ([string]::IsNullOrWhiteSpace($expectedProfileSha)) {
-            throw "Falta profile_sha256 en '$manifestPath'."
-        }
-        $actualProfileSha = Get-FileSha256Lower -Path $profilePath
-        if ($actualProfileSha -ne $expectedProfileSha) {
-            throw "SHA-256 inválido para store-profile.json de '$($st.code)' (esperado $expectedProfileSha, real $actualProfileSha)."
-        }
-
-        $mSessionId = ([string](Get-ObjectPropertyValue -Object $manifest -Name "session_id" -Default "")).Trim()
-        if (-not [string]::IsNullOrWhiteSpace($ExpectedSessionId) -and ($mSessionId -ne $ExpectedSessionId.Trim())) {
-            throw "session_id obsoleto o distinto para '$($st.code)': '$mSessionId' (esperado '$($ExpectedSessionId.Trim())')."
-        }
-        if (-not [string]::IsNullOrWhiteSpace($mSessionId)) {
-            $seenSessionIds += $mSessionId
-        }
-
-        $capturedAtStr = ([string](Get-ObjectPropertyValue -Object $manifest -Name "captured_at" -Default "")).Trim()
-        $capturedDto = [DateTimeOffset]::MinValue
-        if ([string]::IsNullOrWhiteSpace($capturedAtStr) -or -not [DateTimeOffset]::TryParse($capturedAtStr, [ref]$capturedDto)) {
-            throw "captured_at faltante o inválido en '$manifestPath': '$capturedAtStr'."
-        }
-
-        $exportFile = ([string](Get-ObjectPropertyValue -Object $manifest -Name "export_file" -Default "")).Trim()
-        $exportShaExpected = ([string](Get-ObjectPropertyValue -Object $manifest -Name "export_sha256" -Default "")).Trim().ToLowerInvariant()
-        $exportCapturedAtStr = ([string](Get-ObjectPropertyValue -Object $manifest -Name "export_captured_at" -Default "")).Trim()
-        if ([string]::IsNullOrWhiteSpace($exportFile) -or [string]::IsNullOrWhiteSpace($exportShaExpected)) {
-            throw "Falta export_file o export_sha256 en '$manifestPath' para '$($st.name)' ($($st.code))."
-        }
-
-        $exportPath = Join-Path $manifestDir $exportFile
-        if (-not (Test-Path -LiteralPath $exportPath -PathType Leaf)) {
-            throw "No se encontró el exportado declarado '$exportFile' para '$($st.code)' en '$manifestDir'."
-        }
-        $extraExports = @(Get-ChildItem -LiteralPath $manifestDir -File -ErrorAction SilentlyContinue | Where-Object {
-            $_.Extension -imatch '^\.(fdb|fbk|zip)$' -and $_.Name -ine $exportFile
-        })
-        if ($extraExports.Count -gt 0) {
-            throw "Ambigüedad: hay múltiples archivos exportados en '$manifestDir' para '$($st.code)'."
-        }
-
-        $actualExportSha = Get-FileSha256Lower -Path $exportPath
-        if ($actualExportSha -ne $exportShaExpected) {
-            throw "SHA-256 inválido para el exportado '$exportFile' de '$($st.code)' (esperado $exportShaExpected, real $actualExportSha)."
-        }
-        if ($seenExportHashes.ContainsKey($actualExportSha)) {
-            throw "Exportado duplicado: '$($st.code)' tiene el mismo SHA-256 que '$($seenExportHashes[$actualExportSha])'."
-        }
-        $seenExportHashes[$actualExportSha] = $st.code
-
-        $exportDto = $capturedDto
-        if (-not [string]::IsNullOrWhiteSpace($exportCapturedAtStr)) {
-            if (-not [DateTimeOffset]::TryParse($exportCapturedAtStr, [ref]$exportDto)) {
-                throw "export_captured_at inválido en '$manifestPath': '$exportCapturedAtStr'."
+        $rootPath = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($CheckDriveDir))
+        if (-not [string]::IsNullOrWhiteSpace($rootPath)) {
+            $disk = New-Object System.IO.DriveInfo($rootPath)
+            if ($totalBytes -gt ($disk.AvailableFreeSpace / 2)) {
+                throw "Espacio insuficiente en disco para descomprimir ${Context}."
             }
         }
-        $parsedTimestamps += $exportDto
+    } finally {
+        $archive.Dispose()
+    }
+}
 
-        $validated[$st.code] = [PSCustomObject]@{
-            StoreCode        = $st.code
-            StoreName        = $st.name
-            StoreRole        = $st.role
-            ManifestPath     = $manifestPath
-            ProfilePath      = $profilePath
-            ExportPath       = $exportPath
-            ExportSha256     = $actualExportSha
-            ProfileSha256    = $actualProfileSha
-            SessionId        = $mSessionId
-            CapturedAt       = $capturedAtStr
-            ExportCapturedAt = if (-not [string]::IsNullOrWhiteSpace($exportCapturedAtStr)) { $exportCapturedAtStr } else { $capturedAtStr }
-            MasterUrl        = ([string](Get-ObjectPropertyValue -Object $manifest -Name "master_url" -Default "")).Trim()
-            BuildCommitSha   = ([string](Get-ObjectPropertyValue -Object $manifest -Name "build_commit_sha" -Default "")).Trim()
+function Assert-ValidCodigosPath {
+    param(
+        [string]$Path,
+        [string]$CheckDriveDir
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return
+    }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "No se encontró la ruta de códigos indicada: '$Path'"
+    }
+    $resolved = (Resolve-Path -LiteralPath $Path).Path
+    if (Test-Path -LiteralPath $resolved -PathType Leaf) {
+        if ([System.IO.Path]::GetExtension($resolved) -ine ".zip") {
+            throw "La ruta de códigos debe ser una carpeta o un archivo .zip: '$resolved'"
+        }
+        Test-SafeZipArchive -ZipPath $resolved -CheckDriveDir $CheckDriveDir -Context "ZIP de códigos '$resolved'"
+    } elseif (-not (Test-Path -LiteralPath $resolved -PathType Container)) {
+        throw "La ruta de códigos no es una carpeta ni un archivo .zip válido: '$resolved'"
+    }
+}
+
+function Request-MigrationElevationIfNeeded {
+    if ($DryRun -or [Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+        return
+    }
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        return
+    }
+    if ($NonInteractive) {
+        throw "Se requieren privilegios de Administrador para ejecutar la migración en modo no interactivo."
+    }
+    if ($ElevatedRelaunch) {
+        throw "No se obtuvieron privilegios de Administrador tras la elevación. Ejecute PowerShell como Administrador e intente de nuevo."
+    }
+    Write-Host "Solicitando elevación UAC de Administrador..." -ForegroundColor Yellow
+    $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ('"' + $PSCommandPath + '"'), "-ElevatedRelaunch")
+    foreach ($kv in $launchArguments.GetEnumerator()) {
+        if ($kv.Key -ieq "PostgresUrl" -or $kv.Key -ieq "ElevatedRelaunch") { continue }
+        if ($kv.Value -is [switch]) {
+            if ($kv.Value.IsPresent) { $argList += "-$($kv.Key)" }
+        } else {
+            $escaped = ($kv.Value.ToString()).Replace('"', '\"')
+            $argList += "-$($kv.Key)"
+            $argList += "`"$escaped`""
         }
     }
-
-    $uniqueSessions = @($seenSessionIds | Select-Object -Unique)
-    if ($uniqueSessions.Count -gt 1) {
-        throw "Las 3 tiendas tienen session_id incompatibles: $($uniqueSessions -join ', ')."
+    try {
+        $elevated = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait -PassThru
+    } catch {
+        Write-Host "Elevación UAC cancelada o rechazada. Haga clic derecho en el lanzador y seleccione 'Ejecutar como administrador'." -ForegroundColor Red
+        exit 1
     }
-
-    if ($parsedTimestamps.Count -eq 3) {
-        $minTs = ($parsedTimestamps | Sort-Object)[0]
-        $maxTs = ($parsedTimestamps | Sort-Object)[2]
-        if (($maxTs - $minTs).TotalHours -gt 24) {
-            throw "Las marcas de captura de las 3 tiendas difieren por más de 24 horas ($($minTs.ToString('o')) vs $($maxTs.ToString('o')))."
-        }
-    }
-
-    return $validated
+    exit $elevated.ExitCode
 }
 
 function Resolve-CodigosZip {
@@ -372,9 +246,7 @@ function Resolve-CodigosZip {
 
     $selected = $null
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
-        if (-not (Test-Path -LiteralPath $ExplicitPath)) {
-            throw "No se encontró la ruta de códigos indicada: '$ExplicitPath'"
-        }
+        Assert-ValidCodigosPath -Path $ExplicitPath -CheckDriveDir (Split-Path -Parent $SnapshotZipPath)
         $selected = (Resolve-Path -LiteralPath $ExplicitPath).Path
     } elseif (-not $NoPrompt -and [Environment]::UserInteractive) {
         $selected = Select-FolderViaDialog `
@@ -387,9 +259,7 @@ function Resolve-CodigosZip {
     }
 
     if (Test-Path -LiteralPath $selected -PathType Leaf) {
-        if ([System.IO.Path]::GetExtension($selected) -ine ".zip") {
-            throw "La ruta de códigos debe ser una carpeta o un archivo .zip: '$selected'"
-        }
+        Assert-ValidCodigosPath -Path $selected -CheckDriveDir (Split-Path -Parent $SnapshotZipPath)
         return [PSCustomObject]@{ ZipPath = $selected; SourcePath = $selected; IsTemp = $false }
     }
 
@@ -420,43 +290,6 @@ function Resolve-StoreFdb {
             throw "No se encontró el archivo indicado para '$StoreLabel': '$ExplicitPath'"
         }
         return (Resolve-Path -LiteralPath $ExplicitPath).Path
-    }
-
-    $patternsByStore = @{
-        master = @("master*.fdb", "master*.fbk", "master*.zip", "tienda1*.fdb", "tienda1*.fbk", "tienda1*.zip", "principal*.fdb", "principal*.fbk")
-        store2 = @("store2*.fdb", "store2*.fbk", "store2*.zip", "tienda2*.fdb", "tienda2*.fbk", "tienda2*.zip", "sucursal2*.fdb", "sucursal2*.fbk")
-        store3 = @("store3*.fdb", "store3*.fbk", "store3*.zip", "tienda3*.fdb", "tienda3*.fbk", "tienda3*.zip", "sucursal3*.fdb", "sucursal3*.fbk")
-    }
-
-    if (-not [string]::IsNullOrWhiteSpace($ResolvedKitRoot) -and (Test-Path -LiteralPath $ResolvedKitRoot -PathType Container)) {
-        $patterns = $patternsByStore[$StoreKey]
-        $matches = @()
-        if ($patterns) {
-            foreach ($pat in $patterns) {
-                $hits = Get-ChildItem -LiteralPath $ResolvedKitRoot -Filter $pat -File -ErrorAction SilentlyContinue | Where-Object {
-                    $_.Name -notlike 'POS-Production-Kit*.zip' -and
-                    $_.Name -notlike 'POS-LocalTest*.zip' -and
-                    $_.Name -notlike 'Firebird-*.zip'
-                }
-                if ($hits) { $matches += $hits }
-            }
-        }
-        $matches = @($matches | Sort-Object -Property FullName -Unique)
-        if ($matches.Count -gt 1) {
-            throw "Ambigüedad: se encontraron múltiples archivos candidatos para '$StoreLabel' en '$ResolvedKitRoot'."
-        }
-        if ($matches.Count -eq 1) {
-            $detected = $matches[0].FullName
-            if ($NoPrompt) {
-                return $detected
-            }
-            Write-Host ""
-            Write-Host "[$StoreLabel] Archivo detectado en '$ResolvedKitRoot': $detected" -ForegroundColor Cyan
-            $useDetected = Read-Host "¿Usar este archivo para ${StoreLabel}? [S/n] (Enter = Sí)"
-            if ([string]::IsNullOrWhiteSpace($useDetected) -or $useDetected -match '^[SsYy]$') {
-                return $detected
-            }
-        }
     }
 
     if ($NoPrompt) {
@@ -502,10 +335,68 @@ function Copy-FirebirdRuntimeFiles {
     }
 }
 
+function Test-Firebird13FilesPresent {
+    param([string]$TargetDir)
+    $missing = @()
+    foreach ($rel in (Get-Firebird13Files)) {
+        $p = Join-Path $TargetDir $rel
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+            $missing += $rel
+        }
+    }
+    return $missing
+}
+
+function Assert-Firebird13FilesPresent {
+    param([string]$TargetDir)
+    $missing = @(Test-Firebird13FilesPresent -TargetDir $TargetDir)
+    if ($missing.Count -gt 0) {
+        throw ("Faltan archivos requeridos del runtime Firebird 2.5.9 Win32 en '$TargetDir': " + ($missing -join ", "))
+    }
+}
+
 function Expand-FirebirdZip {
     param([string]$ZipPath, [string]$FbembedDir, [string]$MigratorDir)
     Write-Host "Extrayendo '$ZipPath' en '$FbembedDir'..." -ForegroundColor Cyan
-    Expand-Archive -LiteralPath $ZipPath -DestinationPath $FbembedDir -Force
+    New-Item -ItemType Directory -Force -Path $FbembedDir | Out-Null
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    $destFull = [System.IO.Path]::GetFullPath($FbembedDir)
+    $destPrefix = $destFull.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        [long]$totalBytes = 0
+        foreach ($entry in $archive.Entries) {
+            if ($entry.FullName -match '(^[\\/]|:|(^|[\\/])\.\.([\\/]|$))') {
+                throw "Ruta insegura dentro del ZIP de Firebird: '$($entry.FullName)'."
+            }
+            $candidatePath = [System.IO.Path]::GetFullPath((Join-Path $destFull $entry.FullName))
+            if (-not $candidatePath.StartsWith($destPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Ruta fuera de destino dentro del ZIP de Firebird: '$($entry.FullName)'."
+            }
+            $totalBytes += [long]$entry.Length
+        }
+        $rootPath = [System.IO.Path]::GetPathRoot($destFull)
+        if (-not [string]::IsNullOrWhiteSpace($rootPath)) {
+            $disk = New-Object System.IO.DriveInfo($rootPath)
+            if ($totalBytes -gt ($disk.AvailableFreeSpace / 2)) {
+                throw "Espacio insuficiente para extraer '$ZipPath' en '$FbembedDir'."
+            }
+        }
+        foreach ($entry in $archive.Entries) {
+            $targetPath = [System.IO.Path]::GetFullPath((Join-Path $destFull $entry.FullName))
+            if ($entry.FullName.EndsWith("/") -or $entry.FullName.EndsWith("\")) {
+                New-Item -ItemType Directory -Force -Path $targetPath | Out-Null
+                continue
+            }
+            $parentDir = Split-Path -Parent $targetPath
+            if (-not [string]::IsNullOrWhiteSpace($parentDir) -and -not (Test-Path -LiteralPath $parentDir -PathType Container)) {
+                New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
+            }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $targetPath, $true)
+        }
+    } finally {
+        $archive.Dispose()
+    }
     $foundDll = Get-ChildItem -LiteralPath $FbembedDir -Filter "fbembed.dll" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $foundDll) {
         throw "El archivo ZIP '$ZipPath' no contiene fbembed.dll."
@@ -514,6 +405,7 @@ function Expand-FirebirdZip {
         Copy-FirebirdRuntimeFiles -SourceDir $foundDll.DirectoryName -TargetDir $FbembedDir
     }
     Copy-FirebirdRuntimeFiles -SourceDir $FbembedDir -TargetDir $MigratorDir
+    Assert-Firebird13FilesPresent -TargetDir $MigratorDir
 }
 
 function Ensure-FirebirdWin32Dlls {
@@ -524,10 +416,12 @@ function Ensure-FirebirdWin32Dlls {
         if (-not (Test-Path -LiteralPath $fbclientInMigrator -PathType Leaf)) {
             Copy-Item -LiteralPath $fbembedInMigrator -Destination $fbclientInMigrator -Force
         }
-        if ((-not (Test-Path -LiteralPath (Join-Path $FbembedDir "fbembed.dll") -PathType Leaf)) -or (-not (Test-Path -LiteralPath (Join-Path $FbembedDir "fbclient.dll") -PathType Leaf))) {
-            Copy-FirebirdRuntimeFiles -SourceDir $MigratorDir -TargetDir $FbembedDir
+        if ((Test-Firebird13FilesPresent -TargetDir $MigratorDir).Count -eq 0) {
+            if ((Test-Firebird13FilesPresent -TargetDir $FbembedDir).Count -gt 0) {
+                Copy-FirebirdRuntimeFiles -SourceDir $MigratorDir -TargetDir $FbembedDir
+            }
+            return
         }
-        return
     }
     $dllDirs = @(
         $FbembedDir,
@@ -542,7 +436,9 @@ function Ensure-FirebirdWin32Dlls {
         if (Test-Path -LiteralPath (Join-Path $dir "fbembed.dll") -PathType Leaf) {
             Copy-FirebirdRuntimeFiles -SourceDir $dir -TargetDir $FbembedDir
             Copy-FirebirdRuntimeFiles -SourceDir $dir -TargetDir $MigratorDir
-            return
+            if ((Test-Firebird13FilesPresent -TargetDir $MigratorDir).Count -eq 0) {
+                return
+            }
         }
     }
     $zipDirs = @($FbembedDir, $WorkDir, $ResolvedKitRoot, $PSScriptRoot)
@@ -556,7 +452,7 @@ function Ensure-FirebirdWin32Dlls {
         }
     }
     if (-not $NoPrompt) {
-        Write-Host "[AVISO] Falta fbembed.dll (Firebird 2.5.9 Win32 Embedded) en '$MigratorDir'." -ForegroundColor Yellow
+        Write-Host "[AVISO] Falta el paquete completo de Firebird 2.5.9 Win32 Embedded (13 archivos) en '$MigratorDir'." -ForegroundColor Yellow
         Write-Host "  [D] Descargar Firebird-2.5.9.27139-0_Win32_embed.zip desde GitHub oficial"
         Write-Host "  [B] Seleccionar ZIP o fbembed.dll manualmente"
         Write-Host "  [C] Cancelar"
@@ -580,12 +476,13 @@ function Ensure-FirebirdWin32Dlls {
                     $srcDir = Split-Path -Parent $picked
                     Copy-FirebirdRuntimeFiles -SourceDir $srcDir -TargetDir $FbembedDir
                     Copy-FirebirdRuntimeFiles -SourceDir $srcDir -TargetDir $MigratorDir
+                    Assert-Firebird13FilesPresent -TargetDir $MigratorDir
                     return
                 }
             }
         }
     }
-    throw "Falta fbembed.dll (Firebird 2.5.9 Win32 Embedded) para fdb-migrator.exe en '$MigratorDir'."
+    Assert-Firebird13FilesPresent -TargetDir $MigratorDir
 }
 
 function Resolve-Migrator {
@@ -712,17 +609,20 @@ function Import-ExportedDbToRaw {
         if ($ext -eq ".zip") {
             New-Item -ItemType Directory -Force -Path $tempWorkDir | Out-Null
             Write-Host "[$StoreKey] Extrayendo archivo ZIP '$SourcePath'..." -ForegroundColor Cyan
-            Expand-Archive -LiteralPath $SourcePath -DestinationPath $tempWorkDir -Force
-            $innerMatches = @(Get-ChildItem -LiteralPath $tempWorkDir -Recurse -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.Extension -imatch '^\.(fdb|fbk)$' })
-            if ($innerMatches.Count -eq 0) {
-                throw "El archivo ZIP '$SourcePath' para '$StoreKey' no contiene ningún archivo .fdb ni .fbk."
-            }
-            if ($innerMatches.Count -gt 1) {
-                throw "Ambigüedad: el archivo ZIP '$SourcePath' para '$StoreKey' contiene múltiples archivos .fdb/.fbk."
-            }
-            $inner = $innerMatches[0]
-            if ($inner.Extension -ieq ".fbk") {
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = [IO.Compression.ZipFile]::OpenRead($SourcePath)
+try {
+    $matchesDb = @($archive.Entries | Where-Object { $_.FullName -match '\.(fdb|fbk)$' })
+    if ($matchesDb.Count -ne 1) { throw "El ZIP debe contener una sola base .fdb o .fbk." }
+    $entry = $matchesDb[0]
+    if ($entry.FullName -match '(^[\\/]|:|(^|[\\/])\.\.([\\/]|$))') { throw "Ruta de archivo ZIP insegura." }
+    $disk = New-Object IO.DriveInfo([IO.Path]::GetPathRoot($tempWorkDir))
+    if ($entry.Length -gt $disk.AvailableFreeSpace / 2) { throw "Espacio insuficiente para descomprimir la base." }
+    $destination = Join-Path $tempWorkDir ("source" + [IO.Path]::GetExtension($entry.Name))
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination)
+    $inner = Get-Item -LiteralPath $destination
+} finally { $archive.Dispose() }
+            if ($inner.Extension -eq ".fbk") {
                 $fdbToCopy = Restore-FbkToTempFdb -FbkPath $inner.FullName -MigratorDir $MigratorDir -TempDir $tempWorkDir
             } else {
                 $fdbToCopy = $inner.FullName
@@ -903,6 +803,60 @@ function Get-OptionalApprovalCsvSha {
     return $null
 }
 
+function Assert-ApplyStateIdle {
+    param($State)
+    if ($State.apply_state -eq "idle") {
+        return
+    }
+    if ($State.apply_state -eq "completed") {
+        throw "APPLY_INTERRUPTED: La migración inicial ya fue completada y verificada en Blanco (apply_state='completed'). Nunca reinicie una base con datos ni repita la migración inicial; consulte el diagnóstico o continúe con el paso pendiente."
+    }
+    if ($State.apply_state -eq "started") {
+        throw "APPLY_INTERRUPTED: cutover-state.json indica apply_state='started' (iniciado: $($State.apply_started_at)). Detenga y reconcilie antes de reintentar."
+    }
+    throw "APPLY_INTERRUPTED: cutover-state.json indica apply_state='$($State.apply_state)'. Consulte el diagnóstico de Blanco sin repetir la importación."
+}
+
+function Assert-ApprovedInputs {
+    if (-not [string]::IsNullOrWhiteSpace($initial.store_code) -and $initial.store_code -ne "master") {
+        throw "Este registro pertenece a otra tienda ('$($initial.store_code)'), no a Blanco (master)."
+    }
+    if (-not (Test-Path -LiteralPath $resolvedApprovalPath -PathType Leaf)) {
+        throw "No se encontró el archivo de aprobación '$resolvedApprovalPath'."
+    }
+    if ($initial.stage -ne "plan_approved" -or -not $initial.approval_manifest_sha256 -or
+        (Get-FileSha256Lower -Path $resolvedApprovalPath) -ne $initial.approval_manifest_sha256) {
+        throw "Falta la aprobación registrada para esta instalación."
+    }
+    $approved = Read-JsonFile -Path $resolvedApprovalPath
+    $manifest = Join-Path $planDir "plan-manifest.json"
+    $snapshot = Join-Path $planDir "plan-snapshot.json"
+    $reviewCsv = Join-Path $planDir "cleanup-review.csv"
+    foreach ($reqFile in @($manifest, $snapshot, $reviewCsv)) {
+        if (-not (Test-Path -LiteralPath $reqFile -PathType Leaf)) {
+            throw "Falta un archivo requerido del plan aprobado: '$reqFile'."
+        }
+    }
+    if ((Get-FileSha256Lower -Path $manifest) -ne $approved.plan_manifest_sha256 -or
+        (Get-FileSha256Lower -Path $snapshot) -ne $approved.plan_snapshot_sha256 -or
+        (Get-FileSha256Lower -Path $reviewCsv) -ne $approved.cleanup_review_sha256 -or
+        (Get-OptionalApprovalCsvSha -PlanDir $planDir) -ne $approved.cleanup_approved_sha256 -or
+        $approved.no_post_freeze_sales_confirmed -ne $true -or $approved.cleanup_mode -ne "catalog_cleanup" -or
+        $approved.build_commit -ne $effectiveBuildCommit -or $approved.input_hashes.Count -ne 3) {
+        throw "El plan o las decisiones de limpieza cambiaron. Repita la inspección."
+    }
+    foreach ($code in $storeCodes) {
+        $source = @($approved.input_hashes | Where-Object { $_.store_code -eq $code })
+        $copy = Join-Path $rawDir ($code + "-PDVDATA.FDB")
+        if (-not (Test-Path -LiteralPath $copy -PathType Leaf)) {
+            throw "Falta la copia privada de la base de ${code}: '$copy'. Repita la inspección."
+        }
+        if ($source.Count -ne 1 -or $source[0].path -ne $copy -or (Get-FileSha256Lower -Path $copy) -ne $source[0].sha256) {
+            throw "Cambió la base de $code. Repita la inspección."
+        }
+    }
+}
+
 $effectiveMode = $Mode
 if ($Apply.IsPresent -and $Mode -eq "Interactive") {
     $effectiveMode = "Apply"
@@ -915,8 +869,6 @@ $sqliteDir = Join-Path $migRoot "sqlite"
 $reconcileDir = Join-Path $migRoot "reconcile-labels"
 $logsDir = Join-Path $migRoot "logs"
 $fbembedDir = Join-Path $WorkDir "fbembed"
-$bundlesRoot = Join-Path $WorkDir "usb-bundles"
-$profilesRoot = Join-Path $WorkDir "profiles"
 $keysDir = Join-Path $WorkDir "keys"
 $secretFile = Join-Path $keysDir "master-db.dpapi"
 $allStores = Get-AllStores
@@ -934,35 +886,37 @@ if (-not [string]::IsNullOrWhiteSpace($BuildCommit)) {
     $effectiveBuildCommit = "unknown"
 }
 $effectiveCutoffAt = if (-not [string]::IsNullOrWhiteSpace($CutoffAt)) { $CutoffAt.Trim() } else { Get-CutoverUtcNowIso }
-$effectiveSessionId = if (-not [string]::IsNullOrWhiteSpace($SessionId)) { $SessionId.Trim() } else { "" }
 
-if (-not $DryRun) { Assert-CutoverAdministrator }
+Request-MigrationElevationIfNeeded
+Add-PosCutoverToolPaths -WorkDir $WorkDir
 $migrationWriter = Enter-CutoverWriter -WorkDir $WorkDir
 try {
 $initial = Read-CutoverState -WorkDir $WorkDir
-if ($initial.apply_state -ne "idle") {
-    throw "APPLY_INTERRUPTED: Ya existe una migración. Consulte el diagnóstico de Blanco sin repetir la importación."
-}
-foreach ($d in @($WorkDir, $migRoot, $rawDir, $planDir, $sqliteDir, $reconcileDir, $logsDir, $fbembedDir, $bundlesRoot, $profilesRoot, $keysDir)) {
+Assert-ApplyStateIdle -State $initial
+foreach ($d in @($WorkDir, $migRoot, $rawDir, $planDir, $sqliteDir, $reconcileDir, $logsDir, $fbembedDir, $keysDir)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
-foreach ($s in $storeCodes) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $bundlesRoot $s) | Out-Null
-}
-
-$secretValues = @()
 $prevPosFbWin32Dir = $env:POS_FB_WIN32_DIR
 $hasPrevPosFbWin32Dir = Test-Path Env:POS_FB_WIN32_DIR
 $pgUrlPlain = ""
 $pgParsedForCleanup = $null
+$secretValues = @()
 
 try {
     Write-Host "=== Preparación de Migración de Producción (3 Tiendas, modo: $effectiveMode) ===" -ForegroundColor Cyan
     Write-RedactedLog -WorkDir $WorkDir -Message "Iniciando prepare-production-migration.ps1 (modo=$effectiveMode, dry_run=$($DryRun.IsPresent))." | Out-Null
 
-    $effectiveTransferRoot = Resolve-EffectiveTransferRoot -ExplicitTransferRoot $TransferRoot -BaseWorkDir $WorkDir -ResolvedKitRoot $resolvedKitRoot
-    $captureTimesByStore = @{}
-    $transferBundle = $null
+$captureTimesByStore = @{}
+$resume = $false
+if ($effectiveMode -eq "Interactive" -and -not $NonInteractive -and $initial.stage -eq "plan_approved" -and $initial.apply_state -eq "idle") {
+    try {
+        Assert-ApprovedInputs
+        $resume = (Read-Host "Continuar con la migración aprobada (S/N)") -match '^[SsYy]$'
+    } catch {
+        Write-Warning ("La aprobación ya no coincide con los archivos o el plan (" + $_.Exception.Message + "). Inspeccione las tres exportaciones otra vez.")
+    }
+    if ($resume) { $effectiveMode = "Apply" }
+}
 
     if ($effectiveMode -eq "Inspect" -or $effectiveMode -eq "Interactive") {
         $migratorExe = Resolve-Migrator -ExplicitPath $MigratorPath -BaseWorkDir $WorkDir -ResolvedKitRoot $resolvedKitRoot -NoPrompt:$NonInteractive
@@ -970,35 +924,9 @@ try {
         $env:POS_FB_WIN32_DIR = $migratorDir
 
         $rawPaths = @{}
+Write-Host "Seleccione una exportación por tienda. Confirme la asignación antes de aplicar."
         $rawHashes = @{}
 
-        if (-not [string]::IsNullOrWhiteSpace($effectiveTransferRoot)) {
-            Write-Host "Validando transferencias en '$effectiveTransferRoot'..." -ForegroundColor Cyan
-            $transferBundle = Validate-TransferBundle -RootDir $effectiveTransferRoot -ExpectedSessionId $effectiveSessionId
-            foreach ($st in $allStores) {
-                $entry = $transferBundle[$st.code]
-                $captureTimesByStore[$st.code] = $entry.ExportCapturedAt
-                if ([string]::IsNullOrWhiteSpace($effectiveSessionId) -and -not [string]::IsNullOrWhiteSpace($entry.SessionId)) {
-                    $effectiveSessionId = $entry.SessionId
-                }
-                if ($effectiveBuildCommit -eq "unknown" -and -not [string]::IsNullOrWhiteSpace($entry.BuildCommitSha)) {
-                    $effectiveBuildCommit = $entry.BuildCommitSha
-                }
-
-                $dstProfileDir = Join-Path $profilesRoot $st.code
-                New-Item -ItemType Directory -Force -Path $dstProfileDir | Out-Null
-                $dstProfile = Join-Path $dstProfileDir "store-profile.json"
-                if (Test-Path -LiteralPath $dstProfile -PathType Leaf) {
-                    $null = Assert-StoreProfileFile -ProfilePath $dstProfile -StoreInfo $st
-                }
-                Copy-Item -LiteralPath $entry.ProfilePath -Destination $dstProfile -Force
-
-                $rawDst = Join-Path $rawDir ($st.code + "-PDVDATA.FDB")
-                $rawHash = Import-ExportedDbToRaw -StoreKey $st.code -SourcePath $entry.ExportPath -RawCopyPath $rawDst -MigratorDir $migratorDir
-                $rawPaths[$st.code] = $rawDst
-                $rawHashes[$st.code] = $rawHash
-            }
-        } else {
             $fdbSources = @{
                 master = Resolve-StoreFdb -StoreKey "master" -StoreLabel "Blanco (master)" -ExplicitPath $MasterFdb -ResolvedKitRoot $resolvedKitRoot -NoPrompt:$NonInteractive
                 store2 = Resolve-StoreFdb -StoreKey "store2" -StoreLabel "Gómez Palacio (store2)" -ExplicitPath $Store2Fdb -ResolvedKitRoot $resolvedKitRoot -NoPrompt:$NonInteractive
@@ -1013,14 +941,22 @@ try {
                     throw "Archivo duplicado: '$($st.code)' tiene el mismo SHA-256 que '$($seenSourceHashes[$srcSha])'."
                 }
                 $seenSourceHashes[$srcSha] = $st.code
-                $captureTimesByStore[$st.code] = (Get-Item -LiteralPath $src).LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
+$captureTimesByStore[$st.code] = (Get-Item -LiteralPath $src).LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
+if ($src.StartsWith($migRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Seleccione originales fuera de la carpeta de migración."
+}
+$disk = New-Object IO.DriveInfo([IO.Path]::GetPathRoot($rawDir))
+if ($disk.AvailableFreeSpace -lt 3 * (Get-Item -LiteralPath $src).Length) { throw "Espacio insuficiente para migrar $($st.name)." }
+Write-Host "$($st.name) -> $src ($srcSha)"
 
                 $rawDst = Join-Path $rawDir ($st.code + "-PDVDATA.FDB")
                 $rawHash = Import-ExportedDbToRaw -StoreKey $st.code -SourcePath $src -RawCopyPath $rawDst -MigratorDir $migratorDir
                 $rawPaths[$st.code] = $rawDst
                 $rawHashes[$st.code] = $rawHash
-            }
-        }
+}
+if (@($rawHashes.Values | Select-Object -Unique).Count -ne 3) {
+    throw "Dos copias privadas contienen la misma base."
+}
 
         Write-Host ""
         Write-Host "Ejecutando fdb-migrator inspect --catalog-cleanup para las 3 tiendas..." -ForegroundColor Cyan
@@ -1063,7 +999,7 @@ try {
                 Write-Host "Falta confirmación -ConfirmNoPostFreezeSales; se detiene antes de aprobar." -ForegroundColor Yellow
                 return
             }
-            $freezeAns = Read-Host "¿Confirma que NO ocurrieron ventas después del cierre/freeze en las 3 tiendas? (S/N)"
+            $freezeAns = Read-Host "¿Confirma que NO ocurrieron ventas después del cierre/freeze en Blanco? (S/N)"
             if ($freezeAns -match '^[SsYy]$') {
                 $noPostFreezeConfirmed = $true
             } else {
@@ -1083,7 +1019,7 @@ try {
         }
 
         if (-not $ownerApproved) {
-            Write-Host "Plan rechazado por el operador. Saliendo sin escribir en DB, SQLite ni bundles." -ForegroundColor Cyan
+            Write-Host "Plan rechazado por el operador. Saliendo sin escribir en DB, SQLite ni credenciales." -ForegroundColor Cyan
             Write-RedactedLog -WorkDir $WorkDir -Message "Plan de inspección rechazado; cero escrituras." | Out-Null
             return
         }
@@ -1097,6 +1033,7 @@ try {
             cutoff_at                      = [string](Get-ObjectPropertyValue -Object $planManifest -Name "cutoff_at" -Default $effectiveCutoffAt)
             input_hashes                   = Get-ObjectPropertyValue -Object $planManifest -Name "input_hashes" -Default @()
             plan_snapshot_sha256           = [string](Get-ObjectPropertyValue -Object $planManifest -Name "plan_snapshot_sha256" -Default "")
+plan_manifest_sha256           = Get-FileSha256Lower -Path $planManifestPath
             cleanup_review_sha256          = [string](Get-ObjectPropertyValue -Object $planManifest -Name "cleanup_review_sha256" -Default "")
             cleanup_approved_sha256        = $cleanupApprovedSha
             no_post_freeze_sales_confirmed = $true
@@ -1112,7 +1049,8 @@ try {
         if (-not [string]::IsNullOrWhiteSpace($effectiveBuildCommit) -and $effectiveBuildCommit -ne "unknown") {
             $state.kit_commit_sha = $effectiveBuildCommit
         }
-        Write-CutoverState -WorkDir $WorkDir -State $state | Out-Null
+Write-CutoverState -WorkDir $WorkDir -State $state | Out-Null
+$initial = $state
         Write-RedactedLog -WorkDir $WorkDir -Message "approval-manifest.json generado (sha256=$approvalSha)." | Out-Null
         Write-Host "Aprobación guardada en '$resolvedApprovalPath'." -ForegroundColor Green
 
@@ -1124,8 +1062,9 @@ try {
 
     # --- APPLY (reutilizando exactamente el plan inspeccionado y aprobado) ---
     $currentState = Read-CutoverState -WorkDir $WorkDir
-    if ($currentState.apply_state -ne "idle") {
-        throw "APPLY_INTERRUPTED: cutover-state.json indica apply_state='started' (iniciado: $($currentState.apply_started_at)). Detenga y reconcilie antes de reintentar."
+    Assert-ApplyStateIdle -State $currentState
+    if (-not [string]::IsNullOrWhiteSpace($CodigosPath)) {
+        Assert-ValidCodigosPath -Path $CodigosPath -CheckDriveDir $reconcileDir
     }
 
     $planManifestPath = Join-Path $planDir "plan-manifest.json"
@@ -1143,25 +1082,9 @@ try {
         throw "approval-manifest.json no confirma no_post_freeze_sales_confirmed=true."
     }
     $planManifest = Read-JsonFile -Path $planManifestPath
-    $effectiveBuildCommit = [string](Get-ObjectPropertyValue -Object $planManifest -Name "build_commit" -Default $effectiveBuildCommit)
+    
 
-    if (-not [string]::IsNullOrWhiteSpace($effectiveTransferRoot) -and $null -eq $transferBundle) {
-        $transferBundle = Validate-TransferBundle -RootDir $effectiveTransferRoot -ExpectedSessionId $effectiveSessionId
-        foreach ($st in $allStores) {
-            $entry = $transferBundle[$st.code]
-            if ([string]::IsNullOrWhiteSpace($effectiveSessionId) -and -not [string]::IsNullOrWhiteSpace($entry.SessionId)) {
-                $effectiveSessionId = $entry.SessionId
-            }
-            $dstProfileDir = Join-Path $profilesRoot $st.code
-            New-Item -ItemType Directory -Force -Path $dstProfileDir | Out-Null
-            $dstProfile = Join-Path $dstProfileDir "store-profile.json"
-            if (Test-Path -LiteralPath $dstProfile -PathType Leaf) {
-                $null = Assert-StoreProfileFile -ProfilePath $dstProfile -StoreInfo $st
-            }
-            Copy-Item -LiteralPath $entry.ProfilePath -Destination $dstProfile -Force
-        }
-    }
-
+    Assert-ApprovedInputs
     $migratorExe = Resolve-Migrator -ExplicitPath $MigratorPath -BaseWorkDir $WorkDir -ResolvedKitRoot $resolvedKitRoot -NoPrompt:$NonInteractive
     $migratorDir = Split-Path -Parent $migratorExe
     $env:POS_FB_WIN32_DIR = $migratorDir
@@ -1172,7 +1095,9 @@ try {
     } elseif (-not [string]::IsNullOrWhiteSpace($currentState.master_url)) {
         $effectiveServerUrl = $currentState.master_url
     } elseif (-not $NonInteractive) {
-        $effectiveServerUrl = Read-Host "Ingrese Server URL del Master por Tailscale (ej. http://100.64.0.1:8080)"
+$address = & tailscale.exe ip -4 | Select-Object -First 1
+if ($LASTEXITCODE -ne 0 -or $address -notmatch '^100\.\d+\.\d+\.\d+$') { throw "Inicie sesión en Tailscale." }
+$effectiveServerUrl = "http://"+$address+":8080"
     }
     if (-not $SqliteOnly -and [string]::IsNullOrWhiteSpace($effectiveServerUrl)) {
         throw "ServerUrl es obligatorio para exportar credenciales y URL de sincronización."
@@ -1253,13 +1178,19 @@ try {
         }
     } else {
         Write-Host "Ejecutando fdb-migrator apply hacia PostgreSQL (URL por stdin) y SQLite..." -ForegroundColor Cyan
-        $pgUrlPlain | & $migratorExe apply `
-            --catalog-cleanup `
-            --plan "$planDir" `
-            --approval-manifest "$resolvedApprovalPath" `
-            --postgres-url-stdin `
-            --server-url "$effectiveServerUrl" `
-            --export-sqlite-dir "$sqliteDir"
+        $savedOutputEncoding = $OutputEncoding
+        try {
+            $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+            $pgUrlPlain | & $migratorExe apply `
+                --catalog-cleanup `
+                --plan "$planDir" `
+                --approval-manifest "$resolvedApprovalPath" `
+                --postgres-url-stdin `
+                --server-url "$effectiveServerUrl" `
+                --export-sqlite-dir "$sqliteDir"
+        } finally {
+            $OutputEncoding = $savedOutputEncoding
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "fdb-migrator apply falló con código de salida $LASTEXITCODE"
         }
@@ -1277,11 +1208,17 @@ try {
             Write-Host ""
             Write-Host "Reconciliando carpeta de códigos (original intacta): $($codigosSource.SourcePath)" -ForegroundColor Cyan
             if (-not $SqliteOnly) {
-                $pgUrlPlain | & $migratorExe reconcile-labels `
-                    --zip "$($codigosSource.ZipPath)" `
-                    --postgres-url-stdin `
-                    --out-dir "$reconcileDir" `
-                    --apply
+                $savedOutputEncoding = $OutputEncoding
+                try {
+                    $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+                    $pgUrlPlain | & $migratorExe reconcile-labels `
+                        --zip "$($codigosSource.ZipPath)" `
+                        --postgres-url-stdin `
+                        --out-dir "$reconcileDir" `
+                        --apply
+                } finally {
+                    $OutputEncoding = $savedOutputEncoding
+                }
                 if ($LASTEXITCODE -ne 0) {
                     throw "fdb-migrator reconcile-labels (PostgreSQL) falló con código de salida $LASTEXITCODE"
                 }
@@ -1297,92 +1234,9 @@ try {
         }
     }
 
-    Write-Host ""
-    Write-Host "Empaquetando y verificando bundles USB (4 artefactos obligatorios por tienda)..." -ForegroundColor Cyan
-    $installerLeaf = Split-Path -Leaf $resolvedInstaller
-
-    foreach ($st in $allStores) {
-        $s = $st.code
-        $bundleDir = Join-Path $bundlesRoot $s
-        New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
-
-        # 1) store-profile.json coincidiendo en store_code y store_role
-        $profileCandidates = @(
-            (Join-Path (Join-Path $profilesRoot $s) "store-profile.json"),
-            (Join-Path $bundleDir "store-profile.json")
-        )
-        $profileSrc = $profileCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-        if (-not $profileSrc) {
-            throw "Falta store-profile.json para '$($st.name)' ($s). Bundle incompleto."
-        }
-        $null = Assert-StoreProfileFile -ProfilePath $profileSrc -StoreInfo $st
-        $bundleProfile = Join-Path $bundleDir "store-profile.json"
-        if ($profileSrc -ne $bundleProfile) {
-            Copy-Item -LiteralPath $profileSrc -Destination $bundleProfile -Force
-        }
-        $null = Assert-StoreProfileFile -ProfilePath $bundleProfile -StoreInfo $st
-
-        # 2) pos-<store>.db
-        $dbSrc = Join-Path $sqliteDir $st.sqlite_file
-        if (-not (Test-Path -LiteralPath $dbSrc -PathType Leaf)) {
-            throw "Falta '$dbSrc' para '$($st.name)' ($s). Bundle incompleto."
-        }
-        if ((Get-Item -LiteralPath $dbSrc).Length -le 0) {
-            throw "El archivo '$dbSrc' está vacío. Bundle incompleto."
-        }
-        $bundleDb = Join-Path $bundleDir $st.sqlite_file
-        Copy-Item -LiteralPath $dbSrc -Destination $bundleDb -Force
-
-        # 3) store-credentials-<store>.json coincidiendo en store_code
-        $credSrc = Join-Path $sqliteDir $st.credentials_file
-        if (-not (Test-Path -LiteralPath $credSrc -PathType Leaf)) {
-            throw "Falta '$credSrc' para '$($st.name)' ($s). Bundle incompleto."
-        }
-        $credObj = Read-JsonFile -Path $credSrc
-        $credCode = ([string](Get-ObjectPropertyValue -Object $credObj -Name "store_code" -Default "")).Trim().ToLowerInvariant()
-        if ($credCode -ne $s) {
-            throw "Credencial intercambiada en '$credSrc': store_code='$credCode', esperado '$s'."
-        }
-        $bundleCred = Join-Path $bundleDir $st.credentials_file
-        Copy-Item -LiteralPath $credSrc -Destination $bundleCred -Force
-
-        # 4) Instalador aprobado (.exe/.msi) en installer\
-        $bundleInstallerDir = Join-Path $bundleDir "installer"
-        New-Item -ItemType Directory -Force -Path $bundleInstallerDir | Out-Null
-        $bundleInstaller = Join-Path $bundleInstallerDir $installerLeaf
-        Copy-Item -LiteralPath $resolvedInstaller -Destination $bundleInstaller -Force
-
-        $filesMap = [ordered]@{}
-        $filesMap["store-profile.json"] = Get-FileSha256Lower -Path $bundleProfile
-        $filesMap[$st.sqlite_file] = Get-FileSha256Lower -Path $bundleDb
-        $filesMap[$st.credentials_file] = Get-FileSha256Lower -Path $bundleCred
-        $filesMap[("installer/" + $installerLeaf)] = Get-FileSha256Lower -Path $bundleInstaller
-
-        $returnManifest = [ordered]@{
-            schema_version   = 1
-            store_code       = $st.code
-            store_name       = $st.name
-            store_role       = $st.role
-            master_url       = $effectiveServerUrl
-            build_commit_sha = $effectiveBuildCommit
-            session_id       = $effectiveSessionId
-            created_at       = Get-CutoverUtcNowIso
-            files            = $filesMap
-        }
-        $returnManifestJson = $returnManifest | ConvertTo-Json -Depth 6
-        Write-AtomicUtf8File -Path (Join-Path $bundleDir "return-package-manifest.json") -Content $returnManifestJson -Context "return-package-manifest.json" -SecretValues $secretValues
-
-        Write-Host "  Bundle verificado: $bundleDir" -ForegroundColor Green
-    }
-
-    $currentState.stage = "bundles_ready"
-    $currentState.last_verified_at = Get-CutoverUtcNowIso
-    $currentState.last_verified_summary = "Migración aplicada y 3 bundles verificados."
-    Write-CutoverState -WorkDir $WorkDir -State $currentState -SecretValues $secretValues | Out-Null
-    Write-RedactedLog -WorkDir $WorkDir -Message "apply_state=completed y 3 return-package-manifest.json verificados." -SecretValues $secretValues | Out-Null
-
-    Write-Host ""
-    Write-Host "Migración de 3 tiendas y paquetes USB verificados correctamente." -ForegroundColor Green
+if (-not $SqliteOnly) {
+    Write-Host "Blanco verificado. Gómez Palacio y Carranza pendientes de corte final." -ForegroundColor Green
+}
 } finally {
     $pgUrlPlain = $null
     Clear-PgEnvVars

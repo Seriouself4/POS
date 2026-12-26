@@ -27,17 +27,22 @@ function Set-MasterDbSecretFileAcl {
     )
 
     if (-not (Test-Path -LiteralPath $SecretFile -PathType Leaf)) {
-        throw "No existe el archivo de credencial protegida."
+        throw "DPAPI_ACL: No existe el archivo de credencial protegida."
     }
 
     $systemSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-18")
     $adminsSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-544")
     $usersSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-32-545")
     $authUsersSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-5-11")
+    $everyoneSid = New-Object System.Security.Principal.SecurityIdentifier("S-1-1-0")
 
-    $existingAcl = Get-Acl -LiteralPath $SecretFile
     $preservedUsers = @()
     if ($PreserveExistingGrantUsers) {
+        try {
+            $existingAcl = Get-Acl -LiteralPath $SecretFile
+        } catch {
+            throw "DPAPI_ACL: No se pudieron leer los permisos NTFS actuales de la credencial protegida."
+        }
         foreach ($rule in $existingAcl.Access) {
             if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
                 continue
@@ -50,10 +55,13 @@ function Set-MasterDbSecretFileAcl {
                 $idValue = ""
             }
             if ($idValue -eq $systemSid.Value -or $idValue -eq $adminsSid.Value -or
-                $idValue -eq $usersSid.Value -or $idValue -eq $authUsersSid.Value) {
+                $idValue -eq $usersSid.Value -or $idValue -eq $authUsersSid.Value -or
+                $idValue -eq $everyoneSid.Value) {
                 continue
             }
-            if (-not [string]::IsNullOrWhiteSpace($rule.IdentityReference.Value)) {
+            if (-not [string]::IsNullOrWhiteSpace($idValue)) {
+                $preservedUsers += $idValue
+            } elseif (-not [string]::IsNullOrWhiteSpace($rule.IdentityReference.Value)) {
                 $preservedUsers += $rule.IdentityReference.Value
             }
         }
@@ -84,23 +92,33 @@ function Set-MasterDbSecretFileAcl {
             continue
         }
         try {
-            $account = New-Object System.Security.Principal.NTAccount($trimmed)
-            $sid = $account.Translate([System.Security.Principal.SecurityIdentifier])
-            if ($sid.Value -eq $usersSid.Value -or $sid.Value -eq $authUsersSid.Value) {
-                continue
+            if ($trimmed -match '^S-\d-\d+(?:-\d+)+$') {
+                $sid = New-Object System.Security.Principal.SecurityIdentifier($trimmed)
+            } else {
+                $account = New-Object System.Security.Principal.NTAccount($trimmed)
+                $sid = $account.Translate([System.Security.Principal.SecurityIdentifier])
             }
-            $userRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                $sid,
-                [System.Security.AccessControl.FileSystemRights]::Read,
-                [System.Security.AccessControl.AccessControlType]::Allow
-            )
-            $acl.AddAccessRule($userRule)
         } catch {
-            throw "No se pudo resolver la cuenta Windows '$trimmed' para asignar lectura a la credencial protegida."
+            throw "DPAPI_ACL: No se pudo resolver la cuenta Windows para asignar lectura a la credencial protegida."
         }
+        if ($sid.Value -eq $systemSid.Value -or $sid.Value -eq $adminsSid.Value -or
+            $sid.Value -eq $usersSid.Value -or $sid.Value -eq $authUsersSid.Value -or
+            $sid.Value -eq $everyoneSid.Value) {
+            continue
+        }
+        $userRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $sid,
+            [System.Security.AccessControl.FileSystemRights]::Read,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        $acl.AddAccessRule($userRule)
     }
 
-    Set-Acl -LiteralPath $SecretFile -AclObject $acl
+    try {
+        Set-Acl -LiteralPath $SecretFile -AclObject $acl
+    } catch {
+        throw "DPAPI_ACL: No se pudieron aplicar los permisos NTFS a la credencial protegida."
+    }
 }
 
 function Save-ProtectedMasterDbUrl {
@@ -114,11 +132,11 @@ function Save-ProtectedMasterDbUrl {
     )
 
     if ([string]::IsNullOrWhiteSpace($DatabaseUrl)) {
-        throw "La credencial de base de datos no puede estar vacía."
+        throw "DPAPI_INPUT: La credencial de base de datos no puede estar vacía."
     }
     $trimmedUrl = $DatabaseUrl.Trim()
     if ($trimmedUrl -notmatch '^(?i)postgres(?:ql)?://') {
-        throw "La credencial de base de datos debe iniciar con postgres:// o postgresql://."
+        throw "DPAPI_INPUT: La credencial de base de datos debe iniciar con postgres:// o postgresql://."
     }
 
     $dir = Split-Path -Parent $SecretFile
@@ -149,13 +167,43 @@ function Save-ProtectedMasterDbUrl {
         $actual = Get-Acl -LiteralPath $stage
         if (-not $actual.AreAccessRulesProtected -or $actual.Access.Count -ne 2) { throw "ACL" }
         foreach ($rule in $actual.Access) {
-            if ($rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin @("S-1-5-18","S-1-5-32-544") -or
+            if ($rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -notin @("S-1-5-18", "S-1-5-32-544") -or
                 $rule.AccessControlType -ne "Allow" -or $rule.FileSystemRights -ne "FullControl") { throw "ACL" }
         }
         $failure = "DPAPI_LOCK: Cierre el otro asistente y vuelva a intentar."
         $lock = [IO.File]::Open((Join-Path $stage "writer.lock"), "OpenOrCreate", "ReadWrite", "None")
         $failure = "DPAPI_CLEANUP: Revise archivos temporales bloqueados en keys."
         [IO.File]::Delete("$SecretFile.tmp")
+
+        $failure = "DPAPI_ACL: Verifique los permisos existentes de la credencial protegida."
+        $preservedUsers = @()
+        $destExists = Test-Path -LiteralPath $SecretFile
+        if ($destExists) {
+            $attrs = [IO.File]::GetAttributes($SecretFile)
+            if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+                ($attrs -band [IO.FileAttributes]::Directory) -ne 0) {
+                throw "ACL"
+            }
+            $destAcl = Get-Acl -LiteralPath $SecretFile
+            if (-not $destAcl.AreAccessRulesProtected) {
+                throw "ACL"
+            }
+            $broadSids = @("S-1-5-32-545", "S-1-5-11", "S-1-1-0")
+            $adminSids = @("S-1-5-18", "S-1-5-32-544")
+            foreach ($rule in $destAcl.Access) {
+                if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+                    throw "ACL"
+                }
+                $sidValue = $rule.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value
+                if ($sidValue -in $broadSids) {
+                    throw "ACL"
+                }
+                if ($sidValue -notin $adminSids) {
+                    $preservedUsers += $sidValue
+                }
+            }
+        }
+
         $tmpPath = Join-Path $stage ([IO.Path]::GetRandomFileName())
         $failure = "DPAPI_WRITE: Verifique el espacio y los permisos de keys."
         $plainBytes = [Text.Encoding]::UTF8.GetBytes($trimmedUrl)
@@ -163,22 +211,27 @@ function Save-ProtectedMasterDbUrl {
         $protectedBytes = [Security.Cryptography.ProtectedData]::Protect($plainBytes, $entropy, "LocalMachine")
         [IO.File]::WriteAllBytes($tmpPath, $protectedBytes)
         $failure = "DPAPI_ACL: Revise los permisos de la cuenta de respaldo."
-        Set-MasterDbSecretFileAcl -SecretFile $tmpPath -GrantUsers $GrantUsers
+        $mergedGrantUsers = @($preservedUsers + $GrantUsers | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)
+        Set-MasterDbSecretFileAcl -SecretFile $tmpPath -GrantUsers $mergedGrantUsers
         $expected = (Get-Acl -LiteralPath $tmpPath).GetSecurityDescriptorSddlForm($section)
+        $expectedAcl = New-Object System.Security.AccessControl.FileSecurity
+        $expectedAcl.SetSecurityDescriptorSddlForm($expected, $section)
+        $prevPath = Join-Path $stage "previous.dpapi"
         $failure = "DPAPI_REPLACE: Cierre procesos que bloquean la credencial y reintente."
-        if ([IO.File]::Exists($SecretFile)) {
-            # ReplaceFile preserves destination ACLs. Refuse to carry forward unexpected permissions.
-            if ((Get-Acl -LiteralPath $SecretFile).GetSecurityDescriptorSddlForm($section) -ne $expected) {
-                $failure = "DPAPI_ACL: Verifique los permisos existentes y la cuenta de respaldo."
-                throw "ACL"
-            }
-            [IO.File]::Replace($tmpPath, $SecretFile, (Join-Path $stage "previous.dpapi"))
+        if ($destExists) {
+            [IO.File]::Replace($tmpPath, $SecretFile, $prevPath)
         } else {
             [IO.File]::Move($tmpPath, $SecretFile)
         }
-        if ((Get-Acl -LiteralPath $SecretFile).GetSecurityDescriptorSddlForm($section) -ne $expected) { throw "ACL" }
+        $failure = "DPAPI_ACL: Verifique los permisos finales de la credencial protegida."
+        if ((Get-Acl -LiteralPath $SecretFile).GetSecurityDescriptorSddlForm($section) -ne $expected) {
+            Set-Acl -LiteralPath $SecretFile -AclObject $expectedAcl
+        }
+        if ((Get-Acl -LiteralPath $SecretFile).GetSecurityDescriptorSddlForm($section) -ne $expected) {
+            throw "ACL"
+        }
         $failure = "DPAPI_CLEANUP: Verifique la copia anterior en keys."
-        [IO.File]::Delete((Join-Path $stage "previous.dpapi"))
+        [IO.File]::Delete($prevPath)
     } catch {
         throw $failure
     } finally {
@@ -203,7 +256,7 @@ function Read-ProtectedMasterDbUrl {
     )
 
     if (-not (Test-Path -LiteralPath $SecretFile -PathType Leaf)) {
-        throw "No existe la credencial protegida de la base de datos."
+        throw "DPAPI_READ: No existe la credencial protegida de la base de datos."
     }
 
     $protectedBytes = $null
@@ -226,7 +279,7 @@ function Read-ProtectedMasterDbUrl {
         }
         return $value
     } catch {
-        throw "No se pudo leer o descifrar la credencial protegida de la base de datos."
+        throw "DPAPI_READ: No se pudo leer o descifrar la credencial protegida de la base de datos."
     } finally {
         if ($null -ne $plainBytes) { [Array]::Clear($plainBytes, 0, $plainBytes.Length) }
         if ($null -ne $entropy) { [Array]::Clear($entropy, 0, $entropy.Length) }
@@ -261,7 +314,7 @@ function Grant-ProtectedMasterDbUrlAccess {
     )
 
     if (-not (Test-Path -LiteralPath $SecretFile -PathType Leaf)) {
-        throw "No existe la credencial protegida de la base de datos."
+        throw "DPAPI_ACL: No existe la credencial protegida de la base de datos."
     }
     Set-MasterDbSecretFileAcl -SecretFile $SecretFile -GrantUsers $GrantUsers -PreserveExistingGrantUsers
 }

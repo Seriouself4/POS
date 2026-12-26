@@ -2969,8 +2969,20 @@ mod tests {
         let plan = dir.path().join("plan");
         let out = dir.path().join("sqlite");
         let json = write_sample_store_json(dir.path(), cutoff);
+        let template = fs::read_to_string(&json)?;
+        let mut sources = vec![("master".into(), json)];
+        for (rank, code) in [(1, "store2"), (2, "store3")] {
+            let file = dir.path().join(format!("{code}.json"));
+            let mut fixture: serde_json::Value =
+                serde_json::from_str(&template.replace("master", code))?;
+            fixture["store_rank"] = rank.into();
+            fixture["products"][0]["store_rank"] = rank.into();
+            fixture["store_name"] = code.into();
+            fs::write(&file, serde_json::to_vec(&fixture)?)?;
+            sources.push((code.into(), file));
+        }
         inspect_stores_with_options(
-            &[("master".into(), json)],
+            &sources,
             &plan,
             &InspectOptions {
                 catalog_cleanup: true,
@@ -3007,7 +3019,7 @@ mod tests {
         );
         assert_eq!(fs::read(&sidecar)?, credential);
         sqlx::query("INSERT INTO sales_tickets(id,store_id,ticket_number,subtotal_cents,total_cents,sold_at)
-             SELECT $1,id,'later-sale',100,100,now() FROM stores").bind(Uuid::new_v4()).execute(&pool).await?;
+             SELECT $1,id,'later-sale',100,100,now() FROM stores WHERE role='master'").bind(Uuid::new_v4()).execute(&pool).await?;
         verify(false).await?;
         let saved = fs::read(&db)?;
         {
@@ -3029,7 +3041,7 @@ mod tests {
         fs::remove_file(&sidecar)?;
         verify(true).await?;
         assert_eq!(fs::read(&sidecar)?, credential);
-        sqlx::query("DROP TABLE legacy_cutover")
+        sqlx::query("DROP TABLE legacy_cutover CASCADE")
             .execute(&pool)
             .await?;
         sqlx::query("DROP TABLE initial_import_receipt")
@@ -3039,11 +3051,33 @@ mod tests {
             serde_json::to_value(verify(false).await?)?["migration_id"],
             serde_json::Value::Null
         );
+        let seed_hashes = || -> Result<Vec<String>> {
+            sources
+                .iter()
+                .map(|(code, _)| sha256_file(&out.join(format!("pos-{code}.db"))))
+                .collect()
+        };
+        let before = seed_hashes()?;
         verify(true).await?;
-        let bound: bool = sqlx::query_scalar("SELECT seed_sha256 IS NOT NULL FROM legacy_cutover")
-            .fetch_one(&pool)
-            .await?;
+        verify(true).await?;
+        assert_eq!(before, seed_hashes()?);
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM legacy_cutover WHERE status='pending' AND seed_sha256 IS NULL",
+        )
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(pending, 2);
+        let bound: bool = sqlx::query_scalar(
+            "SELECT seed_sha256 IS NOT NULL FROM legacy_cutover WHERE status='reconciled'",
+        )
+        .fetch_one(&pool)
+        .await?;
         assert!(bound);
+        sqlx::query("DELETE FROM legacy_cutover WHERE store_id=(SELECT id FROM stores WHERE code='store2')")
+            .execute(&pool).await?;
+        assert!(verify(false).await.err().unwrap().to_string().contains("partial cutover"));
+        assert!(verify(true).await.is_err());
+        sqlx::query("DROP TABLE legacy_cutover CASCADE").execute(&pool).await?;
         fs::remove_file(&sidecar)?;
         assert!(verify(true).await.is_err());
         assert!(!sidecar.exists());

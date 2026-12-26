@@ -43,6 +43,8 @@ pub struct LegacySalesTicket {
     pub status: String,
     pub sold_at: DateTime<Utc>,
     pub items: Vec<LegacySalesTicketItem>,
+    #[serde(default)]
+    pub returned_items: Vec<LegacySalesTicketItem>,
     pub payments: Vec<LegacyMixedPayment>,
 }
 
@@ -118,6 +120,8 @@ pub struct StoreExtract {
     pub cortes: Vec<LegacyCorte>,
     #[serde(default)]
     pub cash_movements: Vec<LegacyCashMovement>,
+    #[serde(default)]
+    pub returned_abonos: Vec<LegacyAbono>,
 }
 
 #[derive(Debug, Clone)]
@@ -497,10 +501,129 @@ fn map_payment_method(raw: Option<&str>) -> String {
 
 fn map_movement_type(raw: Option<&str>) -> String {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("e") => "in".to_string(),
         Some("s") => "out".to_string(),
         Some("p") => "layaway_payment".to_string(),
-        _ => "in".to_string(),
+        Some(other) if !other.is_empty() => format!("unknown:{other}"),
+        _ => "unknown".to_string(),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedTicketItem {
+    Active {
+        ticket_id: i64,
+        item: LegacySalesTicketItem,
+    },
+    Returned {
+        ticket_id: i64,
+        item: LegacySalesTicketItem,
+    },
+}
+
+fn parse_ticket_item_row(row: &RawRow) -> Option<ParsedTicketItem> {
+    let ticket_id = row_i64(row, "TICKET_ID")?;
+    let barcode = row_text(row, "PRODUCTO_CODIGO").unwrap_or_else(|| "UNKNOWN".to_string());
+    let product_name = row_text(row, "PRODUCTO_NOMBRE").unwrap_or_else(|| barcode.clone());
+    let qty_f = row_f64(row, "CANTIDAD").unwrap_or(1.0);
+    let is_returned = is_fb_true(row, "FUE_DEVUELTO") || qty_f <= 0.0;
+    let used_wholesale = is_fb_true(row, "USA_MAYOREO");
+    if is_returned {
+        let quantity = qty_f.round() as i64;
+        let (unit_price_cents, line_total_cents, discount_cents) =
+            ticket_line_prices(row, qty_f, quantity);
+        return Some(ParsedTicketItem::Returned {
+            ticket_id,
+            item: LegacySalesTicketItem {
+                barcode,
+                product_name,
+                quantity,
+                unit_price_cents,
+                discount_cents,
+                line_total_cents,
+                used_wholesale,
+            },
+        });
+    }
+    let quantity = (qty_f.round() as i64).max(1);
+    let (unit_price_cents, line_total_cents, discount_cents) =
+        ticket_line_prices(row, qty_f, quantity);
+    Some(ParsedTicketItem::Active {
+        ticket_id,
+        item: LegacySalesTicketItem {
+            barcode,
+            product_name,
+            quantity,
+            unit_price_cents,
+            discount_cents,
+            line_total_cents,
+            used_wholesale,
+        },
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedAbono {
+    Active {
+        client_key: i64,
+        abono: LegacyAbono,
+    },
+    Returned(LegacyAbono),
+}
+
+fn parse_abono_row(
+    row: &RawRow,
+    epoch: SchemaEpoch,
+    v2_to_old_client: &HashMap<i64, i64>,
+) -> Option<ParsedAbono> {
+    let abono_id = row_i64(row, "ID")?;
+    let amount_cents = Money::from_f64(row_f64(row, "DMONTO").unwrap_or(0.0));
+    let paid_at = match epoch {
+        SchemaEpoch::V2xActive => row_ts(row, "DTFECHA").or_else(|| row_ts(row, "PAGADO_EN")),
+        SchemaEpoch::V4V5Active => row_ts(row, "PAGADO_EN").or_else(|| row_ts(row, "DTFECHA")),
+    }
+    .unwrap_or_else(Utc::now);
+    let reference = row_text(row, "FORMA_DE_PAGO").map(|m| map_payment_method(Some(&m)));
+    let abono = LegacyAbono {
+        abono_id,
+        amount_cents,
+        paid_at,
+        reference,
+    };
+    let is_returned =
+        row.get("DEVUELTO_EN").and_then(|o| o.as_ref()).is_some() || amount_cents.cents() <= 0;
+    if is_returned {
+        return Some(ParsedAbono::Returned(abono));
+    }
+    let client_key = match epoch {
+        SchemaEpoch::V2xActive => row_i64(row, "CLIENTE_ID").or_else(|| {
+            row_i64(row, "CLIENTESV2_CREDITO_ID").and_then(|cid| v2_to_old_client.get(&cid).copied())
+        }),
+        SchemaEpoch::V4V5Active => row_i64(row, "CLIENTESV2_CREDITO_ID").or_else(|| {
+            row_i64(row, "CLIENTE_ID").and_then(|old| {
+                v2_to_old_client
+                    .iter()
+                    .find_map(|(&v2, &o)| (o == old).then_some(v2))
+            })
+        }),
+    }?;
+    Some(ParsedAbono::Active { client_key, abono })
+}
+
+fn parse_movement_row(row: &RawRow) -> Option<LegacyCashMovement> {
+    let mid = row_i64(row, "ID")?;
+    let amount_cents = Money::from_f64(row_f64(row, "MONTO").unwrap_or(0.0));
+    let created_at = row_ts(row, "CUANDO_FUE").unwrap_or_else(Utc::now);
+    let reason = row_text(row, "COMENTARIOS").unwrap_or_else(|| "(migrated)".to_string());
+    let movement_type = map_movement_type(row_text(row, "TIPO").as_deref());
+    Some(LegacyCashMovement {
+        legacy_movement_id: mid,
+        legacy_corte_id: row_i64(row, "OPERACION_ID"),
+        movement_type,
+        amount_cents,
+        reason,
+        created_at,
+    })
 }
 
 fn extract_firebird_fdb(
@@ -732,35 +855,20 @@ fn extract_firebird_fdb(
          FROM VENTATICKETS_ARTICULOS;" },
     )?;
     let mut items_by_ticket: HashMap<i64, Vec<LegacySalesTicketItem>> = HashMap::new();
+    let mut returned_items_by_ticket: HashMap<i64, Vec<LegacySalesTicketItem>> = HashMap::new();
     for r in &item_rows {
-        if is_fb_true(r, "FUE_DEVUELTO") {
-            continue;
+        match parse_ticket_item_row(r) {
+            Some(ParsedTicketItem::Active { ticket_id, item }) => {
+                items_by_ticket.entry(ticket_id).or_default().push(item);
+            }
+            Some(ParsedTicketItem::Returned { ticket_id, item }) => {
+                returned_items_by_ticket
+                    .entry(ticket_id)
+                    .or_default()
+                    .push(item);
+            }
+            None => {}
         }
-        let Some(ticket_id) = row_i64(r, "TICKET_ID") else {
-            continue;
-        };
-        let barcode = row_text(r, "PRODUCTO_CODIGO").unwrap_or_else(|| "UNKNOWN".to_string());
-        let product_name = row_text(r, "PRODUCTO_NOMBRE").unwrap_or_else(|| barcode.clone());
-        let qty_f = row_f64(r, "CANTIDAD").unwrap_or(1.0);
-        if qty_f <= 0.0 {
-            continue;
-        }
-        let quantity = (qty_f.round() as i64).max(1);
-        let (unit_price_cents, line_total_cents, discount_cents) =
-            ticket_line_prices(r, qty_f, quantity);
-        let used_wholesale = is_fb_true(r, "USA_MAYOREO");
-        items_by_ticket
-            .entry(ticket_id)
-            .or_default()
-            .push(LegacySalesTicketItem {
-                barcode,
-                product_name,
-                quantity,
-                unit_price_cents,
-                discount_cents,
-                line_total_cents,
-                used_wholesale,
-            });
     }
 
     // Mixed payments grouped by TICKET_ID
@@ -800,42 +908,16 @@ fn extract_firebird_fdb(
          FROM ABONOS;" },
     )?;
     let mut abonos_by_client: HashMap<i64, Vec<LegacyAbono>> = HashMap::new();
+    let mut returned_abonos: Vec<LegacyAbono> = Vec::new();
     for r in &abono_rows {
-        if r.get("DEVUELTO_EN").and_then(|o| o.as_ref()).is_some() {
-            continue;
-        }
-        let Some(abono_id) = row_i64(r, "ID") else {
-            continue;
-        };
-        let amount_cents = Money::from_f64(row_f64(r, "DMONTO").unwrap_or(0.0));
-        if amount_cents.cents() <= 0 {
-            continue;
-        }
-        let paid_at = match epoch {
-            SchemaEpoch::V2xActive => row_ts(r, "DTFECHA").or_else(|| row_ts(r, "PAGADO_EN")),
-            SchemaEpoch::V4V5Active => row_ts(r, "PAGADO_EN").or_else(|| row_ts(r, "DTFECHA")),
-        }
-        .unwrap_or_else(Utc::now);
-        let reference = row_text(r, "FORMA_DE_PAGO").map(|m| map_payment_method(Some(&m)));
-        let client_key = match epoch {
-            SchemaEpoch::V2xActive => row_i64(r, "CLIENTE_ID").or_else(|| {
-                row_i64(r, "CLIENTESV2_CREDITO_ID").and_then(|cid| v2_to_old_client.get(&cid).copied())
-            }),
-            SchemaEpoch::V4V5Active => row_i64(r, "CLIENTESV2_CREDITO_ID").or_else(|| {
-                row_i64(r, "CLIENTE_ID").and_then(|old| {
-                    v2_to_old_client
-                        .iter()
-                        .find_map(|(&v2, &o)| (o == old).then_some(v2))
-                })
-            }),
-        };
-        if let Some(cid) = client_key {
-            abonos_by_client.entry(cid).or_default().push(LegacyAbono {
-                abono_id,
-                amount_cents,
-                paid_at,
-                reference,
-            });
+        match parse_abono_row(r, epoch, &v2_to_old_client) {
+            Some(ParsedAbono::Active { client_key, abono }) => {
+                abonos_by_client.entry(client_key).or_default().push(abono);
+            }
+            Some(ParsedAbono::Returned(abono)) => {
+                returned_abonos.push(abono);
+            }
+            None => {}
         }
     }
 
@@ -871,6 +953,9 @@ fn extract_firebird_fdb(
         let is_unpaid = r.get("PAGADO_EN").and_then(|o| o.as_ref()).is_none();
 
         let ticket_items = items_by_ticket.remove(&ticket_id).unwrap_or_default();
+        let returned_items = returned_items_by_ticket
+            .remove(&ticket_id)
+            .unwrap_or_default();
 
         if !is_voided && forma_pago.as_deref() == Some("c") && is_unpaid {
             let client_key = match epoch {
@@ -950,6 +1035,7 @@ fn extract_firebird_fdb(
             },
             sold_at,
             items: ticket_items,
+            returned_items,
             payments,
         });
     }
@@ -1084,21 +1170,9 @@ fn extract_firebird_fdb(
     )?;
     let mut cash_movements = Vec::with_capacity(mov_rows.len());
     for r in &mov_rows {
-        let Some(mid) = row_i64(r, "ID") else {
-            continue;
-        };
-        let amount_cents = Money::from_f64(row_f64(r, "MONTO").unwrap_or(0.0).max(0.0));
-        let created_at = row_ts(r, "CUANDO_FUE").unwrap_or_else(Utc::now);
-        let reason = row_text(r, "COMENTARIOS").unwrap_or_else(|| "(migrated)".to_string());
-        let movement_type = map_movement_type(row_text(r, "TIPO").as_deref());
-        cash_movements.push(LegacyCashMovement {
-            legacy_movement_id: mid,
-            legacy_corte_id: row_i64(r, "OPERACION_ID"),
-            movement_type,
-            amount_cents,
-            reason,
-            created_at,
-        });
+        if let Some(m) = parse_movement_row(r) {
+            cash_movements.push(m);
+        }
     }
 
     // Preserve all source identities. Validation reports ambiguous barcodes before loading.
@@ -1116,6 +1190,7 @@ fn extract_firebird_fdb(
         sales_tickets,
         cortes,
         cash_movements,
+        returned_abonos,
     })
 }
 
@@ -1246,5 +1321,122 @@ mod tests {
         clear_src_perms.set_readonly(false);
         fs::set_permissions(&src, clear_src_perms)?;
         Ok(())
+    }
+
+    #[test]
+    fn parse_ticket_item_row_captures_fue_devuelto_and_non_positive_qty_as_returned() {
+        let returned_flag = RawRow::from([
+            ("TICKET_ID".into(), Some(b"10".to_vec())),
+            ("PRODUCTO_CODIGO".into(), Some(b"SKU-1".to_vec())),
+            ("PRODUCTO_NOMBRE".into(), Some(b"Blusa".to_vec())),
+            ("CANTIDAD".into(), Some(b"2".to_vec())),
+            ("PRECIO_FINAL".into(), Some(b"150".to_vec())),
+            ("TOTAL_ARTICULO".into(), Some(b"300".to_vec())),
+            ("AGREGADO_EN".into(), Some(b"2026-12-20 12:00:00".to_vec())),
+            ("FUE_DEVUELTO".into(), Some(b"t".to_vec())),
+        ]);
+        match parse_ticket_item_row(&returned_flag) {
+            Some(ParsedTicketItem::Returned { ticket_id, item }) => {
+                assert_eq!(ticket_id, 10);
+                assert_eq!(item.quantity, 2);
+                assert_eq!(item.line_total_cents, Money::from_cents(30000));
+            }
+            other => panic!("expected returned item, got {other:?}"),
+        }
+
+        let neg_qty = RawRow::from([
+            ("TICKET_ID".into(), Some(b"11".to_vec())),
+            ("PRODUCTO_CODIGO".into(), Some(b"SKU-2".to_vec())),
+            ("PRODUCTO_NOMBRE".into(), Some(b"Pantalon".to_vec())),
+            ("CANTIDAD".into(), Some(b"-1".to_vec())),
+            ("PRECIO_USADO".into(), Some(b"100".to_vec())),
+            ("TOTAL_ARTICULO".into(), Some(b"-100".to_vec())),
+            ("FUE_DEVUELTO".into(), Some(b"f".to_vec())),
+        ]);
+        match parse_ticket_item_row(&neg_qty) {
+            Some(ParsedTicketItem::Returned { ticket_id, item }) => {
+                assert_eq!(ticket_id, 11);
+                assert_eq!(item.quantity, -1);
+                assert_eq!(item.line_total_cents, Money::from_cents(-10000));
+            }
+            other => panic!("expected returned item for negative qty, got {other:?}"),
+        }
+
+        let zero_qty = RawRow::from([
+            ("TICKET_ID".into(), Some(b"12".to_vec())),
+            ("PRODUCTO_CODIGO".into(), Some(b"SKU-3".to_vec())),
+            ("CANTIDAD".into(), Some(b"0".to_vec())),
+            ("PRECIO_USADO".into(), Some(b"50".to_vec())),
+            ("TOTAL_ARTICULO".into(), Some(b"0".to_vec())),
+            ("FUE_DEVUELTO".into(), Some(b"f".to_vec())),
+        ]);
+        assert!(matches!(
+            parse_ticket_item_row(&zero_qty),
+            Some(ParsedTicketItem::Returned { ticket_id: 12, .. })
+        ));
+    }
+
+    #[test]
+    fn parse_abono_row_captures_devuelto_en_and_non_positive_dmonto_without_client_key() {
+        let map = HashMap::new();
+        let devuelto = RawRow::from([
+            ("ID".into(), Some(b"501".to_vec())),
+            ("DMONTO".into(), Some(b"70.0".to_vec())),
+            ("PAGADO_EN".into(), Some(b"2026-12-20 11:00:00".to_vec())),
+            ("DEVUELTO_EN".into(), Some(b"2026-12-20 15:00:00".to_vec())),
+        ]);
+        match parse_abono_row(&devuelto, SchemaEpoch::V4V5Active, &map) {
+            Some(ParsedAbono::Returned(a)) => {
+                assert_eq!(a.abono_id, 501);
+                assert_eq!(a.amount_cents, Money::from_cents(7000));
+            }
+            other => panic!("expected returned abono for DEVUELTO_EN, got {other:?}"),
+        }
+
+        let neg = RawRow::from([
+            ("ID".into(), Some(b"502".to_vec())),
+            ("DMONTO".into(), Some(b"-50.0".to_vec())),
+            ("DTFECHA".into(), Some(b"2026-12-20 11:00:00".to_vec())),
+        ]);
+        match parse_abono_row(&neg, SchemaEpoch::V2xActive, &map) {
+            Some(ParsedAbono::Returned(a)) => {
+                assert_eq!(a.abono_id, 502);
+                assert_eq!(a.amount_cents, Money::from_cents(-5000));
+            }
+            other => panic!("expected returned abono for DMONTO <= 0, got {other:?}"),
+        }
+
+        let zero = RawRow::from([
+            ("ID".into(), Some(b"503".to_vec())),
+            ("DMONTO".into(), Some(b"0".to_vec())),
+            ("DTFECHA".into(), Some(b"2026-12-20 11:00:00".to_vec())),
+        ]);
+        assert!(matches!(
+            parse_abono_row(&zero, SchemaEpoch::V2xActive, &map),
+            Some(ParsedAbono::Returned(a)) if a.abono_id == 503 && a.amount_cents == Money::ZERO
+        ));
+    }
+
+    #[test]
+    fn parse_movement_row_preserves_negative_monto_and_distinct_unknown_tipo() {
+        assert_eq!(map_movement_type(Some("E")), "in");
+        assert_eq!(map_movement_type(Some("s")), "out");
+        assert_eq!(map_movement_type(Some("p")), "layaway_payment");
+        assert_eq!(map_movement_type(Some("D")), "unknown:d");
+        assert_eq!(map_movement_type(Some("refund")), "unknown:refund");
+        assert_eq!(map_movement_type(None), "unknown");
+
+        let neg_row = RawRow::from([
+            ("ID".into(), Some(b"90".to_vec())),
+            ("OPERACION_ID".into(), Some(b"10".to_vec())),
+            ("MONTO".into(), Some(b"-45.50".to_vec())),
+            ("CUANDO_FUE".into(), Some(b"2026-12-20 12:00:00".to_vec())),
+            ("COMENTARIOS".into(), Some(b"Devolucion".to_vec())),
+            ("TIPO".into(), Some(b"D".to_vec())),
+        ]);
+        let parsed = parse_movement_row(&neg_row).expect("movement parsed");
+        assert_eq!(parsed.legacy_movement_id, 90);
+        assert_eq!(parsed.amount_cents, Money::from_cents(-4550));
+        assert_eq!(parsed.movement_type, "unknown:d");
     }
 }

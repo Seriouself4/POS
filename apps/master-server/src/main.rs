@@ -79,6 +79,22 @@ async fn run_server(shutdown_rx: oneshot::Receiver<()>) -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    let args: Vec<_> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--issue-pairing") {
+        anyhow::ensure!(args.len()==6 && std::env::var("DATABASE_URL").is_ok(),"Uso: --issue-pairing SUCURSAL SESIÓN BASE CREDENCIALES con DATABASE_URL");
+        let secret = master_server::enrollment::issue(&pool,&args[2],&args[3],std::path::Path::new(&args[4]),std::path::Path::new(&args[5])).await?;
+        println!("{secret}");
+        return Ok(());
+    }
+    if let Ok(value)=std::env::var("PAIRING_BIND_ADDR"){
+        let addr:SocketAddr=value.parse()?;
+        anyhow::ensure!(addr.ip().is_loopback(),"PAIRING_BIND_ADDR requires loopback");
+        let listener=TcpListener::bind(addr).await?;
+        let router=master_server::enrollment::router(pool.clone());
+        tokio::spawn(async move {
+            if let Err(e)=axum::serve(listener,router).await {error!("enrollment listener stopped: {e}");}
+        });
+    }
     let mut state = AppState::new(pool);
     if let Ok(admin_token) = std::env::var("ADMIN_TOKEN") {
         state = state.with_admin_token(admin_token);

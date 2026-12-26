@@ -44,6 +44,10 @@ pub struct ReconcileReport {
     pub resumed: bool,
     pub approval: String,
     pub last_corte: Option<i64>,
+    pub baseline_sha256: String,
+    pub source_sha256: String,
+    pub previous_ticket: Option<i64>,
+    pub previous_corte: Option<i64>,
     pub baseline: cutover::Daily,
     pub daily: cutover::Daily,
     pub gap: cutover::Daily,
@@ -116,14 +120,8 @@ pub async fn run_reconcile_store(opts: &ReconcileStoreOptions) -> Result<Reconci
 
     if !opts.dry_run {
         if let Some(ref out_dir) = opts.export_sqlite_dir {
-            let sqlite_path = export_checked(
-                &pool,
-                &opts.store_code,
-                &out_dir.join(report.archive_revision.to_string()),
-                opts.server_url.as_deref(),
-                Some(&report),
-            )
-            .await?;
+            let sqlite_path =
+                export_reconciled_seed(&pool, &report, out_dir, opts.server_url.as_deref()).await?;
             report.sqlite_path = Some(sqlite_path);
         }
     }
@@ -433,7 +431,9 @@ pub async fn reconcile_store_extract(
         let mut ticket_number = t.ticket_number.clone();
         if !seen_ticket_numbers.insert(ticket_number.clone()) {
             ticket_number = format!("{}-{}", t.ticket_number, t.legacy_ticket_id);
-            seen_ticket_numbers.insert(ticket_number.clone());
+            while !seen_ticket_numbers.insert(ticket_number.clone()) {
+                ticket_number.push_str(&format!("-{}", t.legacy_ticket_id));
+            }
         }
         let status = if t.status.eq_ignore_ascii_case("voided") {
             "voided"
@@ -584,14 +584,15 @@ pub async fn reconcile_store_extract(
     }
 
     // 5. Diff & upsert store_inventory + insert inventory_movements on delta != 0.
-    let inv_rows =
-        sqlx::query("SELECT product_id, quantity FROM store_inventory WHERE store_id = $1")
-            .bind(target_store_id)
-            .fetch_all(&mut *tx)
-            .await?;
-    let mut existing_inv: HashMap<Uuid, i64> = HashMap::with_capacity(inv_rows.len());
+    let inv_rows = sqlx::query(
+        "SELECT product_id, quantity, min_stock FROM store_inventory WHERE store_id = $1",
+    )
+    .bind(target_store_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut existing_inv: HashMap<Uuid, (i64, i32)> = HashMap::with_capacity(inv_rows.len());
     for r in inv_rows {
-        existing_inv.insert(r.get("product_id"), r.get("quantity"));
+        existing_inv.insert(r.get("product_id"), (r.get("quantity"), r.get("min_stock")));
     }
 
     let mut seen_inv_product: HashSet<Uuid> = HashSet::new();
@@ -608,14 +609,10 @@ pub async fn reconcile_store_extract(
         }
         let min_stock = p.min_stock.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let old_opt = existing_inv.get(&product_id).copied();
-        let changed = match old_opt {
-            Some(old_qty) => old_qty != new_qty,
-            None => true,
-        };
-        if !changed {
+        if old_opt == Some((new_qty, min_stock)) {
             continue;
         }
-        let old_qty = old_opt.unwrap_or(0);
+        let old_qty = old_opt.map(|(quantity, _)| quantity).unwrap_or(0);
         let delta = new_qty - old_qty;
         report.stock_deltas.insert(barcode.to_owned(), delta);
 
@@ -634,7 +631,7 @@ pub async fn reconcile_store_extract(
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        existing_inv.insert(product_id, new_qty);
+        existing_inv.insert(product_id, (new_qty, min_stock));
         report.inventory_updated += 1;
 
         if delta != 0 {
@@ -841,6 +838,24 @@ pub async fn export_sqlite_from_pg(
     export_checked(pool, store_code, out_dir, server_url, None).await
 }
 
+/// Publish or resume only the revision locked by a committed branch receipt.
+pub async fn export_reconciled_seed(
+    pool: &PgPool,
+    report: &ReconcileReport,
+    out_dir: &Path,
+    server_url: Option<&str>,
+) -> Result<PathBuf> {
+    anyhow::ensure!(!report.dry_run, "preview cannot publish an enrollment seed");
+    export_checked(
+        pool,
+        &report.store_code,
+        &out_dir.join(report.archive_revision.to_string()),
+        server_url,
+        Some(report),
+    )
+    .await
+}
+
 async fn export_checked(
     pool: &PgPool,
     store_code: &str,
@@ -852,9 +867,32 @@ async fn export_checked(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *snapshot)
         .await?;
+    // A writer can allocate a sequence before it commits. Drain earlier inserts
+    // before taking the first repeatable-read snapshot, then release the table
+    // lock before locking the receipt or copying data. The outer snapshot keeps
+    // the watermark and all subsequent table reads at that same point in time.
+    let mut barrier = sqlx::Acquire::begin(&mut snapshot).await?;
+    sqlx::query("LOCK TABLE sync_events IN SHARE MODE")
+        .execute(&mut *barrier)
+        .await?;
+    let max_seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(server_seq), 0) FROM sync_events")
+        .fetch_one(&mut *barrier)
+        .await?;
+    barrier.rollback().await?;
+
     if let Some(r) = report {
-        let locked=sqlx::query("SELECT store_id,seed_sha256 FROM legacy_cutover WHERE store_id=$1 AND revision=$2 AND status='reconciled' AND evidence->>'approval'=$3 FOR UPDATE")
-        .bind(r.store_id).bind(r.archive_revision).bind(&r.approval).fetch_optional(&mut *snapshot).await?;
+        let locked = sqlx::query(
+            "SELECT seed_sha256 FROM legacy_cutover c
+             JOIN stores s ON s.id=c.store_id
+             WHERE c.store_id=$1 AND c.revision=$2 AND c.status='reconciled'
+                AND c.evidence->>'approval'=$3 AND s.code=$4 FOR UPDATE OF c",
+        )
+        .bind(r.store_id)
+        .bind(r.archive_revision)
+        .bind(&r.approval)
+        .bind(store_code)
+        .fetch_optional(&mut *snapshot)
+        .await?;
         let row = locked.context("stale receipt or live branch")?;
         if let Some(digest) = row.get::<Option<String>, _>("seed_sha256") {
             let path = out_dir.join(format!("pos-{store_code}.db"));
@@ -1033,9 +1071,7 @@ async fn export_checked(
     .bind(target_store_id)
     .fetch_all(&mut *snapshot)
     .await?;
-    let max_seq: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(server_seq), 0) FROM sync_events")
-        .fetch_one(&mut *snapshot)
-        .await?;
+
     let rev_rows =
         sqlx::query("SELECT store_id, value_json FROM app_settings WHERE key = 'archive_revision'")
             .fetch_all(&mut *snapshot)

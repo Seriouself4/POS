@@ -9,7 +9,7 @@
     crea reglas de Firewall para los puertos 8443 y 8080; invoca
     apps/master-server/scripts/install-windows-service.ps1 usando -DatabaseUrlSecretFile;
     verifica /health local y externo; ejecuta y verifica el primer respaldo cifrado;
-    y registra la confirmación de custodia offline de la llave age sin leer ni imprimirla.
+    y registra la confirmación de custodia independiente de la llave age sin leer ni imprimirla.
 #>
 [CmdletBinding()]
 param(
@@ -43,6 +43,10 @@ try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catc
 # UAC relaunch: NEVER forward DatabaseUrl or AdminToken on the command line.
 $currentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    if ($NonInteractive) {
+        Write-Error "Se requieren privilegios de Administrador para ejecutar la configuración del servidor Master en modo no interactivo."
+        exit 5
+    }
     Write-Host "Solicitando elevación UAC de Administrador..." -ForegroundColor Yellow
     if ($PSBoundParameters.ContainsKey("DatabaseUrl") -or $PSBoundParameters.ContainsKey("AdminToken")) {
         Write-Warning "Por seguridad, -DatabaseUrl y -AdminToken NO se reenvían en la elevación UAC. Se leerá la credencial protegida (master-db.dpapi) o se solicitará en la sesión elevada."
@@ -60,7 +64,12 @@ if (-not $currentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Adm
             $argList += "`"$escaped`""
         }
     }
-    $elevated = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait -PassThru
+    try {
+        $elevated = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -Verb RunAs -Wait -PassThru
+    } catch {
+        Write-Host "[ERROR] Elevación UAC cancelada o rechazada. Vuelva a ejecutar la configuración y acepte el aviso de Administrador para continuar." -ForegroundColor Red
+        exit 5
+    }
     exit $elevated.ExitCode
 }
 
@@ -666,7 +675,7 @@ try {
         if (-not $NonInteractive) {
             Write-Host ""
             Write-Host "CUSTODIA DE LLAVE DE RESPALDO:" -ForegroundColor Yellow
-            Write-Host "  Copie '$keyFile' a un medio fuera de línea (USB cifrado / caja fuerte) y guarde una copia impresa." -ForegroundColor Yellow
+            Write-Host "  Copie '$keyFile' a un medio fuera de línea (caja fuerte) y guarde una copia impresa." -ForegroundColor Yellow
             if (Confirm-YesNo -Prompt "¿Confirma el dueño que la llave privada está resguardada fuera de este equipo?" -DefaultYes $false) {
                 $cutoverState.offline_key_custody_confirmed = $true
                 $cutoverState.offline_key_custody_confirmed_at = (Get-CutoverUtcNowIso)

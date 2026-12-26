@@ -303,6 +303,59 @@ async fn baseline(tx: &mut Transaction<'_, Postgres>, bundle: &MigrationBundle) 
     .await
 }
 
+// A legacy repair may have stopped after recording the baseline. Never fill in
+// missing branches or bind an old seed to a later reconciliation on a retry.
+async fn verify_cutover(
+    tx: &mut Transaction<'_, Postgres>,
+    bundle: &MigrationBundle,
+    binding: &Binding,
+) -> Result<bool> {
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM legacy_cutover")
+        .fetch_one(&mut **tx)
+        .await?;
+    if count == 0 {
+        return Ok(false);
+    }
+    ensure!(
+        count as usize == bundle.stores.len(),
+        "receipt conflict: partial cutover"
+    );
+    for store in &bundle.stores {
+        let source = binding.source(&store.code);
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM legacy_cutover WHERE store_id=$1 AND revision=0
+             AND status=$2 AND evidence->'baseline'->>'source_sha256'=$3
+             AND evidence->'baseline'->>'code'=$4 AND ($2='reconciled' OR seed_sha256 IS NULL))",
+        )
+        .bind(store.id)
+        .bind(if store.role == "master" {
+            "reconciled"
+        } else {
+            "pending"
+        })
+        .bind(source)
+        .bind(&store.code)
+        .fetch_one(&mut **tx)
+        .await?;
+        ensure!(
+            valid,
+            "receipt conflict: changed cutover for {}",
+            store.code
+        );
+    }
+    Ok(true)
+}
+
+impl Binding {
+    fn source(&self, code: &str) -> &str {
+        self.inputs
+            .iter()
+            .find(|entry| entry.store_code == code)
+            .map(|entry| entry.sha256.as_str())
+            .unwrap_or(&self.snapshot)
+    }
+}
+
 pub(super) async fn record_stores(
     tx: &mut Transaction<'_, Postgres>,
     bundle: &MigrationBundle,
@@ -310,12 +363,7 @@ pub(super) async fn record_stores(
     binding: &Binding,
 ) -> Result<()> {
     for (store, extract) in bundle.stores.iter().zip(&snapshot.stores) {
-        let source = binding
-            .inputs
-            .iter()
-            .find(|entry| entry.store_code == store.code)
-            .map(|entry| entry.sha256.as_str())
-            .unwrap_or(&binding.snapshot);
+        let source = binding.source(&store.code);
         crate::reconcile_store::record_baseline(tx, store.id, extract, source).await?;
     }
     Ok(())
@@ -391,7 +439,15 @@ pub async fn inspect_import(
         "database conflict: store count"
     );
     baseline(&mut tx, &bundle).await?;
-    let bound: Option<String> = if migration_id.is_some() {
+    let has_table: bool = sqlx::query_scalar("SELECT to_regclass('legacy_cutover') IS NOT NULL")
+        .fetch_one(&mut *tx)
+        .await?;
+    let recorded = has_table && verify_cutover(&mut tx, &bundle, &binding).await?;
+    ensure!(
+        recorded || migration_id.is_none(),
+        "receipt conflict: missing cutover"
+    );
+    let bound: Option<String> = if recorded {
         sqlx::query_scalar("SELECT seed_sha256 FROM legacy_cutover JOIN stores ON stores.id=legacy_cutover.store_id WHERE stores.role='master' AND revision=0 AND status='reconciled'").fetch_one(&mut *tx).await.context("seed conflict: missing master baseline or already active")?
     } else {
         None
@@ -466,10 +522,7 @@ pub async fn inspect_import(
             sqlx::query("LOCK TABLE legacy_cutover IN SHARE ROW EXCLUSIVE MODE")
                 .execute(&mut *legacy)
                 .await?;
-            let empty: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT FROM legacy_cutover)")
-                .fetch_one(&mut *legacy)
-                .await?;
-            if empty {
+            if !verify_cutover(&mut legacy, &bundle, &binding).await? {
                 record_stores(&mut legacy, &bundle, &snapshot, &binding).await?;
             }
             legacy.commit().await?;

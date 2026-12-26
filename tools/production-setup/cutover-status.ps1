@@ -3,7 +3,7 @@
     Diagnóstico estrictamente de solo lectura del estado de corte para Blanco y sucursales.
 .DESCRIPTION
     Evalúa prerrequisitos por rol, identidad del kit, salud de Tailscale/PostgreSQL/respaldos,
-    instalaciones existentes, interrupciones de Apply y paquetes USB de transferencia/retorno.
+instalaciones existentes, recuperación de Blanco e inscripción local.
     NO crea carpetas, archivos ni llaves de registro.
     Compatible estrictamente con Windows PowerShell 5.1.
 #>
@@ -11,10 +11,10 @@
 param(
     [string]$WorkDir = "C:\POS",
     [string]$KitRoot = "",
-    [string]$UsbRoot = "",
     [string]$StoreCode = "",
     [string]$OfflineInstallersDir = "",
     [string]$ProbeOverridesPath = "",
+    [string]$DesktopSid = "",
     [switch]$AsJson
 )
 
@@ -40,6 +40,74 @@ function Get-OverrideValue {
     return $prop.Value
 }
 
+function Find-CutoverToolExecutable {
+    param(
+        [string[]]$CommandNames,
+        [string]$SearchWorkDir = $WorkDir
+    )
+    foreach ($cmd in $CommandNames) {
+        if ([string]::IsNullOrWhiteSpace($cmd)) { continue }
+        $hit = Get-Command $cmd -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $hit -and -not [string]::IsNullOrWhiteSpace($hit.Source) -and (Test-Path -LiteralPath $hit.Source -PathType Leaf)) {
+            return $hit.Source
+        }
+    }
+
+    $candidates = @("C:\POS\tools\bin")
+    if (-not [string]::IsNullOrWhiteSpace($SearchWorkDir)) {
+        $candidates += (Join-Path (Join-Path $SearchWorkDir "tools") "bin")
+    }
+    $candidates += "C:\POS\tools"
+    if (-not [string]::IsNullOrWhiteSpace($SearchWorkDir)) {
+        $candidates += (Join-Path $SearchWorkDir "tools")
+    }
+    $candidates += "C:\Program Files\PostgreSQL\18\bin"
+    foreach ($pgRoot in @("C:\Program Files\PostgreSQL", "C:\Program Files (x86)\PostgreSQL")) {
+        if (Test-Path -LiteralPath $pgRoot -PathType Container) {
+            Get-ChildItem -LiteralPath $pgRoot -Directory -ErrorAction SilentlyContinue |
+                Sort-Object -Property @{ Expression = { $v = 0; if ([int]::TryParse($_.Name, [ref]$v)) { $v } else { -1 } }; Descending = $true }, @{ Expression = { $_.Name }; Descending = $true } |
+                ForEach-Object { $candidates += (Join-Path $_.FullName "bin") }
+        }
+    }
+    $candidates += "C:\Program Files\Tailscale"
+
+    $wingetRoots = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $localWinget = Join-Path (Join-Path $env:LOCALAPPDATA "Microsoft") "WinGet"
+        $wingetRoots += (Join-Path $localWinget "Links")
+        $wingetRoots += (Join-Path $localWinget "Packages")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramData)) {
+        $progWinget = Join-Path (Join-Path $env:ProgramData "Microsoft") "WinGet"
+        $wingetRoots += (Join-Path $progWinget "Packages")
+    }
+    foreach ($root in $wingetRoots) {
+        if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
+        if ($root -like "*\Links") {
+            $candidates += $root
+        } else {
+            Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                $candidates += $_.FullName
+                Get-ChildItem -LiteralPath $_.FullName -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+                    $candidates += $_.FullName
+                }
+            }
+        }
+    }
+
+    foreach ($dir in ($candidates | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
+        foreach ($cmd in $CommandNames) {
+            if ([string]::IsNullOrWhiteSpace($cmd)) { continue }
+            $full = Join-Path $dir $cmd
+            if (Test-Path -LiteralPath $full -PathType Leaf) {
+                return $full
+            }
+        }
+    }
+    return ""
+}
+
 function Get-ToolAvailable {
     param($Overrides, [string]$ToolName, [string[]]$CommandNames)
     $toolsMap = Get-OverrideValue -Overrides $Overrides -Name "tools" -Default $null
@@ -49,12 +117,8 @@ function Get-ToolAvailable {
             return [bool]$prop.Value
         }
     }
-    foreach ($cmd in $CommandNames) {
-        if ($null -ne (Get-Command $cmd -ErrorAction SilentlyContinue)) {
-            return $true
-        }
-    }
-    return $false
+    $exe = Find-CutoverToolExecutable -CommandNames $CommandNames
+    return (-not [string]::IsNullOrWhiteSpace($exe))
 }
 
 function Test-LocalTcpPort {
@@ -137,39 +201,6 @@ function Test-DirectoryLikelyWritableReadOnly {
     }
 }
 
-function Find-RemovableDrives {
-    param($Overrides, [string]$ExplicitUsbRoot)
-    $overrideDrives = Get-OverrideValue -Overrides $Overrides -Name "removable_drives" -Default $null
-    if ($null -ne $overrideDrives) {
-        $list = @()
-        foreach ($d in $overrideDrives) {
-            if (-not [string]::IsNullOrWhiteSpace([string]$d)) {
-                $list += [string]$d
-            }
-        }
-        if (-not [string]::IsNullOrWhiteSpace($ExplicitUsbRoot) -and ($list -notcontains $ExplicitUsbRoot)) {
-            $list = @($ExplicitUsbRoot) + $list
-        }
-        return $list
-    }
-
-    $drives = @()
-    if (-not [string]::IsNullOrWhiteSpace($ExplicitUsbRoot)) {
-        $drives += $ExplicitUsbRoot
-    }
-    try {
-        foreach ($di in [System.IO.DriveInfo]::GetDrives()) {
-            if ($di.DriveType -eq [System.IO.DriveType]::Removable -and $di.IsReady) {
-                $root = $di.RootDirectory.FullName
-                if ($drives -notcontains $root) {
-                    $drives += $root
-                }
-            }
-        }
-    } catch {}
-    return $drives
-}
-
 function Find-FirstMatchingFile {
     param([string[]]$Dirs, [string[]]$Patterns)
     foreach ($dir in $Dirs) {
@@ -206,29 +237,6 @@ function Test-Firebird13Bundle {
     }
     return [PSCustomObject][ordered]@{ ok = $false; dir = ""; missing = $required }
 }
-
-function Get-ManifestSummary {
-    param([string]$ManifestPath, [string]$StoreKey, [string]$Kind)
-    $capturedAt = ""
-    $commitSha = ""
-    $manifestSha = ""
-    try {
-        $manifestSha = Get-FileSha256Lower -Path $ManifestPath
-        $parsed = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        $capturedAt = [string](Get-ObjectPropertyValue -Object $parsed -Name "captured_at" -Default "")
-        $commitSha = [string](Get-ObjectPropertyValue -Object $parsed -Name "kit_commit_sha" -Default "")
-    } catch {}
-    return [PSCustomObject][ordered]@{
-        store_code      = $StoreKey
-        kind            = $Kind
-        manifest_path   = $ManifestPath
-        manifest_sha256 = $manifestSha
-        captured_at     = $capturedAt
-        kit_commit_sha  = $commitSha
-    }
-}
-
-Add-PosCutoverToolPaths -WorkDir $WorkDir
 
 $overrides = $null
 if (-not [string]::IsNullOrWhiteSpace($ProbeOverridesPath)) {
@@ -282,12 +290,13 @@ $isAdmin = Get-OverrideBool -Overrides $overrides -Name "is_admin" -Default $det
 $wingetDetected = ($null -ne (Get-Command winget.exe -ErrorAction SilentlyContinue))
 $wingetAvailable = Get-OverrideBool -Overrides $overrides -Name "winget_available" -Default $wingetDetected
 
+$tailscaleExe = Find-CutoverToolExecutable -CommandNames @("tailscale.exe")
 $tailscaleCliOk = Get-ToolAvailable -Overrides $overrides -ToolName "tailscale" -CommandNames @("tailscale.exe")
 $detectedTsIp = ""
 $detectedTsOk = $false
-if ($tailscaleCliOk -and $null -eq (Get-OverrideValue -Overrides $overrides -Name "tailscale_ok" -Default $null)) {
+if ($tailscaleCliOk -and -not [string]::IsNullOrWhiteSpace($tailscaleExe) -and $null -eq (Get-OverrideValue -Overrides $overrides -Name "tailscale_ok" -Default $null)) {
     try {
-        $ipOut = & tailscale.exe ip -4 2>$null | Select-Object -First 1
+        $ipOut = & $tailscaleExe ip -4 2>$null | Select-Object -First 1
         if (-not [string]::IsNullOrWhiteSpace([string]$ipOut)) {
             $detectedTsIp = ([string]$ipOut).Trim()
             $detectedTsOk = $true
@@ -349,7 +358,20 @@ $remoteHealthOk = $false
 $backupHealth = $null
 
 $desktopDbPath = ""
-if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+if (-not [string]::IsNullOrWhiteSpace($DesktopSid)) {
+    try {
+        $profileKey = Join-Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList" $DesktopSid.Trim()
+        if (Test-Path -LiteralPath $profileKey) {
+            $profileProps = Get-ItemProperty -LiteralPath $profileKey -ErrorAction Stop
+            $profilePath = [string](Get-ObjectPropertyValue -Object $profileProps -Name "ProfileImagePath" -Default "")
+            if (-not [string]::IsNullOrWhiteSpace($profilePath)) {
+                $localApp = Join-Path (Join-Path $profilePath "AppData") "Local"
+                $desktopDbPath = Join-Path (Join-Path $localApp "pos-desktop") "pos.db"
+            }
+        }
+    } catch {}
+}
+if ([string]::IsNullOrWhiteSpace($desktopDbPath) -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
     $desktopDbPath = Join-Path (Join-Path $env:LOCALAPPDATA "pos-desktop") "pos.db"
 }
 $desktopDbDetected = ((-not [string]::IsNullOrWhiteSpace($desktopDbPath)) -and (Test-Path -LiteralPath $desktopDbPath -PathType Leaf))
@@ -590,41 +612,6 @@ if ($missingTools.Count -gt 0 -and -not $wingetAvailable) {
     }
 }
 
-$removableDrives = @(Find-RemovableDrives -Overrides $overrides -ExplicitUsbRoot $UsbRoot)
-$scanRoots = @($removableDrives)
-if ((Test-Path -LiteralPath $WorkDir -PathType Container) -and ($scanRoots -notcontains $WorkDir)) {
-    $scanRoots += $WorkDir
-}
-if (-not [string]::IsNullOrWhiteSpace($effectiveKitRoot) -and (Test-Path -LiteralPath $effectiveKitRoot -PathType Container) -and ($scanRoots -notcontains $effectiveKitRoot)) {
-    $scanRoots += $effectiveKitRoot
-}
-
-$transferPackages = [ordered]@{}
-$returnPackages = [ordered]@{}
-foreach ($st in (Get-AllStores)) {
-    $tFound = $null
-    $rFound = $null
-    foreach ($root in $scanRoots) {
-        $tCandidate = Join-Path (Join-Path (Join-Path $root "transfer") $st.code) "transfer-manifest.json"
-        if ($null -eq $tFound -and (Test-Path -LiteralPath $tCandidate -PathType Leaf)) {
-            $tFound = Get-ManifestSummary -ManifestPath $tCandidate -StoreKey $st.code -Kind "transfer"
-        }
-        $rCandidate = Join-Path (Join-Path (Join-Path $root "usb-bundles") $st.code) "return-package-manifest.json"
-        if ($null -eq $rFound -and (Test-Path -LiteralPath $rCandidate -PathType Leaf)) {
-            $rFound = Get-ManifestSummary -ManifestPath $rCandidate -StoreKey $st.code -Kind "return"
-        }
-    }
-    $transferPackages[$st.code] = $tFound
-    $returnPackages[$st.code] = $rFound
-}
-
-$allThreeTransfers = (
-    ($null -ne $transferPackages["master"]) -and
-    ($null -ne $transferPackages["store2"]) -and
-    ($null -ne $transferPackages["store3"])
-)
-$matchingReturnPackage = if ($storeSelected) { $returnPackages[$storeInfo.code] } else { $null }
-
 $ownCompletedInstall = (
     ([string]$state.apply_state -eq "completed") -and
     $storeSelected -and
@@ -800,20 +787,8 @@ if ($null -ne $blocker) {
         requires_owner = $true
     }
 } elseif ($storeSelected) {
-    if ($null -ne $matchingReturnPackage) {
-        $allReady = ($isMaster -and $null -ne $backupHealth -and $backupHealth.status -eq "ok" -and [bool]$state.offline_key_custody_confirmed -and $allThreeTransfers)
-        if ($allReady) {
-            $stage = "ready_to_open"
-            $nextAction = [ordered]@{ id = "open_pos"; title_es = "Listo para abrir"; description_es = "El dueño puede autorizar el inicio de ventas."; requires_elevation = $false; requires_owner = $true }
-        } else {
-            $stage = "return_package_ready"
-            $nextAction = [ordered]@{ id = "apply_return_package"; title_es = "Aplicar paquete de retorno"; description_es = "Instale y verifique el paquete correspondiente a $($storeInfo.name)."; requires_elevation = $false; requires_owner = $false }
-        }
-    } elseif ($isMaster) {
-        if (-not $allThreeTransfers) {
-            $stage = "waiting_for_transfer"
-            $nextAction = [ordered]@{ id = "collect_store_transfers"; title_es = "Esperando paquetes de las 3 tiendas"; description_es = "Reúna los paquetes de Blanco, Gómez Palacio y Carranza en la USB."; requires_elevation = $false; requires_owner = $false }
-        } elseif ([string]$state.apply_state -ne "completed") {
+if ($isMaster) {
+    if ($state.apply_state -ne "completed") {
             $stage = "review_migration"
             $nextAction = [ordered]@{ id = "inspect_and_approve"; title_es = "Revisar y aprobar migración"; description_es = "Inspeccione las 3 tiendas, confirme que no hay ventas posteriores al cierre y apruebe una vez."; requires_elevation = $true; requires_owner = $true }
         } elseif (-not $serviceExists -or -not $serviceRunning -or -not $localHealthOk) {
@@ -823,20 +798,14 @@ if ($null -ne $blocker) {
             $stage = "verify_backup"
             $nextAction = [ordered]@{ id = "verify_backup_and_custody"; title_es = "Verificar respaldo y custodia de llave"; description_es = "Confirme el respaldo cifrado y la custodia offline de la llave age."; requires_elevation = $false; requires_owner = $true }
         }
-    } else {
-        $ownTransfer = $transferPackages[$storeInfo.code]
-        if ($null -eq $ownTransfer) {
-            $stage = "capture_hardware"
-            $nextAction = [ordered]@{ id = "capture_and_export"; title_es = "Capturar equipo y preparar USB"; description_es = "Ejecute la captura de hardware y genere el paquete de transferencia para Blanco."; requires_elevation = $false; requires_owner = $false }
-        } else {
-            $stage = "waiting_for_return"
-            $nextAction = [ordered]@{ id = "take_usb_to_blanco"; title_es = "Lleva esta USB a Blanco"; description_es = "El paquete de $($storeInfo.name) está listo. Llévelo a Blanco y espere el paquete de retorno."; requires_elevation = $false; requires_owner = $false }
-        }
-    }
+} else {
+    $stage = "pair_device"
+    $nextAction = [ordered]@{ id = "pair_device"; title_es = "Vincular sucursal"; description_es = "Pendiente de corte final en Blanco. Confirme la tienda y solicite el código al dueño."; requires_elevation = $false; requires_owner = $true }
+}
 }
 
 $output = [ordered]@{
-    schema_version        = 1
+schema_version        = 2
     store                 = [ordered]@{
         selected         = $storeSelected
         code             = if ($storeSelected) { [string]$storeInfo.code } else { "" }
@@ -874,13 +843,6 @@ $output = [ordered]@{
         scanner = [string]$state.hardware_checks.scanner
         receipt = [string]$state.hardware_checks.receipt
         drawer  = [string]$state.hardware_checks.drawer
-    }
-    transfer_summary      = [ordered]@{
-        removable_drives          = $removableDrives
-        transfer_packages         = $transferPackages
-        return_packages           = $returnPackages
-        matching_return_package   = $matchingReturnPackage
-        all_three_transfers_found = $allThreeTransfers
     }
 }
 

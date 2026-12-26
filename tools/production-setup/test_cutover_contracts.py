@@ -61,7 +61,7 @@ def _iter_all_ps1_files(root: Path = REPO_ROOT) -> list[Path]:
     paths = subprocess.check_output(
         ["git", "ls-files", "-z", "--", ":(icase)*.ps1"], cwd=root
     ).decode("utf-8")
-    return [root / path for path in paths.split("\0") if path]
+    return [root / path for path in paths.split("\0") if path and (root / path).is_file()]
 
 
 def _unsafe_questions(root: Path = REPO_ROOT) -> list[str]:
@@ -603,6 +603,66 @@ class CutoverContractTests(unittest.TestCase):
             with self.subTest(link=raw_target):
                 self.assertTrue((REPO_ROOT / "docs" / rel).is_file())
                 self.assertIn(rel, sentinel_set)
+
+    def test_bat_invocation_contracts(self) -> None:
+        bat_files = sorted(PROD_SETUP_DIR.glob("*.bat"))
+        self.assertGreater(len(bat_files), 0)
+        for bat_path in bat_files:
+            text = bat_path.read_text(encoding="utf-8-sig")
+            rel = str(bat_path.relative_to(REPO_ROOT))
+            with self.subTest(file=rel):
+                self.assertRegex(
+                    text,
+                    r"(?i)\bpowershell(?:\.exe)?\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+-File\b",
+                )
+                targets = re.findall(r"(?:%~dp0|[\\/\s\"'])([A-Za-z0-9_.-]+\.ps1)\b", text)
+                self.assertGreater(len(targets), 0, msg=f"No .ps1 target found in {rel}")
+                for ps1_name in targets:
+                    self.assertTrue(
+                        (PROD_SETUP_DIR / ps1_name).is_file(),
+                        msg=f"Missing .ps1 target {ps1_name} referenced by {rel}",
+                    )
+
+        empezar = (PROD_SETUP_DIR / "Empezar-POS.bat").read_text(encoding="utf-8-sig")
+        self.assertRegex(
+            empezar,
+            r'(?i)\bpowershell(?:\.exe)?\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+-File\s+"%PS_SCRIPT%"\s+%\*',
+        )
+        self.assertIn("-StatusJson", empezar)
+        self.assertRegex(empezar, r'(?i)findstr\b[^\n]*-StatusJson[^\n]*\n\s*if\s+not\s+errorlevel\s+1\s+set\s+"SKIP_PAUSE=1"')
+        self.assertRegex(empezar, r'(?i)if\s+"%SKIP_PAUSE%"=="0"\s+pause\b')
+
+        start_ps1 = (PROD_SETUP_DIR / "start-pos-cutover.ps1").read_bytes().decode("utf-8-sig")
+        _, start_no_comments = _strip_ps_comments_and_strings(start_ps1)
+        self.assertRegex(start_no_comments, r"(?i)\[switch\]\s*\$StatusJson\b")
+        self.assertRegex(start_no_comments, r"(?i)\[switch\]\s*\$ResetDbUrl\b")
+
+    def test_legacy_hardware_capture_removed(self) -> None:
+        self.assertFalse((PROD_SETUP_DIR / "1-Capturar-Hardware-Tienda.bat").exists())
+        self.assertFalse((PROD_SETUP_DIR / "capture-store-hardware.ps1").exists())
+        for sentinel in pub.PROD_SENTINELS:
+            self.assertNotIn("1-Capturar-Hardware-Tienda.bat", sentinel)
+            self.assertNotIn("capture-store-hardware.ps1", sentinel)
+
+    def test_no_legacy_transfer_or_return_manifest_emission(self) -> None:
+        forbidden_re = re.compile(
+            r"(?i)\b(?:waiting_for_transfer|return[-_]manifest|return_package_ready)\b"
+        )
+        legacy_migration_re = re.compile(
+            r"(?ms)if\s*\(\s*\$stage\s+-in\s+@\([^)]*\)\s*\)\s*\{[^}]*\}"
+        )
+        for path in sorted(PROD_SETUP_DIR.glob("*.ps1")):
+            if path.name.startswith("test-"):
+                continue
+            text = path.read_bytes().decode("utf-8-sig")
+            _, no_comments = _strip_ps_comments_and_strings(text)
+            if path.name == "cutover-common.ps1":
+                no_comments = legacy_migration_re.sub("", no_comments)
+            with self.subTest(file=str(path.relative_to(REPO_ROOT))):
+                self.assertIsNone(
+                    forbidden_re.search(no_comments),
+                    msg=f"Unexpected legacy transfer/return-manifest token in {path.name}",
+                )
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ jobs:
         shell: powershell
         run: |
           Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
           if ($PSVersionTable.PSVersion.Major -ne 5) { throw "Windows PowerShell required" }
           python tools/production-setup/test_cutover_contracts.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -35,6 +36,7 @@ jobs:
           if ($LASTEXITCODE -or (Test-Path -LiteralPath $work)) { throw "Status launcher failed or wrote state" }
           if (-not ($json | Out-String | ConvertFrom-Json).schema_version) { throw "Missing status schema" }
           & ./tools/production-setup/test-secret-store.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & ./tools/production-setup/test-cutover-fixtures.ps1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 

@@ -365,17 +365,31 @@ describe('POS Desktop App', () => {
   });
 
   it('resumes a staged profile before loading any shop data and requires enrollment after installation', async () => {
-    vi.mocked(invoke).mockResolvedValueOnce({...signedIn(), setupStage:'staged'})
-      .mockResolvedValueOnce({account:null, nonce:null, setupStage:'installed', bootstrap:false});
-    render(<App/>);
-    await screen.findByText('Perfil verificado');
+    const receipt = {
+      store_id: '11111111-1111-4111-8111-111111111111',
+      store_code: 'SUC-02',
+      store_name: 'Sucursal Norte',
+      revision: 3,
+      digest: 'a'.repeat(64),
+    };
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ ...signedIn(), setupStage: 'staged' })
+      .mockResolvedValueOnce({ session_id: 'sess-123', blanco: false })
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ account: null, nonce: null, setupStage: 'installed', bootstrap: false });
+    render(<App />);
+    await screen.findByText('sess-123');
     expect(mockedIpc.getStoreStatus).not.toHaveBeenCalled();
     expect(screen.queryByText('F1 Venta')).toBeNull();
-    const seed = new File(['SQLite'], 'local.db');
-    fireEvent.change(screen.getByLabelText('Base de datos inicial de la sucursal'), {target:{files:[seed]}});
+    fireEvent.click(screen.getByRole('button', { name: 'Reanudar vinculación' }));
+    await screen.findByText('Sucursal Norte (SUC-02)');
+    fireEvent.click(screen.getByRole('button', { name: 'Confirmar e instalar' }));
     await screen.findByText('Iniciar sesión');
-    expect(mockedIpc.importSeedDatabase).toHaveBeenCalledWith({dbBase64:'U1FMaXRl'});
-    expect(screen.queryByText('Perfil verificado')).toBeNull();
+    expect(invoke).toHaveBeenCalledWith('enrollment_session', { cashierNonce: 'session' });
+    expect(invoke).toHaveBeenCalledWith('preview_enrollment', { code: null, cashierNonce: 'session' });
+    expect(invoke).toHaveBeenCalledWith('confirm_enrollment', { receipt, cashierNonce: 'session' });
+    expect(screen.queryByText('Configuración inicial')).toBeNull();
     expect(screen.getByText('Recuperar conexión como administrador')).toBeInTheDocument();
   });
 

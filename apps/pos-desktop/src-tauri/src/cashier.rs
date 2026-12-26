@@ -497,12 +497,16 @@ pub async fn cashier_login(
     {
         Ok(resp) if resp.status().is_success() => {
             let s: Session = resp.json().await.map_err(err)?;
-            let c = state.conn()?;
-            if cfg!(windows) {
-                cache(&c, &d, &s, hash_password(&password)?)?;
-            }
-            crate::commands::setup::enrolled(&c)?;
-            activate(&c, s, false, &d)
+            let status = {
+                let c = state.conn()?;
+                if cfg!(windows) {
+                    cache(&c, &d, &s, hash_password(&password)?)?;
+                }
+                crate::commands::setup::enrolled(&c)?;
+                activate(&c, s, false, &d)?
+            };
+            crate::commands::setup::pairing::flush_pending_activation(&state.db_path).await;
+            Ok(status)
         }
         Ok(_) => {
             state

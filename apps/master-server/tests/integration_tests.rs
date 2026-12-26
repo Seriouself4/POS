@@ -5322,3 +5322,256 @@ async fn test_admin_corte_report_rbac_totals_and_opening_float_carryover() {
 
     db.drop_db().await;
 }
+
+#[tokio::test]
+async fn pairing_is_bound_to_device_revision_and_credential() {
+    use master_server::enrollment::{issue, router};
+    use pos_core::crypto::sha256_hex;
+    let db = TestDb::create().await;
+    let store = Uuid::new_v4();
+    let secret = Uuid::new_v4();
+    let session = sha256_hex(secret.to_string().as_bytes());
+    let device_b = Uuid::new_v4();
+    let session_b = sha256_hex(device_b.to_string().as_bytes());
+    let dir = TempDir::new().unwrap();
+    let seed = dir.path().join("seed.db");
+    let credentials = dir.path().join("credential.json");
+    fs::write(&seed, b"approved").unwrap();
+    let digest = sha256_hex(b"approved");
+    fs::write(
+        &credentials,
+        serde_json::json!({
+            "store_id": store,
+            "store_code": "GP",
+            "bearer_token": "private",
+            "master_api_url": "https://100.64.0.1:8443"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    sqlx::query("INSERT INTO stores(id,code,name,role,api_token_hash) VALUES($1,'GP','Gomez','satellite',$2)")
+        .bind(store)
+        .bind(sha256_hex(b"private"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO legacy_cutover VALUES($1,0,'pending',NULL,'{}')")
+        .bind(store)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert!(issue(&db.pool, "GP", &session, &seed, &credentials).await.is_err());
+    sqlx::query("UPDATE legacy_cutover SET revision=1,status='reconciled',seed_sha256=$1 WHERE store_id=$2")
+        .bind(&digest)
+        .bind(store)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // Empty optional master_api_url is rejected; omitted or non-empty is accepted.
+    let bad_cred = dir.path().join("bad_cred.json");
+    fs::write(
+        &bad_cred,
+        serde_json::json!({
+            "store_id": store,
+            "store_code": "GP",
+            "bearer_token": "private",
+            "master_api_url": "   "
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(issue(&db.pool, "GP", &session, &seed, &bad_cred).await.is_err());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/v1/enroll", listener.local_addr().unwrap());
+    let app = router(db.pool.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let send_raw = |device: Uuid, code: Option<&str>, action: &str, rev: i64, dig: &str, proto: Option<&str>| {
+        let mut req = client.post(&url);
+        if let Some(p) = proto {
+            req = req.header("x-forwarded-proto", p);
+        }
+        req.json(&serde_json::json!({
+            "secret": device,
+            "code": code,
+            "action": action,
+            "revision": rev,
+            "digest": dig
+        }))
+        .send()
+    };
+    let send = |device: Uuid, code: Option<&str>, action: &str| {
+        send_raw(device, code, action, 1, &digest, Some("https"))
+    };
+
+    // Missing or non-https x-forwarded-proto -> 403 + cache-control: no-store
+    let first = issue(&db.pool, "GP", &session, &seed, &credentials).await.unwrap();
+    let resp = send_raw(secret, Some(&first), "preview", 1, &digest, None).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    let resp = send_raw(secret, Some(&first), "preview", 1, &digest, Some("http")).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+
+    // Expired unclaimed code is rejected
+    sqlx::query("UPDATE device_pairing SET expires_at = now() - interval '1 minute' WHERE store_id=$1")
+        .bind(store)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let resp = send(secret, Some(&first), "preview").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+
+    // Reissue and verify 5-failure lockout on wrong code
+    let first = issue(&db.pool, "GP", &session, &seed, &credentials).await.unwrap();
+    for _ in 0..5 {
+        let resp = send(secret, Some("wrong"), "preview").await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+    }
+    assert_eq!(send(secret, Some(&first), "preview").await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    // Reissue for device A, claim code -> claimed_at set, reusing code rejected
+    let code = issue(&db.pool, "GP", &session, &seed, &credentials).await.unwrap();
+    assert_eq!(send(Uuid::new_v4(), Some(&code), "preview").await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(secret, Some(&first), "preview").await.unwrap().status(), StatusCode::FORBIDDEN);
+    let resp = send(secret, Some(&code), "preview").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    let claimed: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT claimed_at FROM device_pairing WHERE store_id=$1")
+            .bind(store)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(claimed.is_some());
+    assert_eq!(send(secret, Some(&code), "preview").await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    // Operator reissue before activation for device B invalidates device A and resets claimed_at
+    let code_b = issue(&db.pool, "GP", &session_b, &seed, &credentials).await.unwrap();
+    let claimed_after_reissue: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT claimed_at FROM device_pairing WHERE store_id=$1")
+            .bind(store)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(claimed_after_reissue.is_none());
+    assert_eq!(send(secret, None, "preview").await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(secret, None, "download").await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(secret, None, "activate").await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    // Device B claims code, then expires_at passes -> claimed session resumes preview/download/activate
+    let resp = send(device_b, Some(&code_b), "preview").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    sqlx::query("UPDATE device_pairing SET expires_at = now() - interval '1 hour' WHERE store_id=$1")
+        .bind(store)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // Preview resumes past expires_at
+    let resp = send(device_b, None, "preview").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+
+    // Bad digest / wrong request revision / tampered seed -> 403
+    assert_eq!(
+        send_raw(device_b, None, "download", 1, "bad-digest", Some("https"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_raw(device_b, None, "download", 99, &digest, Some("https"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    fs::write(&seed, b"tampered").unwrap();
+    assert_eq!(send(device_b, None, "download").await.unwrap().status(), StatusCode::FORBIDDEN);
+    fs::write(&seed, b"approved").unwrap();
+
+    // Download resumes past expires_at
+    for _ in 0..2 {
+        let response = send(device_b, None, "download").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["x-pos-token"], "private");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"approved");
+    }
+
+    // Stale DB revision blocks download and activate
+    sqlx::query("UPDATE legacy_cutover SET revision=2 WHERE store_id=$1")
+        .bind(store)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(send(device_b, None, "activate").await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(send(device_b, None, "download").await.unwrap().status(), StatusCode::FORBIDDEN);
+    sqlx::query("UPDATE legacy_cutover SET revision=1 WHERE store_id=$1")
+        .bind(store)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // Activate succeeds past expires_at -> 204 NO_CONTENT + cache-control: no-store
+    let resp = send(device_b, None, "activate").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+
+    // Once live:
+    // - issue() fails
+    assert!(issue(&db.pool, "GP", &session_b, &seed, &credentials).await.is_err());
+    assert!(issue(&db.pool, "GP", &session, &seed, &credentials).await.is_err());
+
+    // - other device gets 403 on preview/download/activate
+    for action in ["preview", "download", "activate"] {
+        let resp = send(secret, None, action).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+    }
+
+    // - same device gets 403 on preview/download and bad digest/revision activate
+    for action in ["preview", "download"] {
+        let resp = send(device_b, None, action).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+    }
+    assert_eq!(
+        send_raw(device_b, None, "activate", 1, "bad-digest", Some("https"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_raw(device_b, None, "activate", 2, &digest, Some("https"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // - same device duplicate activate with matching (revision, digest) -> 409 CONFLICT + cache-control: no-store
+    let resp = send(device_b, None, "activate").await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    let (status, activated): (String, bool) = sqlx::query_as(
+        "SELECT l.status, p.activated FROM legacy_cutover l JOIN device_pairing p ON p.store_id=l.store_id WHERE l.store_id=$1",
+    )
+    .bind(store)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "live");
+    assert!(activated);
+
+    server.abort();
+    db.drop_db().await;
+}
