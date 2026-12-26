@@ -163,8 +163,11 @@ public class TestClient {
             catch { $failed = $_.Exception.Message.StartsWith($expected) }
             if (-not $failed -or (Read-ProtectedMasterDbUrl $file) -ne $new) { throw "Credential protection failed for $expected" }
         }
+        $global:LASTEXITCODE = 0
         Write-Host 'PASS PostgreSQL authentication diagnostics and reserved characters'
     } finally { $env:Path = $originalPath }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force
 }
+$global:LASTEXITCODE = 0
+exit 0

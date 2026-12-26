@@ -35,8 +35,10 @@ jobs:
           $json = & ./tools/production-setup/Empezar-POS.bat -StatusJson -WorkDir $work
           if ($LASTEXITCODE -or (Test-Path -LiteralPath $work)) { throw "Status launcher failed or wrote state" }
           if (-not ($json | Out-String | ConvertFrom-Json).schema_version) { throw "Missing status schema" }
+          $global:LASTEXITCODE = 0
           & ./tools/production-setup/test-secret-store.ps1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $global:LASTEXITCODE = 0
           & ./tools/production-setup/test-cutover-fixtures.ps1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
