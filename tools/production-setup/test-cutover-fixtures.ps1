@@ -310,7 +310,7 @@ try {
         $masStatus = Invoke-StatusFixture -WorkDir $workMas -KitDir $kitDir -StoreCode "master" -OverridesPath $ovPath
         Assert-Condition ($null -ne $masStatus.blocker -and $masStatus.blocker.code -eq "MISSING_DEPS") "Blanco must report MISSING_DEPS"
         $missingArr = @($masStatus.blocker.details.missing_tools)
-        Assert-Condition ($missingArr -contains "psql" -and $missingArr -contains "age") "Expected missing server tools listed"
+        Assert-Condition ($missingArr -contains "postgresql" -and $missingArr -contains "zstd" -and $missingArr -contains "age") "Expected missing server tools listed (got: $($missingArr -join ','))"
         Add-FixtureResult -Name "2. Missing dependencies (role-scoped)" -Passed $true
     } catch {
         Add-FixtureResult -Name "2. Missing dependencies (role-scoped)" -Passed $false -Detail $_.Exception.Message

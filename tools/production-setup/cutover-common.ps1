@@ -290,6 +290,8 @@ function Redact-SecretText {
     $result = [regex]::Replace($result, '(?i)\bPGPASSWORD\s*=\s*("[^"]*"|''[^'']*''|[^\s;&]+)', 'PGPASSWORD=[REDACTED]')
     $result = [regex]::Replace($result, '(?i)\bADMIN_TOKEN\s*=\s*("[^"]*"|''[^'']*''|[^\s;&]+)', 'ADMIN_TOKEN=[REDACTED]')
     $result = [regex]::Replace($result, '(?i)(bearer_token|sync_token)(\s*[:=]\s*["'']?)([^"'',\s}]+)', '${1}${2}[REDACTED]')
+    $result = [regex]::Replace($result, '(?i)\b(Authorization\s*:\s*Bearer\s+)([^\r\n"'',\s}]+)', '${1}[REDACTED]')
+    $result = [regex]::Replace($result, '(?i)\b((?:admin_|api_|auth_|access_|bearer_|sync_)?token|(?:pg_|db_|master_)?password|(?:age_|private_|secret_)?key|secret)(\s*[:=]\s*["'']?)([^"'',\s};&]+)', '${1}${2}[REDACTED]')
     $result = [regex]::Replace($result, 'AGE-SECRET-KEY-[A-Z0-9]+', '[REDACTED_AGE_KEY]')
 
     foreach ($secret in $SecretValues) {

@@ -555,8 +555,15 @@ if ($missingTools.Count -gt 0 -and -not $wingetAvailable) {
     if ($null -ne $overrideInstallers) {
         $coveredSet = @()
         foreach ($item in $overrideInstallers) {
-            if (-not [string]::IsNullOrWhiteSpace([string]$item)) {
-                $coveredSet += ([string]$item).Trim().ToLowerInvariant()
+            if ($item -is [string]) {
+                if (-not [string]::IsNullOrWhiteSpace($item)) {
+                    $coveredSet += $item.Trim().ToLowerInvariant()
+                }
+            } elseif ($null -ne $item) {
+                $toolVal = [string](Get-ObjectPropertyValue -Object $item -Name "tool" -Default "")
+                if (-not [string]::IsNullOrWhiteSpace($toolVal)) {
+                    $coveredSet += $toolVal.Trim().ToLowerInvariant()
+                }
             }
         }
         foreach ($entry in (Get-ApprovedOfflineInstallerCatalog)) {
