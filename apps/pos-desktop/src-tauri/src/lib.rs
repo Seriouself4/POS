@@ -68,6 +68,8 @@ pub fn run() {
             cashier::cashier_list,
             cashier::cashier_list_conflicts,
             cashier::cashier_resolve_conflict,
+            commands::setup::inspect_setup_state,
+            commands::setup::install_verified_package,
             commands::setup::finish_setup,
             commands::setup::recover_connection,
             commands::config::get_store_status,

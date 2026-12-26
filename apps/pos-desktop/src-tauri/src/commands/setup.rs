@@ -7,11 +7,44 @@ use crate::{
 };
 use pos_core::accounts::{verify_password, Session};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
+    io::Read,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectedPackageDto {
+    pub package_dir: String,
+    pub store_code: String,
+    pub store_name: String,
+    pub store_role: String,
+    pub master_api_url: String,
+    pub seed_db_name: String,
+    pub valid: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupStateDto {
+    pub stage: String,
+    pub staged_store_code: Option<String>,
+    pub staged_store_name: Option<String>,
+    pub staged_store_role: Option<String>,
+    pub staged_master_url: Option<String>,
+    pub detected_package: Option<DetectedPackageDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PendingPackagePointer {
+    package_dir: String,
+    #[serde(default)]
+    expected_store_code: Option<String>,
+}
+
+const DEFAULT_PENDING_PACKAGE_POINTER: &str = r"C:\POS\state\pending-package.json";
 type Result<T> = std::result::Result<T, String>;
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -340,12 +373,23 @@ fn install_bundle(
     base64: Option<String>,
     credentials: Option<String>,
 ) -> Result<()> {
+    let bytes = match base64 {
+        Some(data) => Some(config::decode_base64(&data)?),
+        None => None,
+    };
+    install_bundle_bytes(state, bytes, credentials)
+}
+fn install_bundle_bytes(
+    state: &AppState,
+    db_bytes: Option<Vec<u8>>,
+    credentials: Option<String>,
+) -> Result<()> {
     if state.db_path.as_os_str().is_empty() {
         return Err("Cannot import into in-memory database".into());
     }
     let j = journal(&state.db_path)?;
     let kind = eligible(&*state.conn()?, &j)?;
-    if kind == "hardware" && base64.is_none() {
+    if kind == "hardware" && db_bytes.is_none() {
         let mut c = state.conn()?;
         let tx = c.transaction().map_err(err)?;
         tx.execute("DELETE FROM initial_installation", [])
@@ -371,9 +415,8 @@ fn install_bundle(
         &state.db_path,
         &format!(".import-{}", Uuid::new_v4()),
     ));
-    let seeded = base64.is_some();
-    if let Some(data) = base64 {
-        let bytes = config::decode_base64(&data)?;
+    let seeded = db_bytes.is_some();
+    if let Some(bytes) = db_bytes {
         if !bytes.starts_with(b"SQLite format 3\0") {
             return Err("Archivo SQLite inválido.".into());
         }
@@ -481,6 +524,387 @@ fn install_bundle(
     drop(c);
     swap(state, &tmp.0, &j)
 }
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    let mut f = File::open(path).map_err(err)?;
+    let mut hasher = pos_core::crypto::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).map_err(err)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn manifest_expected_hash(manifest: &serde_json::Value, file_name: &str) -> Option<String> {
+    let lower = file_name.to_ascii_lowercase();
+    if let Some(files) = manifest.get("files") {
+        if let Some(obj) = files.as_object() {
+            for (k, v) in obj {
+                if k.eq_ignore_ascii_case(file_name) {
+                    if let Some(s) = v.as_str() {
+                        return Some(s.trim().to_owned());
+                    }
+                    if let Some(s) = v.get("sha256").or_else(|| v.get("hash")).and_then(|x| x.as_str()) {
+                        return Some(s.trim().to_owned());
+                    }
+                }
+            }
+        } else if let Some(arr) = files.as_array() {
+            for entry in arr {
+                let entry_name = entry
+                    .get("name")
+                    .or_else(|| entry.get("path"))
+                    .or_else(|| entry.get("file"))
+                    .and_then(|x| x.as_str());
+                if entry_name.is_some_and(|n| n.eq_ignore_ascii_case(file_name)) {
+                    if let Some(s) = entry
+                        .get("sha256")
+                        .or_else(|| entry.get("hash"))
+                        .and_then(|x| x.as_str())
+                    {
+                        return Some(s.trim().to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if lower == "store-profile.json" {
+        if let Some(s) = manifest.get("store_profile_sha256").and_then(|x| x.as_str()) {
+            return Some(s.trim().to_owned());
+        }
+    } else if lower.starts_with("pos-") && lower.ends_with(".db") {
+        if let Some(s) = manifest.get("seed_db_sha256").and_then(|x| x.as_str()) {
+            return Some(s.trim().to_owned());
+        }
+    }
+    None
+}
+
+fn find_seed_db_path(dir: &Path, store_code: &str) -> (String, PathBuf) {
+    let exact_name = format!("pos-{store_code}.db");
+    let exact_path = dir.join(&exact_name);
+    if exact_path.is_file() {
+        return (exact_name, exact_path);
+    }
+    let lower_name = format!("pos-{}.db", store_code.to_ascii_lowercase());
+    let lower_path = dir.join(&lower_name);
+    (lower_name, lower_path)
+}
+
+fn detect_pending_package_pointer() -> Option<PendingPackagePointer> {
+    if let Ok(dir) = std::env::var("POS_SETUP_PACKAGE_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return Some(PendingPackagePointer {
+                package_dir: trimmed.to_owned(),
+                expected_store_code: None,
+            });
+        }
+    }
+    let pointer_path = Path::new(DEFAULT_PENDING_PACKAGE_POINTER);
+    let raw = fs::read_to_string(pointer_path).ok()?;
+    let pointer: PendingPackagePointer = serde_json::from_str(&raw).ok()?;
+    let trimmed = pointer.package_dir.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PendingPackagePointer {
+        package_dir: trimmed.to_owned(),
+        expected_store_code: pointer
+            .expected_store_code
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+    })
+}
+
+fn load_manifest(dir: &Path) -> Result<Option<serde_json::Value>> {
+    let manifest_path = dir.join("return-package-manifest.json");
+    if !manifest_path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("No se pudo leer return-package-manifest.json: {e}"))?;
+    let val: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Manifiesto return-package-manifest.json inválido: {e}"))?;
+    Ok(Some(val))
+}
+
+fn inspect_package_dir(
+    package_dir: &str,
+    expected_store_code: Option<&str>,
+) -> DetectedPackageDto {
+    let mut dto = DetectedPackageDto {
+        package_dir: package_dir.to_owned(),
+        store_code: String::new(),
+        store_name: String::new(),
+        store_role: String::new(),
+        master_api_url: String::new(),
+        seed_db_name: String::new(),
+        valid: false,
+        error: None,
+    };
+    let dir = Path::new(package_dir);
+    if !dir.is_dir() {
+        dto.error = Some("No se encontró la carpeta del paquete de configuración.".into());
+        return dto;
+    }
+    let profile_path = dir.join("store-profile.json");
+    let profile_bytes = match fs::read(&profile_path) {
+        Ok(b) => b,
+        Err(e) => {
+            dto.error = Some(format!("No se encontró store-profile.json: {e}"));
+            return dto;
+        }
+    };
+    let profile_json = match std::str::from_utf8(&profile_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            dto.error = Some("store-profile.json no es UTF-8 válido.".into());
+            return dto;
+        }
+    };
+    let signed = match config::verify_profile(profile_json, None) {
+        Ok(s) => s,
+        Err(e) => {
+            dto.error = Some(e);
+            return dto;
+        }
+    };
+    let p = &signed.payload;
+    dto.store_code = p.store_code.clone();
+    dto.store_name = p.store_name.clone();
+    dto.store_role = format!("{:?}", p.store_role).to_lowercase();
+    dto.master_api_url = p.master_api_url.clone();
+    let (seed_name, seed_path) = find_seed_db_path(dir, &p.store_code);
+    dto.seed_db_name = seed_name.clone();
+
+    if let Some(expected) = expected_store_code
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !p.store_code.eq_ignore_ascii_case(expected) {
+            dto.error = Some(format!(
+                "El paquete corresponde a la sucursal '{}', pero se esperaba '{}'.",
+                p.store_code, expected
+            ));
+            return dto;
+        }
+    }
+
+    if !seed_path.is_file() {
+        dto.error = Some(format!(
+            "No se encontró la base de datos inicial '{seed_name}'."
+        ));
+        return dto;
+    }
+
+    match load_manifest(dir) {
+        Ok(Some(manifest)) => {
+            if let Some(expected_hash) = manifest_expected_hash(&manifest, "store-profile.json") {
+                let actual = pos_core::crypto::sha256_hex(&profile_bytes);
+                if !actual.eq_ignore_ascii_case(&expected_hash) {
+                    dto.error = Some(
+                        "El hash SHA-256 de store-profile.json no coincide con el manifiesto."
+                            .into(),
+                    );
+                    return dto;
+                }
+            }
+            if let Some(expected_hash) = manifest_expected_hash(&manifest, &seed_name) {
+                match sha256_file_hex(&seed_path) {
+                    Ok(actual) if actual.eq_ignore_ascii_case(&expected_hash) => {}
+                    Ok(_) => {
+                        dto.error = Some(format!(
+                            "El hash SHA-256 de '{seed_name}' no coincide con el manifiesto."
+                        ));
+                        return dto;
+                    }
+                    Err(e) => {
+                        dto.error = Some(format!("No se pudo verificar '{seed_name}': {e}"));
+                        return dto;
+                    }
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            dto.error = Some(e);
+            return dto;
+        }
+    }
+
+    dto.valid = true;
+    dto
+}
+
+fn inspect_setup_state_with_pointer(
+    state: &AppState,
+    pointer: Option<PendingPackagePointer>,
+) -> Result<SetupStateDto> {
+    let current_stage = stage(&*state.conn()?)?;
+    let mut staged_store_code = None;
+    let mut staged_store_name = None;
+    let mut staged_store_role = None;
+    let mut staged_master_url = None;
+
+    if !state.db_path.as_os_str().is_empty() && sibling(&state.db_path, ".setup").is_file() {
+        let j = journal(&state.db_path)?;
+        let staged_json: Option<String> = j
+            .query_row("SELECT profile FROM installation WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(err)?
+            .flatten();
+        if let Some(json) = staged_json {
+            if let Ok(signed) = config::verify_profile(&json, None) {
+                let p = signed.payload;
+                staged_store_code = Some(p.store_code);
+                staged_store_name = Some(p.store_name);
+                staged_store_role = Some(format!("{:?}", p.store_role).to_lowercase());
+                staged_master_url = Some(p.master_api_url);
+            }
+        }
+    }
+
+    let detected_package = if matches!(current_stage.as_str(), "fresh" | "staged") {
+        pointer.map(|ptr| {
+            inspect_package_dir(&ptr.package_dir, ptr.expected_store_code.as_deref())
+        })
+    } else {
+        None
+    };
+
+    Ok(SetupStateDto {
+        stage: current_stage,
+        staged_store_code,
+        staged_store_name,
+        staged_store_role,
+        staged_master_url,
+        detected_package,
+    })
+}
+
+pub fn inspect_setup_state_headless(state: &AppState) -> Result<SetupStateDto> {
+    inspect_setup_state_with_pointer(state, detect_pending_package_pointer())
+}
+
+pub fn install_verified_package_headless(
+    state: &AppState,
+    package_dir: &str,
+    expected_store_code: Option<&str>,
+) -> Result<SetupStateDto> {
+    if state.db_path.as_os_str().is_empty() {
+        return Err("Cannot import into in-memory database".into());
+    }
+    let trimmed_dir = package_dir.trim();
+    if trimmed_dir.is_empty() {
+        return Err("La carpeta del paquete no puede estar vacía.".into());
+    }
+    let j = journal(&state.db_path)?;
+    let kind = eligible(&*state.conn()?, &j)?;
+    if !matches!(kind.as_str(), "fresh" | "staged") {
+        return Err(CLOSED.into());
+    }
+
+    let dto = inspect_package_dir(trimmed_dir, expected_store_code);
+    if !dto.valid {
+        return Err(dto
+            .error
+            .unwrap_or_else(|| "El paquete de configuración no es válido.".into()));
+    }
+
+    let dir = Path::new(trimmed_dir);
+    let profile_bytes = fs::read(dir.join("store-profile.json")).map_err(err)?;
+    let profile_json = std::str::from_utf8(&profile_bytes)
+        .map_err(|_| "store-profile.json no es UTF-8 válido.")?
+        .to_owned();
+    let pkg_signed = config::verify_profile(&profile_json, None)?;
+    let pkg_profile = &pkg_signed.payload;
+    let (seed_name, seed_path) = find_seed_db_path(dir, &pkg_profile.store_code);
+    let seed_bytes = fs::read(&seed_path).map_err(err)?;
+
+    // Re-verify manifest hashes against the exact bytes being installed.
+    if let Some(manifest) = load_manifest(dir)? {
+        if let Some(expected_hash) = manifest_expected_hash(&manifest, "store-profile.json") {
+            let actual = pos_core::crypto::sha256_hex(&profile_bytes);
+            if !actual.eq_ignore_ascii_case(&expected_hash) {
+                return Err(
+                    "El hash SHA-256 de store-profile.json no coincide con el manifiesto.".into(),
+                );
+            }
+        }
+        if let Some(expected_hash) = manifest_expected_hash(&manifest, &seed_name) {
+            let actual = pos_core::crypto::sha256_hex(&seed_bytes);
+            if !actual.eq_ignore_ascii_case(&expected_hash) {
+                return Err(format!(
+                    "El hash SHA-256 de '{seed_name}' no coincide con el manifiesto."
+                ));
+            }
+        }
+    }
+
+    if kind == "staged" {
+        let staged_json: String = j
+            .query_row("SELECT profile FROM installation WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .map_err(err)?;
+        let staged_signed = config::verify_profile(&staged_json, None)?;
+        if !staged_signed
+            .payload
+            .store_code
+            .eq_ignore_ascii_case(&pkg_profile.store_code)
+            || staged_signed.payload.store_role != pkg_profile.store_role
+        {
+            return Err(format!(
+                "El paquete ('{}' / {:?}) no coincide con el perfil ya verificado ('{}' / {:?}).",
+                pkg_profile.store_code,
+                pkg_profile.store_role,
+                staged_signed.payload.store_code,
+                staged_signed.payload.store_role
+            ));
+        }
+    } else {
+        stage_profile(state, profile_json, None, false)?;
+    }
+
+    // If install_bundle_bytes fails after fresh staging, the journal remains safely at
+    // 'staged' matching the verified profile so the operator can resume cleanly.
+    install_bundle_bytes(state, Some(seed_bytes), None)?;
+    inspect_setup_state_with_pointer(state, None)
+}
+
+#[tauri::command]
+pub async fn inspect_setup_state(
+    state: tauri::State<'_, AppState>,
+    cashier_nonce: Option<String>,
+) -> Result<SetupStateDto> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _guard = cashier::authorize(&state, nonce, "").await?;
+    inspect_setup_state_headless(&state)
+}
+
+#[tauri::command]
+pub async fn install_verified_package(
+    state: tauri::State<'_, AppState>,
+    package_dir: String,
+    expected_store_code: Option<String>,
+    cashier_nonce: Option<String>,
+) -> Result<SetupStateDto> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _guard = cashier::authorize(&state, nonce, "admin").await?;
+    install_verified_package_headless(&state, &package_dir, expected_store_code.as_deref())
+}
+
 #[tauri::command]
 pub async fn finish_setup(
     state: tauri::State<'_, AppState>,
@@ -616,8 +1040,99 @@ async fn recover(state: &AppState, username: String, password: String, json: Str
 
 #[cfg(test)]
 mod tests {
-    use super::local_path;
-    use std::path::Path;
+    use super::*;
+    use chrono::Utc;
+    use pos_core::domain::inventory::StoreRole;
+    use pos_core::escpos::{DrawerKickConfig, EscPosEncoding, PaperWidth};
+    use pos_core::profile::{
+        generate_signing_keypair, PrinterProfileConfig, ScannerMode, ScannerProfileConfig,
+        SignedStoreProfile, StoreProfile,
+    };
+
+    fn signed_profile_json(store_code: &str, store_name: &str, role: StoreRole) -> (Uuid, String) {
+        let store_id = Uuid::new_v4();
+        let profile = StoreProfile {
+            profile_version: 1,
+            store_id,
+            store_code: store_code.to_string(),
+            store_name: store_name.to_string(),
+            store_role: role,
+            master_api_url: "https://100.64.0.1:8443".to_string(),
+            printer_config: PrinterProfileConfig {
+                label_printer_name: None,
+                printer_name_or_port: "MOCK".to_string(),
+                paper_width: PaperWidth::Mm80,
+                columns_override: Some(42),
+                encoding: EscPosEncoding::Cp850,
+                drawer_kick: DrawerKickConfig::default(),
+                header_lines: vec![store_name.to_string()],
+                footer_lines: vec!["Gracias".to_string()],
+                include_unit_price: true,
+                full_description: true,
+            },
+            scanner_config: ScannerProfileConfig {
+                mode: ScannerMode::HidKeyboard,
+                serial_port: None,
+                baud_rate: None,
+                suffix: "\r".to_string(),
+            },
+            issued_at: Utc::now(),
+        };
+        let key = generate_signing_keypair();
+        let signed = SignedStoreProfile::sign(profile, &key).unwrap();
+        (store_id, serde_json::to_string_pretty(&signed).unwrap())
+    }
+
+    fn build_seed_db(path: &Path, store_id: Uuid, code: &str, name: &str, role: &str) -> Vec<u8> {
+        let c = Connection::open(path).unwrap();
+        c.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA foreign_keys=ON;")
+            .unwrap();
+        pos_core::db::sqlite::apply_migrations(&c).unwrap();
+        let now = Utc::now().to_rfc3339();
+        c.execute(
+            "INSERT INTO stores (id, code, name, role, is_active, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
+            params![store_id.to_string(), code, name, role, now],
+        )
+        .unwrap();
+        crate::db::seed_defaults(&c).unwrap();
+        set_setting(&c, "active_store_id", &store_id.to_string()).unwrap();
+        set_setting(&c, "active_store_name", name).unwrap();
+        set_setting(&c, "store_role", role).unwrap();
+        set_setting(&c, "server_url", "https://100.64.0.1:8443").unwrap();
+        set_setting(&c, "sync_token", "seed-token-123").unwrap();
+        drop(c);
+        fs::read(path).unwrap()
+    }
+
+    fn write_package(
+        dir: &Path,
+        profile_json: &str,
+        seed_name: &str,
+        seed_bytes: &[u8],
+        include_manifest: bool,
+    ) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("store-profile.json"), profile_json).unwrap();
+        fs::write(dir.join(seed_name), seed_bytes).unwrap();
+        if include_manifest {
+            let manifest = serde_json::json!({
+                "files": {
+                    "store-profile.json": pos_core::crypto::sha256_hex(profile_json.as_bytes()),
+                    seed_name: pos_core::crypto::sha256_hex(seed_bytes),
+                }
+            });
+            fs::write(
+                dir.join("return-package-manifest.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+
+    fn open_fresh_state(dir: &Path) -> AppState {
+        AppState::open(dir.join("pos-desktop.sqlite3")).unwrap()
+    }
 
     #[test]
     fn local_path_trims_pos_desktop_db_path_env() {
@@ -629,5 +1144,209 @@ mod tests {
             Some(v) => std::env::set_var("POS_DESKTOP_DB_PATH", v),
             None => std::env::remove_var("POS_DESKTOP_DB_PATH"),
         }
+    }
+
+    #[test]
+    fn inspect_setup_state_reports_valid_and_invalid_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = open_fresh_state(&tmp.path().join("app"));
+        let pkg_dir = tmp.path().join("pkg");
+        let (store_id, profile_json) =
+            signed_profile_json("blanco", "Sucursal Blanco", StoreRole::Satellite);
+        let seed_bytes = build_seed_db(
+            &tmp.path().join("seed.db"),
+            store_id,
+            "blanco",
+            "Sucursal Blanco",
+            "satellite",
+        );
+        write_package(&pkg_dir, &profile_json, "pos-blanco.db", &seed_bytes, true);
+
+        let inspected = inspect_setup_state_with_pointer(
+            &state,
+            Some(PendingPackagePointer {
+                package_dir: pkg_dir.to_string_lossy().to_string(),
+                expected_store_code: Some("BLANCO".to_string()),
+            }),
+        )
+        .unwrap();
+        assert_eq!(inspected.stage, "fresh");
+        let pkg = inspected.detected_package.unwrap();
+        assert!(pkg.valid, "unexpected error: {:?}", pkg.error);
+        assert_eq!(pkg.store_code, "blanco");
+        assert_eq!(pkg.store_name, "Sucursal Blanco");
+        assert_eq!(pkg.store_role, "satellite");
+        assert_eq!(pkg.seed_db_name, "pos-blanco.db");
+
+        // Expected store mismatch marks package invalid
+        let mismatch = inspect_setup_state_with_pointer(
+            &state,
+            Some(PendingPackagePointer {
+                package_dir: pkg_dir.to_string_lossy().to_string(),
+                expected_store_code: Some("centro".to_string()),
+            }),
+        )
+        .unwrap();
+        let pkg = mismatch.detected_package.unwrap();
+        assert!(!pkg.valid);
+        assert!(pkg.error.unwrap().contains("centro"));
+    }
+
+    #[test]
+    fn install_verified_package_happy_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = open_fresh_state(&tmp.path().join("app"));
+        let pkg_dir = tmp.path().join("pkg");
+        let (store_id, profile_json) =
+            signed_profile_json("blanco", "Sucursal Blanco", StoreRole::Satellite);
+        let seed_bytes = build_seed_db(
+            &tmp.path().join("seed.db"),
+            store_id,
+            "blanco",
+            "Sucursal Blanco",
+            "satellite",
+        );
+        write_package(&pkg_dir, &profile_json, "pos-blanco.db", &seed_bytes, true);
+
+        let after = install_verified_package_headless(
+            &state,
+            &pkg_dir.to_string_lossy(),
+            Some("BLANCO"),
+        )
+        .unwrap();
+        assert_eq!(after.stage, "installed");
+        let c = state.conn().unwrap();
+        assert_eq!(active_store_id(&c).unwrap(), store_id.to_string());
+        assert_eq!(
+            get_setting(&c, "production_enrollment").unwrap().as_deref(),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn install_verified_package_rejects_store_mismatch_before_mutation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = open_fresh_state(&tmp.path().join("app"));
+        let pkg_dir = tmp.path().join("pkg");
+        let (store_id, profile_json) =
+            signed_profile_json("blanco", "Sucursal Blanco", StoreRole::Satellite);
+        let seed_bytes = build_seed_db(
+            &tmp.path().join("seed.db"),
+            store_id,
+            "blanco",
+            "Sucursal Blanco",
+            "satellite",
+        );
+        write_package(&pkg_dir, &profile_json, "pos-blanco.db", &seed_bytes, true);
+
+        let err = install_verified_package_headless(
+            &state,
+            &pkg_dir.to_string_lossy(),
+            Some("matriz"),
+        )
+        .unwrap_err();
+        assert!(err.contains("matriz"), "got: {err}");
+        assert_eq!(stage(&*state.conn().unwrap()).unwrap(), "fresh");
+    }
+
+    #[test]
+    fn install_verified_package_rejects_manifest_hash_tamper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = open_fresh_state(&tmp.path().join("app"));
+        let pkg_dir = tmp.path().join("pkg");
+        let (store_id, profile_json) =
+            signed_profile_json("blanco", "Sucursal Blanco", StoreRole::Satellite);
+        let seed_bytes = build_seed_db(
+            &tmp.path().join("seed.db"),
+            store_id,
+            "blanco",
+            "Sucursal Blanco",
+            "satellite",
+        );
+        write_package(&pkg_dir, &profile_json, "pos-blanco.db", &seed_bytes, true);
+        // Tamper seed DB bytes after manifest creation
+        let mut tampered = seed_bytes.clone();
+        tampered.push(0x42);
+        fs::write(pkg_dir.join("pos-blanco.db"), &tampered).unwrap();
+
+        let err =
+            install_verified_package_headless(&state, &pkg_dir.to_string_lossy(), None).unwrap_err();
+        assert!(err.contains("SHA-256"), "got: {err}");
+        assert_eq!(stage(&*state.conn().unwrap()).unwrap(), "fresh");
+    }
+
+    #[test]
+    fn install_verified_package_resumes_interrupted_staged_and_rejects_wrong_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = open_fresh_state(&tmp.path().join("app"));
+        let (blanco_id, blanco_profile) =
+            signed_profile_json("blanco", "Sucursal Blanco", StoreRole::Satellite);
+        let blanco_seed = build_seed_db(
+            &tmp.path().join("blanco-seed.db"),
+            blanco_id,
+            "blanco",
+            "Sucursal Blanco",
+            "satellite",
+        );
+        let blanco_dir = tmp.path().join("blanco-pkg");
+        write_package(&blanco_dir, &blanco_profile, "pos-blanco.db", &blanco_seed, true);
+
+        let (centro_id, centro_profile) =
+            signed_profile_json("centro", "Sucursal Centro", StoreRole::Satellite);
+        let centro_seed = build_seed_db(
+            &tmp.path().join("centro-seed.db"),
+            centro_id,
+            "centro",
+            "Sucursal Centro",
+            "satellite",
+        );
+        let centro_dir = tmp.path().join("centro-pkg");
+        write_package(&centro_dir, &centro_profile, "pos-centro.db", &centro_seed, true);
+
+        // Simulate interrupted setup: already staged as blanco
+        stage_profile(&state, blanco_profile, None, false).unwrap();
+        let mid = inspect_setup_state_with_pointer(&state, None).unwrap();
+        assert_eq!(mid.stage, "staged");
+        assert_eq!(mid.staged_store_code.as_deref(), Some("blanco"));
+        assert_eq!(mid.staged_store_name.as_deref(), Some("Sucursal Blanco"));
+
+        // Wrong package is rejected without changing staged phase
+        let err = install_verified_package_headless(&state, &centro_dir.to_string_lossy(), None)
+            .unwrap_err();
+        assert!(err.contains("blanco"), "got: {err}");
+        assert_eq!(stage(&*state.conn().unwrap()).unwrap(), "staged");
+
+        // Matching package resumes and finishes installation cleanly
+        let done = install_verified_package_headless(&state, &blanco_dir.to_string_lossy(), None)
+            .unwrap();
+        assert_eq!(done.stage, "installed");
+    }
+
+    #[test]
+    fn install_verified_package_rejects_existing_live_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app_dir = tmp.path().join("live");
+        fs::create_dir_all(&app_dir).unwrap();
+        let db_path = app_dir.join("pos-desktop.sqlite3");
+        // Pre-create an existing live database before AppState::open
+        let _ = build_seed_db(&db_path, Uuid::new_v4(), "live", "Live Store", "master");
+        let state = AppState::open(db_path).unwrap();
+        assert_eq!(stage(&*state.conn().unwrap()).unwrap(), "complete");
+
+        let pkg_dir = tmp.path().join("pkg");
+        let (store_id, profile_json) =
+            signed_profile_json("blanco", "Sucursal Blanco", StoreRole::Satellite);
+        let seed_bytes = build_seed_db(
+            &tmp.path().join("seed.db"),
+            store_id,
+            "blanco",
+            "Sucursal Blanco",
+            "satellite",
+        );
+        write_package(&pkg_dir, &profile_json, "pos-blanco.db", &seed_bytes, true);
+
+        let err =
+            install_verified_package_headless(&state, &pkg_dir.to_string_lossy(), None).unwrap_err();
+        assert_eq!(err, CLOSED);
     }
 }

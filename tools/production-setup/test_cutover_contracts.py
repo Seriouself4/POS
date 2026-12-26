@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Static contract checks for Windows production cutover PowerShell scripts and guides."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import sys
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "tools" / "ci"))
+
+import publish_rolling_prerelease as pub  # noqa: E402
+
+PROD_SETUP_DIR = REPO_ROOT / "tools" / "production-setup"
+MASTER_SCRIPTS_DIR = REPO_ROOT / "apps" / "master-server" / "scripts"
+PS1_DIRS = (PROD_SETUP_DIR, MASTER_SCRIPTS_DIR)
+
+MUTATING_CMDLETS = (
+    "Set-Content",
+    "Add-Content",
+    "Out-File",
+    "New-Item",
+    "Remove-Item",
+    "Copy-Item",
+    "Move-Item",
+    "Rename-Item",
+    "Clear-Content",
+    "Start-Service",
+    "Stop-Service",
+    "Restart-Service",
+    "New-Service",
+    "Start-ScheduledTask",
+    "Register-ScheduledTask",
+    "Unregister-ScheduledTask",
+    "Set-ItemProperty",
+    "New-ItemProperty",
+    "Remove-ItemProperty",
+    "Set-Acl",
+    "Write-CutoverState",
+    "Write-AtomicUtf8File",
+    "Write-RedactedLog",
+)
+
+
+def _iter_ps1_files() -> list[Path]:
+    files: list[Path] = []
+    for directory in PS1_DIRS:
+        files.extend(sorted(directory.glob("*.ps1")))
+    return files
+
+
+def _strip_ps_comments_and_strings(text: str) -> tuple[str, str]:
+    """Return (code_without_comments_or_strings, code_without_comments)."""
+    no_comments_lines: list[str] = []
+    code_only_chars: list[str] = []
+
+    i = 0
+    n = len(text)
+    in_block_comment = False
+    in_line_comment = False
+    in_single = False
+    in_double = False
+    in_here_single = False
+    in_here_double = False
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if in_block_comment:
+            if ch == "#" and nxt == ">":
+                in_block_comment = False
+                i += 2
+                continue
+            if ch == "\n":
+                no_comments_lines.append("\n")
+                code_only_chars.append("\n")
+            i += 1
+            continue
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+                no_comments_lines.append("\n")
+                code_only_chars.append("\n")
+            i += 1
+            continue
+
+        if in_here_single:
+            no_comments_lines.append(ch)
+            if ch == "\n" and text[i + 1 : i + 3] == "'@":
+                in_here_single = False
+                no_comments_lines.append("'@")
+                code_only_chars.append("\n")
+                i += 3
+                continue
+            if ch == "\n":
+                code_only_chars.append("\n")
+            i += 1
+            continue
+
+        if in_here_double:
+            no_comments_lines.append(ch)
+            if ch == "\n" and text[i + 1 : i + 3] == '"@':
+                in_here_double = False
+                no_comments_lines.append('"@')
+                code_only_chars.append("\n")
+                i += 3
+                continue
+            if ch == "\n":
+                code_only_chars.append("\n")
+            i += 1
+            continue
+
+        if in_single:
+            no_comments_lines.append(ch)
+            if ch == "'" and nxt == "'":
+                no_comments_lines.append("'")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            elif ch == "\n":
+                code_only_chars.append("\n")
+            i += 1
+            continue
+
+        if in_double:
+            no_comments_lines.append(ch)
+            if ch == "`" and i + 1 < n:
+                no_comments_lines.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            elif ch == "\n":
+                code_only_chars.append("\n")
+            i += 1
+            continue
+
+        # Normal code context
+        if ch == "<" and nxt == "#":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "#":
+            in_line_comment = True
+            i += 1
+            continue
+        if ch == "@" and nxt == "'":
+            in_here_single = True
+            no_comments_lines.append("@'")
+            i += 2
+            continue
+        if ch == "@" and nxt == '"':
+            in_here_double = True
+            no_comments_lines.append('@"')
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            no_comments_lines.append("'")
+            code_only_chars.append("''")
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            no_comments_lines.append('"')
+            code_only_chars.append('""')
+            i += 1
+            continue
+
+        no_comments_lines.append(ch)
+        code_only_chars.append(ch)
+        i += 1
+
+    return "".join(code_only_chars), "".join(no_comments_lines)
+
+
+def _split_ps_command_args(line: str, start: int) -> list[str]:
+    """Extract top-level command argument tokens from `line[start:]` until `;`, `|`, or unmatched closer."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    i = start
+    n = len(line)
+
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+
+        if in_single:
+            buf.append(ch)
+            if ch == "'" and nxt == "'":
+                buf.append("'")
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+
+        if in_double:
+            buf.append(ch)
+            if ch == "`" and i + 1 < n:
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch == '"':
+            in_double = True
+            buf.append(ch)
+        elif ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+            buf.append(ch)
+        elif depth == 0 and ch in "|;":
+            break
+        elif depth == 0 and ch.isspace():
+            if buf:
+                tokens.append("".join(buf))
+                buf.clear()
+        else:
+            buf.append(ch)
+        i += 1
+
+    if buf:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def _has_three_arg_join_path(code_without_comments: str) -> list[int]:
+    """Detect Join-Path calls with 3+ positional arguments (PS 7+ only)."""
+    hits: list[int] = []
+    for line_no, line in enumerate(code_without_comments.splitlines(), start=1):
+        for match in re.finditer(r"\bJoin-Path\b", line):
+            tokens = _split_ps_command_args(line, match.end())
+            if not tokens:
+                continue
+            positional: list[str] = []
+            skip_next = False
+            flagged = False
+            for tok in tokens:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok.startswith("-"):
+                    low = tok.lower()
+                    if low == "-additionalchildpath":
+                        hits.append(line_no)
+                        flagged = True
+                        break
+                    if low in {"-path", "-childpath"}:
+                        skip_next = True
+                    continue
+                positional.append(tok)
+            if not flagged and len(positional) >= 3:
+                hits.append(line_no)
+                break
+    return hits
+
+
+class CutoverContractTests(unittest.TestCase):
+    def test_all_ps1_files_utf8_bom_and_crlf(self) -> None:
+        ps1_files = _iter_ps1_files()
+        self.assertGreater(len(ps1_files), 0)
+        for path in ps1_files:
+            raw = path.read_bytes()
+            with self.subTest(file=str(path.relative_to(REPO_ROOT))):
+                self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), msg="Missing UTF-8 BOM")
+                self.assertIn(b"\r\n", raw, msg="Expected CRLF line endings")
+                self.assertNotIn(b"\n", raw.replace(b"\r\n", b""), msg="Found bare LF line ending")
+
+    def test_no_powershell_7_only_syntax(self) -> None:
+        for path in _iter_ps1_files():
+            text = path.read_bytes().decode("utf-8-sig")
+            code_only, no_comments = _strip_ps_comments_and_strings(text)
+            rel = str(path.relative_to(REPO_ROOT))
+            with self.subTest(file=rel):
+                self.assertNotIn("??", code_only, msg=f"Null-coalescing operator '??' in {rel}")
+                self.assertNotRegex(
+                    code_only,
+                    r"\)\s*\?\s*[^:\n]+\s*:\s*",
+                    msg=f"Ternary operator '?:' in {rel}",
+                )
+                self.assertNotRegex(no_comments, r"(?i)-AsHashtable\b", msg=f"-AsHashtable in {rel}")
+                self.assertNotRegex(no_comments, r"(?i)(?<!\$)\bUTF8NoBOM\b", msg=f"UTF8NoBOM in {rel}")
+                self.assertEqual(
+                    _has_three_arg_join_path(no_comments),
+                    [],
+                    msg=f"3-arg Join-Path or -AdditionalChildPath in {rel}",
+                )
+
+    def test_secret_store_byte_equality(self) -> None:
+        left = (PROD_SETUP_DIR / "secret-store.ps1").read_bytes()
+        right = (MASTER_SCRIPTS_DIR / "secret-store.ps1").read_bytes()
+        self.assertEqual(left, right, msg="secret-store.ps1 must be byte-identical in both directories")
+
+    def test_no_start_transcript_in_prepare_production_migration(self) -> None:
+        text = (PROD_SETUP_DIR / "prepare-production-migration.ps1").read_bytes().decode("utf-8-sig")
+        _, no_comments = _strip_ps_comments_and_strings(text)
+        self.assertNotRegex(no_comments, r"(?i)\bStart-Transcript\b")
+
+    def test_no_postgres_url_cli_arg_in_production_scripts(self) -> None:
+        for path in _iter_ps1_files():
+            text = path.read_bytes().decode("utf-8-sig")
+            _, no_comments = _strip_ps_comments_and_strings(text)
+            with self.subTest(file=str(path.relative_to(REPO_ROOT))):
+                self.assertNotIn("--postgres-url ", no_comments)
+
+    def test_install_windows_service_no_machine_env_secret_writes(self) -> None:
+        text = (MASTER_SCRIPTS_DIR / "install-windows-service.ps1").read_bytes().decode("utf-8-sig")
+        _, no_comments = _strip_ps_comments_and_strings(text)
+        for line in no_comments.splitlines():
+            if re.search(r"SetEnvironmentVariable", line, re.IGNORECASE) and re.search(r"Machine", line, re.IGNORECASE):
+                self.assertNotRegex(line, r"DATABASE_URL|ADMIN_TOKEN")
+
+    def test_setup_master_production_no_uac_secret_forwarding(self) -> None:
+        text = (PROD_SETUP_DIR / "setup-master-production.ps1").read_bytes().decode("utf-8-sig")
+        _, no_comments = _strip_ps_comments_and_strings(text)
+        # Ensure the UAC relaunch block skips DatabaseUrl and AdminToken and never forwards them.
+        match = re.search(
+            r"if\s*\(-not\s+\$currentPrincipal\.IsInRole\([^\n]+\)\s*\{.*?exit\s+\$elevated\.ExitCode\s*\}",
+            no_comments,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, msg="UAC relaunch block not found in setup-master-production.ps1")
+        uac_block = match.group(0)
+        self.assertNotRegex(uac_block, r'(?i)(?:"|\')-(?:DatabaseUrl|AdminToken)(?:"|\')')
+        self.assertNotRegex(uac_block, r"(?i)\$argList\b[^\n]*(?:-DatabaseUrl|-AdminToken)")
+        self.assertNotRegex(uac_block, r"(?i)-(?:DatabaseUrl|AdminToken)\s+\$")
+        self.assertRegex(
+            uac_block,
+            r'if\s*\(\$kv\.Key\s+-ieq\s+"DatabaseUrl"\s+-or\s+\$kv\.Key\s+-ieq\s+"AdminToken"\)\s*\{\s*continue\s*\}',
+        )
+
+    def test_cutover_status_has_no_mutating_commands(self) -> None:
+        text = (PROD_SETUP_DIR / "cutover-status.ps1").read_bytes().decode("utf-8-sig")
+        _, no_comments = _strip_ps_comments_and_strings(text)
+        for cmd in MUTATING_CMDLETS:
+            with self.subTest(cmdlet=cmd):
+                self.assertNotRegex(no_comments, rf"(?i)\b{re.escape(cmd)}\b")
+
+    def test_agent_aided_cutover_links_resolve_in_docs_and_kit_root(self) -> None:
+        guide = (REPO_ROOT / "docs" / "agent-aided-cutover.md").read_text(encoding="utf-8")
+        sentinel_set = set(pub.PROD_SENTINELS)
+        links = re.findall(r"\[[^\]]+\]\(([^)]+)\)", guide)
+        self.assertGreater(len(links), 0)
+        for raw_target in links:
+            if raw_target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            rel = raw_target.split("#", 1)[0].strip()
+            if not rel:
+                continue
+            with self.subTest(link=raw_target):
+                self.assertTrue((REPO_ROOT / "docs" / rel).is_file())
+                self.assertIn(rel, sentinel_set)
+
+
+if __name__ == "__main__":
+    unittest.main()

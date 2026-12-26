@@ -1,12 +1,15 @@
 //! CLI entrypoint for `fdb-migrator` (`inspect`, `apply`, and `reconcile-labels` subcommands).
 
+use std::io::Read;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 
 use fdb_migrator::loader::{
-    apply_plan_sqlite_only_with_cleanup, apply_plan_with_cleanup, inspect_stores, parse_store_spec,
+    apply_plan_sqlite_only_with_options, apply_plan_with_options, inspect_stores_with_options,
+    parse_store_spec, InspectOptions,
 };
 use fdb_migrator::reconcile_labels::{self, ReconcileArgs};
 use fdb_migrator::reconcile_store::{run_reconcile_store, ReconcileStoreOptions};
@@ -31,25 +34,43 @@ enum Commands {
         /// Output directory for `product-merges.csv`, `layaway-review.csv`, `audit-summary.json`, `plan-snapshot.json`.
         #[arg(long = "out")]
         out: PathBuf,
+        /// Run unified catalog cleanup proposal and record `catalog_cleanup` mode in the plan manifest.
+        #[arg(long)]
+        catalog_cleanup: bool,
+        /// Optional RFC3339 cutoff timestamp used for product staleness and layaway expiration.
+        #[arg(long = "cutoff-at")]
+        cutoff_at: Option<String>,
+        /// Optional build commit SHA recorded in `plan-manifest.json`.
+        #[arg(long = "build-commit")]
+        build_commit: Option<String>,
     },
     /// Apply a reviewed inspect plan directory into PostgreSQL and per-store SQLite databases.
     Apply {
         /// Plan directory produced by `inspect`.
         #[arg(long = "plan")]
         plan: PathBuf,
-        /// Target PostgreSQL connection URL.
-        #[arg(long = "postgres-url", required_unless_present = "sqlite_only")]
+        /// Target PostgreSQL connection URL (falls back to stdin/file/`POS_POSTGRES_URL`/`DATABASE_URL`).
+        #[arg(long = "postgres-url", conflicts_with_all = ["sqlite_only", "postgres_url_stdin", "postgres_url_file"])]
         postgres_url: Option<String>,
+        /// Read target PostgreSQL connection URL from stdin.
+        #[arg(long = "postgres-url-stdin", default_value_t = false, conflicts_with_all = ["sqlite_only", "postgres_url", "postgres_url_file"])]
+        postgres_url_stdin: bool,
+        /// Read target PostgreSQL connection URL from a file.
+        #[arg(long = "postgres-url-file", conflicts_with_all = ["sqlite_only", "postgres_url", "postgres_url_stdin"])]
+        postgres_url_file: Option<PathBuf>,
         /// Export SQLite databases only without connecting to PostgreSQL.
         #[arg(
             long = "sqlite-only",
             default_value_t = false,
-            conflicts_with = "postgres_url"
+            conflicts_with_all = ["postgres_url", "postgres_url_stdin", "postgres_url_file"]
         )]
         sqlite_only: bool,
         /// Use the current cleanup review, including confirmed v5 removals and account cutoffs.
         #[arg(long)]
         catalog_cleanup: bool,
+        /// Optional approval manifest binding the apply to the inspected plan and optional approved CSV.
+        #[arg(long = "approval-manifest")]
+        approval_manifest: Option<PathBuf>,
         /// Directory where `pos-<store_code>.db` SQLite databases will be exported.
         #[arg(long = "export-sqlite-dir")]
         export_sqlite_dir: PathBuf,
@@ -62,18 +83,29 @@ enum Commands {
         /// ZIP archive containing legacy `.gif`/`.png` barcode images.
         #[arg(long = "zip", required_unless_present = "from_csv")]
         zip: Option<PathBuf>,
-        /// Target PostgreSQL connection URL.
+        /// Target PostgreSQL connection URL (falls back to stdin/file/`POS_POSTGRES_URL`/`DATABASE_URL`).
         #[arg(
             long = "postgres-url",
-            required_unless_present = "sqlite",
-            conflicts_with = "sqlite"
+            conflicts_with_all = ["sqlite", "postgres_url_stdin", "postgres_url_file"]
         )]
         postgres_url: Option<String>,
+        /// Read target PostgreSQL connection URL from stdin.
+        #[arg(
+            long = "postgres-url-stdin",
+            default_value_t = false,
+            conflicts_with_all = ["sqlite", "postgres_url", "postgres_url_file"]
+        )]
+        postgres_url_stdin: bool,
+        /// Read target PostgreSQL connection URL from a file.
+        #[arg(
+            long = "postgres-url-file",
+            conflicts_with_all = ["sqlite", "postgres_url", "postgres_url_stdin"]
+        )]
+        postgres_url_file: Option<PathBuf>,
         /// Target SQLite database path.
         #[arg(
             long = "sqlite",
-            required_unless_present = "postgres_url",
-            conflicts_with = "postgres_url"
+            conflicts_with_all = ["postgres_url", "postgres_url_stdin", "postgres_url_file"]
         )]
         sqlite: Option<PathBuf>,
         /// Output directory for `reconcile-*.csv` and `reconcile-summary.json`.
@@ -103,9 +135,15 @@ enum Commands {
         /// Path to the store's legacy Firebird `.FDB` file.
         #[arg(long = "fdb")]
         fdb: PathBuf,
-        /// Target PostgreSQL connection URL.
-        #[arg(long = "postgres-url")]
-        postgres_url: String,
+        /// Target PostgreSQL connection URL (falls back to stdin/file/`POS_POSTGRES_URL`/`DATABASE_URL`).
+        #[arg(long = "postgres-url", conflicts_with_all = ["postgres_url_stdin", "postgres_url_file"])]
+        postgres_url: Option<String>,
+        /// Read target PostgreSQL connection URL from stdin.
+        #[arg(long = "postgres-url-stdin", default_value_t = false, conflicts_with_all = ["postgres_url", "postgres_url_file"])]
+        postgres_url_stdin: bool,
+        /// Read target PostgreSQL connection URL from a file.
+        #[arg(long = "postgres-url-file", conflicts_with_all = ["postgres_url", "postgres_url_stdin"])]
+        postgres_url_file: Option<PathBuf>,
         /// Directory where `pos-<store_code>.db` SQLite database will be exported (skipped on `--dry-run`).
         #[arg(long = "export-sqlite-dir")]
         export_sqlite_dir: Option<PathBuf>,
@@ -127,12 +165,34 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Inspect { stores, out } => {
+        Commands::Inspect {
+            stores,
+            out,
+            catalog_cleanup,
+            cutoff_at,
+            build_commit,
+        } => {
             let parsed: Vec<(String, PathBuf)> = stores
                 .iter()
                 .map(|s| parse_store_spec(s))
                 .collect::<Result<Vec<_>>>()?;
-            let report = inspect_stores(&parsed, &out)?;
+            let cutoff_at = match cutoff_at {
+                Some(raw) => Some(
+                    DateTime::parse_from_rfc3339(raw.trim())
+                        .with_context(|| format!("invalid RFC3339 --cutoff-at '{raw}'"))?
+                        .with_timezone(&Utc),
+                ),
+                None => None,
+            };
+            let report = inspect_stores_with_options(
+                &parsed,
+                &out,
+                &InspectOptions {
+                    catalog_cleanup,
+                    cutoff_at,
+                    build_commit,
+                },
+            )?;
             println!(
                 "Inspect complete -> {} (stores: {}, canonical_products: {}, active_layaways: {}, pruned_zero: {})",
                 report.out_dir.display(),
@@ -145,22 +205,34 @@ async fn main() -> Result<()> {
         Commands::Apply {
             plan,
             postgres_url,
+            postgres_url_stdin,
+            postgres_url_file,
             sqlite_only,
             catalog_cleanup,
+            approval_manifest,
             export_sqlite_dir,
             server_url,
         } => {
             let report = if sqlite_only {
-                apply_plan_sqlite_only_with_cleanup(&plan, &export_sqlite_dir, catalog_cleanup)?
-            } else {
-                apply_plan_with_cleanup(
+                apply_plan_sqlite_only_with_options(
                     &plan,
-                    postgres_url
-                        .as_deref()
-                        .expect("required unless --sqlite-only"),
+                    &export_sqlite_dir,
+                    catalog_cleanup,
+                    approval_manifest.as_deref(),
+                )?
+            } else {
+                let pg_url = resolve_postgres_url(
+                    postgres_url.as_deref(),
+                    postgres_url_stdin,
+                    postgres_url_file.as_deref(),
+                )?;
+                apply_plan_with_options(
+                    &plan,
+                    &pg_url,
                     &export_sqlite_dir,
                     &server_url,
                     catalog_cleanup,
+                    approval_manifest.as_deref(),
                 )
                 .await?
             };
@@ -178,6 +250,8 @@ async fn main() -> Result<()> {
         Commands::ReconcileLabels {
             zip,
             postgres_url,
+            postgres_url_stdin,
+            postgres_url_file,
             sqlite,
             out_dir,
             apply,
@@ -186,9 +260,18 @@ async fn main() -> Result<()> {
             no_ocr,
             overwrite_existing,
         } => {
+            let resolved_pg_url = if sqlite.is_some() {
+                None
+            } else {
+                Some(resolve_postgres_url(
+                    postgres_url.as_deref(),
+                    postgres_url_stdin,
+                    postgres_url_file.as_deref(),
+                )?)
+            };
             let summary = reconcile_labels::run(&ReconcileArgs {
                 zip_path: zip,
-                postgres_url,
+                postgres_url: resolved_pg_url,
                 sqlite_path: sqlite,
                 out_dir,
                 apply,
@@ -219,15 +302,22 @@ async fn main() -> Result<()> {
             store_code,
             fdb,
             postgres_url,
+            postgres_url_stdin,
+            postgres_url_file,
             export_sqlite_dir,
             server_url,
             dry_run,
             allow_master,
         } => {
+            let pg_url = resolve_postgres_url(
+                postgres_url.as_deref(),
+                postgres_url_stdin,
+                postgres_url_file.as_deref(),
+            )?;
             let report = run_reconcile_store(&ReconcileStoreOptions {
                 store_code,
                 fdb,
-                postgres_url,
+                postgres_url: pg_url,
                 export_sqlite_dir,
                 server_url,
                 dry_run,
@@ -260,6 +350,38 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn resolve_postgres_url(
+    arg: Option<&str>,
+    from_stdin: bool,
+    from_file: Option<&std::path::Path>,
+) -> Result<String> {
+    let raw = if let Some(val) = arg {
+        val.to_string()
+    } else if from_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .context("reading PostgreSQL URL from stdin")?;
+        buf
+    } else if let Some(path) = from_file {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("reading PostgreSQL URL from {}", path.display()))?
+    } else if let Ok(val) = std::env::var("POS_POSTGRES_URL") {
+        val
+    } else if let Ok(val) = std::env::var("DATABASE_URL") {
+        val
+    } else {
+        bail!(
+            "missing PostgreSQL URL; supply --postgres-url, --postgres-url-stdin, --postgres-url-file, POS_POSTGRES_URL, or DATABASE_URL"
+        );
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("resolved PostgreSQL URL is empty");
+    }
+    Ok(trimmed.to_string())
 }
 
 fn tracing_subscriber_init() {

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
 Verifies SHA-256, manifest.json, age decryption, zstd integrity, and pg_restore TOC.
 #>
@@ -10,6 +10,17 @@ param(
 
 $ErrorActionPreference = "Stop"
 try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}
+
+function Redact-VerifyText {
+    param([AllowEmptyString()][string]$Text = "")
+    if ([string]::IsNullOrEmpty($Text)) { return "" }
+    $result = $Text
+    $result = [regex]::Replace($result, '(?i)postgres(?:ql)?://[^ \r\n"'']+', '[REDACTED_DB_URL]')
+    $result = [regex]::Replace($result, '(?i)\bPGPASSWORD\s*=\s*("[^"]*"|''[^'']*''|[^\s;&]+)', 'PGPASSWORD=[REDACTED]')
+    $result = [regex]::Replace($result, '(?i)\bADMIN_TOKEN\s*=\s*("[^"]*"|''[^'']*''|[^\s;&]+)', 'ADMIN_TOKEN=[REDACTED]')
+    $result = [regex]::Replace($result, 'AGE-SECRET-KEY-[A-Z0-9]+', '[REDACTED_AGE_KEY]')
+    return $result
+}
 
 function Add-PosToolPaths {
     $candidates = @(
@@ -58,41 +69,47 @@ function Add-PosToolPaths {
 
 Add-PosToolPaths
 
-if (-not (Test-Path $ArchivePath)) { throw "Archive not found: $ArchivePath" }
+$tmpZst = ""
+$tmpDump = ""
 
-$actualSha = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+try {
+    if (-not (Test-Path -LiteralPath $ArchivePath)) { throw "Archive not found: $ArchivePath" }
 
-$shaPath = "${ArchivePath}.sha256"
-if (Test-Path $shaPath) {
-    $expectedSha = ((Get-Content -Path $shaPath -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
-    if ($expectedSha -ne $actualSha) {
-        throw "SHA-256 mismatch: expected $expectedSha, got $actualSha"
-    }
-    Write-Output "OK: .sha256 verified ($actualSha)"
-}
+    $actualSha = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
 
-$manifestPath = $ArchivePath -replace '\.dump\.zst\.age$', '.manifest.json'
-if (Test-Path $manifestPath) {
-    $manifest = Get-Content -Path $manifestPath -Raw | ConvertFrom-Json
-    if ($manifest.sha256.ToLowerInvariant() -ne $actualSha) {
-        throw "Manifest SHA-256 mismatch in $manifestPath"
-    }
-    Write-Output "OK: manifest.json verified"
-}
-
-if (-not [string]::IsNullOrWhiteSpace($AgeIdentityFile)) {
-    if (-not (Test-Path $AgeIdentityFile)) { throw "Identity file not found: $AgeIdentityFile" }
-    foreach ($cmd in @("age", "zstd", "pg_restore")) {
-        if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) {
-            throw "Required tool not found on PATH: $cmd"
+    $shaPath = "${ArchivePath}.sha256"
+    if (Test-Path -LiteralPath $shaPath) {
+        $expectedSha = ((Get-Content -LiteralPath $shaPath -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+        if ($expectedSha -ne $actualSha) {
+            throw "SHA-256 mismatch: expected $expectedSha, got $actualSha"
         }
+        Write-Output "OK: .sha256 verified ($actualSha)"
     }
 
-    $id = [Guid]::NewGuid().ToString("N")
-    $tmpZst = Join-Path ([System.IO.Path]::GetTempPath()) "pos_verify_${id}.dump.zst"
-    $tmpDump = Join-Path ([System.IO.Path]::GetTempPath()) "pos_verify_${id}.dump"
+    $manifestPath = $ArchivePath -replace '\.dump\.zst\.age$', '.manifest.json'
+    if (Test-Path -LiteralPath $manifestPath) {
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -eq $manifest.PSObject.Properties["sha256"] -or [string]::IsNullOrWhiteSpace([string]$manifest.sha256)) {
+            throw "Manifest is missing sha256 in $manifestPath"
+        }
+        if (([string]$manifest.sha256).ToLowerInvariant() -ne $actualSha) {
+            throw "Manifest SHA-256 mismatch in $manifestPath"
+        }
+        Write-Output "OK: manifest.json verified"
+    }
 
-    try {
+    if (-not [string]::IsNullOrWhiteSpace($AgeIdentityFile)) {
+        if (-not (Test-Path -LiteralPath $AgeIdentityFile)) { throw "Identity file not found: $AgeIdentityFile" }
+        foreach ($cmd in @("age", "zstd", "pg_restore")) {
+            if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) {
+                throw "Required tool not found on PATH: $cmd"
+            }
+        }
+
+        $id = [Guid]::NewGuid().ToString("N")
+        $tmpZst = Join-Path ([System.IO.Path]::GetTempPath()) "pos_verify_${id}.dump.zst"
+        $tmpDump = Join-Path ([System.IO.Path]::GetTempPath()) "pos_verify_${id}.dump"
+
         & age --decrypt -i $AgeIdentityFile -o $tmpZst $ArchivePath
         if ($LASTEXITCODE -ne 0) { throw "age decryption failed with exit code $LASTEXITCODE" }
 
@@ -107,7 +124,10 @@ if (-not [string]::IsNullOrWhiteSpace($AgeIdentityFile)) {
 
         Write-Output "OK: age decrypt + zstd integrity + pg_restore TOC verified"
     }
-    finally {
-        Remove-Item -Force -ErrorAction SilentlyContinue $tmpZst, $tmpDump
-    }
+}
+catch {
+    throw (Redact-VerifyText -Text $_.Exception.Message)
+}
+finally {
+    Remove-Item -Force -ErrorAction SilentlyContinue $tmpZst, $tmpDump
 }

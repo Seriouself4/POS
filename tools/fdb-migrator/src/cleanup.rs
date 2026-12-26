@@ -785,12 +785,22 @@ pub(crate) fn lookup_reference(code: &str, store: &str) -> String {
     format!("{code}-ref-{store}")
 }
 
+pub const POLICY_VERSION: &str = "catalog-cleanup-v5";
+
+#[cfg(test)]
 pub(crate) fn expired_layaway(
     last: Option<chrono::DateTime<chrono::Utc>>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> bool {
+    expired_layaway_at(last, now)
+}
+
+pub(crate) fn expired_layaway_at(
+    last: Option<chrono::DateTime<chrono::Utc>>,
+    cutoff_at: chrono::DateTime<chrono::Utc>,
+) -> bool {
     // The anniversary itself is retained, as are accounts without a dated ticket.
-    let cutoff = now
+    let cutoff = cutoff_at
         .date_naive()
         .checked_sub_months(Months::new(12))
         .unwrap();
@@ -831,19 +841,23 @@ fn v5_removal(group: &[&Record]) -> bool {
 }
 
 pub fn propose(snapshot: &PlanSnapshot) -> Result<(DedupOutput, Vec<u8>)> {
-    let cutoff = snapshot
-        .generated_at
-        .checked_sub_months(Months::new(60))
-        .unwrap();
+    propose_at(snapshot, snapshot.generated_at)
+}
+
+pub fn propose_at(
+    snapshot: &PlanSnapshot,
+    cutoff_at: chrono::DateTime<chrono::Utc>,
+) -> Result<(DedupOutput, Vec<u8>)> {
+    let cutoff = cutoff_at.checked_sub_months(Months::new(60)).unwrap();
     let protected: BTreeSet<_> = snapshot
         .stores
         .iter()
         .flat_map(|s| &s.layaway_accounts)
         .filter(|a| {
             a.authoritative_balance_raw > 0.
-                && !expired_layaway(
+                && !expired_layaway_at(
                     a.open_credit_tickets.iter().map(|t| t.sold_at).max(),
-                    snapshot.generated_at,
+                    cutoff_at,
                 )
         })
         .flat_map(|a| &a.open_credit_tickets)
@@ -1448,8 +1462,17 @@ mod naming_tests {
 
 /// Only a full, current review may request a catalog-only deactivation. Require
 /// every source of the target to agree, including cross-store splits and aliases.
+#[allow(dead_code)]
 pub(crate) fn approved(snapshot: &PlanSnapshot, approval: &[u8]) -> Result<DedupOutput> {
-    let (mut plan, review) = propose(snapshot)?;
+    approved_at(snapshot, approval, snapshot.generated_at)
+}
+
+pub(crate) fn approved_at(
+    snapshot: &PlanSnapshot,
+    approval: &[u8],
+    cutoff_at: chrono::DateTime<chrono::Utc>,
+) -> Result<DedupOutput> {
+    let (mut plan, review) = propose_at(snapshot, cutoff_at)?;
     if approval == review {
         return Ok(plan);
     }

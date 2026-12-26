@@ -48,6 +48,37 @@ import type {
   SyncResultDto,
 } from '../types/pos';
 
+export interface DetectedPackageDto {
+  package_dir: string;
+  store_code: string;
+  store_name: string;
+  store_role: string;
+  master_api_url: string;
+  seed_db_name: string;
+  valid: boolean;
+  error: string | null;
+}
+
+export interface SetupStateDto {
+  stage: string;
+  staged_store_code: string | null;
+  staged_store_name: string | null;
+  staged_store_role: string | null;
+  staged_master_url: string | null;
+  detected_package: DetectedPackageDto | null;
+}
+
+export function inspectSetupState(): Promise<SetupStateDto> {
+  return invoke<SetupStateDto>('inspect_setup_state');
+}
+
+export function installVerifiedPackage(args: {
+  packageDir: string;
+  expectedStoreCode?: string | null;
+}): Promise<SetupStateDto> {
+  return invoke<SetupStateDto>('install_verified_package', args);
+}
+
 // 1. Config & Store Status
 export function getStoreStatus(): Promise<StoreStatusDto> {
   return invoke<StoreStatusDto>('get_store_status');

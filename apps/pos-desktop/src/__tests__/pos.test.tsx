@@ -28,6 +28,8 @@ vi.mock('../lib/ipc', () => ({
   importStoreProfile: vi.fn(),
   importSeedDatabase: vi.fn(),
   importStoreCredentials: vi.fn(),
+  inspectSetupState: vi.fn(),
+  installVerifiedPackage: vi.fn(),
   updateSyncConfig: vi.fn(),
   updateSupervisorPin: vi.fn(),
   triggerSync: vi.fn(),
@@ -339,6 +341,14 @@ function setupDefaultMocks(status: StoreStatusDto = MASTER_STATUS) {
   });
   mockedIpc.setRestockPinnedStore.mockResolvedValue({
     pinnedStoreId: 'suc-sat-1',
+  });
+  mockedIpc.inspectSetupState.mockResolvedValue({
+    stage: 'unconfigured',
+    staged_store_code: null,
+    staged_store_name: null,
+    staged_store_role: null,
+    staged_master_url: null,
+    detected_package: null,
   });
   mockedIpc.exportSalesReportCsv.mockResolvedValue({
     filename: 'reporte.csv',

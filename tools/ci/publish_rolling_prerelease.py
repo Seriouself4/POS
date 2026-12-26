@@ -78,13 +78,20 @@ LOCAL_SENTINELS = (
 PROD_SENTINELS = (
     "master-server.exe",
     "store-port-wizard.exe",
+    "Empezar-POS.bat",
     "1-Capturar-Hardware-Tienda.bat",
     "2-Preparar-Migracion-3-Tiendas.bat",
     "3-Instalar-Servidor-Master.bat",
+    "tools/production-setup/start-pos-cutover.ps1",
+    "tools/production-setup/cutover-status.ps1",
+    "tools/production-setup/cutover-common.ps1",
+    "tools/production-setup/secret-store.ps1",
     "tools/production-setup/setup-master-production.ps1",
     "scripts/install-windows-service.ps1",
     "fdb-migrator-win32/fdb-migrator.exe",
     "cutover-runbook.md",
+    "agent-aided-cutover.md",
+    "kit-metadata.json",
     *tuple(f"fbembed/{rel}" for rel in FIREBIRD_WIN32_FILES),
     *tuple(f"fdb-migrator-win32/{rel}" for rel in FIREBIRD_WIN32_FILES),
 )
@@ -111,6 +118,11 @@ SENSITIVE_NAME_PATTERNS = (
     "id_rsa*",
     "id_ed25519*",
 )
+
+ALLOWED_SENSITIVE_NAME_PATHS = frozenset({
+    "tools/production-setup/secret-store.ps1",
+    "scripts/secret-store.ps1",
+})
 
 TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404, 405, 409, 422})
@@ -257,6 +269,8 @@ def _is_sensitive_path(rel_posix: str) -> bool:
     parts = rel_posix.split("/")
     if any(part.lower() == ".git" for part in parts):
         return True
+    if rel_posix in ALLOWED_SENSITIVE_NAME_PATHS:
+        return False
     name_lower = parts[-1].lower()
     return any(fnmatch.fnmatch(name_lower, pattern) for pattern in SENSITIVE_NAME_PATTERNS)
 

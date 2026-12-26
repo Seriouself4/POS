@@ -65,7 +65,217 @@ pub struct AuditSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanSnapshot {
     pub generated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub cleanup_mode: String,
+    #[serde(default)]
+    pub cutoff_at: Option<DateTime<Utc>>,
     pub stores: Vec<StoreExtract>,
+}
+
+impl PlanSnapshot {
+    pub fn effective_cutoff_at(&self) -> DateTime<Utc> {
+        self.cutoff_at.unwrap_or(self.generated_at)
+    }
+}
+
+/// Options controlling `inspect_stores_with_options`.
+#[derive(Debug, Clone, Default)]
+pub struct InspectOptions {
+    pub catalog_cleanup: bool,
+    pub cutoff_at: Option<DateTime<Utc>>,
+    pub build_commit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputHashEntry {
+    pub store_code: String,
+    pub path: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreProposedTotals {
+    pub store_code: String,
+    pub product_count: usize,
+    pub stock_units: i64,
+    pub layaways_imported: usize,
+    pub layaways_written_off: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedTotals {
+    pub canonical_products: usize,
+    pub active_products: usize,
+    pub inactive_products: usize,
+    pub total_inventory_rows: usize,
+    pub total_stock_units: i64,
+    pub layaways_imported: usize,
+    pub layaways_written_off: usize,
+    pub stores: Vec<StoreProposedTotals>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanManifest {
+    pub schema_version: u32,
+    pub build_commit: String,
+    pub cleanup_mode: String,
+    pub policy_version: String,
+    pub cutoff_at: DateTime<Utc>,
+    pub generated_at: DateTime<Utc>,
+    pub input_hashes: Vec<InputHashEntry>,
+    pub plan_snapshot_sha256: String,
+    pub cleanup_review_sha256: String,
+    pub audit_summary_sha256: String,
+    pub product_outcomes_sha256: String,
+    pub layaway_review_sha256: String,
+    pub product_merges_sha256: String,
+    pub proposed_totals: ProposedTotals,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalManifest {
+    pub schema_version: u32,
+    pub build_commit: String,
+    pub cleanup_mode: String,
+    pub policy_version: String,
+    pub cutoff_at: DateTime<Utc>,
+    pub input_hashes: Vec<InputHashEntry>,
+    pub plan_snapshot_sha256: String,
+    pub cleanup_review_sha256: String,
+    #[serde(default)]
+    pub cleanup_approved_sha256: Option<String>,
+}
+
+/// Redacts credentials (userinfo and secret query parameters) from a PostgreSQL connection URL.
+pub fn redact_pg_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<redacted>".to_string();
+    };
+    let path_idx = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(path_idx);
+    let safe_authority = match authority.rsplit_once('@') {
+        Some((_userinfo, host)) => format!("***@{host}"),
+        None => authority.to_string(),
+    };
+    let safe_suffix = if let Some((path, query_and_frag)) = suffix.split_once('?') {
+        let (query, frag) = match query_and_frag.split_once('#') {
+            Some((q, f)) => (q, Some(f)),
+            None => (query_and_frag, None),
+        };
+        let redacted_q = query
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                Some((k, _))
+                    if matches!(
+                        k.to_ascii_lowercase().as_str(),
+                        "password" | "pass" | "sslpassword" | "token" | "user"
+                    ) =>
+                {
+                    format!("{k}=***")
+                }
+                _ => pair.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        match frag {
+            Some(f) => format!("{path}?{redacted_q}#{f}"),
+            None => format!("{path}?{redacted_q}"),
+        }
+    } else {
+        suffix.to_string()
+    };
+    format!("{scheme}://{safe_authority}{safe_suffix}")
+}
+
+/// Computes the lowercase hex SHA-256 digest of a file.
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let bytes =
+        fs::read(path).with_context(|| format!("reading {} for SHA-256", path.display()))?;
+    Ok(pos_core::crypto::sha256_hex(&bytes))
+}
+
+fn cleanup_layaway_actions(
+    accounts: &[LegacyLayawayAccount],
+    cutoff_at: DateTime<Utc>,
+) -> HashMap<(String, i64), LayawayAction> {
+    accounts
+        .iter()
+        .map(|a| {
+            let last = a.open_credit_tickets.iter().map(|t| t.sold_at).max();
+            let action = if crate::cleanup::expired_layaway_at(last, cutoff_at) {
+                LayawayAction::WriteOff
+            } else {
+                LayawayAction::Import
+            };
+            ((a.store_code.clone(), a.legacy_client_id), action)
+        })
+        .collect()
+}
+
+fn compute_proposed_totals(
+    extracts: &[StoreExtract],
+    dedup: &DedupOutput,
+    layaway_out: &LayawayReconcileOutput,
+) -> ProposedTotals {
+    let canonical_products = dedup.canonical_products.len();
+    let active_products = dedup
+        .canonical_products
+        .iter()
+        .filter(|p| p.is_active)
+        .count();
+    let inactive_products = canonical_products - active_products;
+    let mut total_inventory_rows = 0usize;
+    let mut total_stock_units = 0i64;
+    let mut stores = Vec::with_capacity(extracts.len());
+    for s in extracts {
+        let mut product_count = 0usize;
+        let mut stock_units = 0i64;
+        for p in &dedup.canonical_products {
+            if let Some(&qty) = p.stock_by_store.get(&s.store_code) {
+                product_count += 1;
+                stock_units = stock_units.saturating_add(qty);
+            }
+        }
+        let layaways_imported = layaway_out
+            .active_layaways
+            .iter()
+            .filter(|l| l.store_code == s.store_code && l.action == LayawayAction::Import)
+            .count();
+        let layaways_written_off = layaway_out
+            .active_layaways
+            .iter()
+            .filter(|l| l.store_code == s.store_code && l.action == LayawayAction::WriteOff)
+            .count();
+        total_inventory_rows += product_count;
+        total_stock_units = total_stock_units.saturating_add(stock_units);
+        stores.push(StoreProposedTotals {
+            store_code: s.store_code.clone(),
+            product_count,
+            stock_units,
+            layaways_imported,
+            layaways_written_off,
+        });
+    }
+    let layaways_imported = layaway_out
+        .active_layaways
+        .iter()
+        .filter(|l| l.action == LayawayAction::Import)
+        .count();
+    let layaways_written_off = layaway_out
+        .active_layaways
+        .iter()
+        .filter(|l| l.action == LayawayAction::WriteOff)
+        .count();
+    ProposedTotals {
+        canonical_products,
+        active_products,
+        inactive_products,
+        total_inventory_rows,
+        total_stock_units,
+        layaways_imported,
+        layaways_written_off,
+        stores,
+    }
 }
 
 /// Summary returned by `inspect_stores`.
@@ -119,6 +329,15 @@ pub fn parse_store_spec(raw: &str) -> Result<(String, PathBuf)> {
 
 /// Runs the read-only `inspect` workflow and writes plan CSVs + JSONs to `out_dir`.
 pub fn inspect_stores(stores: &[(String, PathBuf)], out_dir: &Path) -> Result<InspectReport> {
+    inspect_stores_with_options(stores, out_dir, &InspectOptions::default())
+}
+
+/// Runs the read-only `inspect` workflow with explicit cleanup, cutoff, and build commit options.
+pub fn inspect_stores_with_options(
+    stores: &[(String, PathBuf)],
+    out_dir: &Path,
+    options: &InspectOptions,
+) -> Result<InspectReport> {
     if stores.is_empty() {
         bail!("at least one --store <code:path> must be provided");
     }
@@ -126,18 +345,47 @@ pub fn inspect_stores(stores: &[(String, PathBuf)], out_dir: &Path) -> Result<In
         .with_context(|| format!("creating inspect output dir {}", out_dir.display()))?;
 
     let now = Utc::now();
+    let cutoff_at = options.cutoff_at.unwrap_or(now);
+    let cleanup_mode = if options.catalog_cleanup {
+        "catalog_cleanup"
+    } else {
+        "legacy"
+    }
+    .to_string();
+    let build_commit = options
+        .build_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+
     let mut extracts = Vec::with_capacity(stores.len());
+    let mut input_hashes = Vec::with_capacity(stores.len());
     let mut all_products: Vec<StoreProductRecord> = Vec::new();
     let mut all_accounts: Vec<LegacyLayawayAccount> = Vec::new();
     let mut store_summaries = Vec::with_capacity(stores.len());
 
     for (rank, (code, path)) in stores.iter().enumerate() {
+        let sha256 = sha256_file(path)
+            .with_context(|| format!("hashing input for store '{code}' at {}", path.display()))?;
+        input_hashes.push(InputHashEntry {
+            store_code: code.clone(),
+            path: path.display().to_string(),
+            sha256,
+        });
+
         let mut extract = extract_store(path, code, rank, None)
             .with_context(|| format!("extracting store '{code}' from {}", path.display()))?;
         for product in &mut extract.products {
             crate::variant::enrich(product);
         }
-        let store_layaway = reconcile_layaways(&extract.layaway_accounts, now, None);
+        let store_layaway = if options.catalog_cleanup {
+            let store_imports = cleanup_layaway_actions(&extract.layaway_accounts, cutoff_at);
+            reconcile_layaways(&extract.layaway_accounts, cutoff_at, Some(&store_imports))
+        } else {
+            reconcile_layaways(&extract.layaway_accounts, now, None)
+        };
 
         store_summaries.push(StoreAuditSummary {
             store_code: extract.store_code.clone(),
@@ -163,8 +411,26 @@ pub fn inspect_stores(stores: &[(String, PathBuf)], out_dir: &Path) -> Result<In
             .iter()
             .map(|s| (s.store_code.as_str(), s.products.as_slice())),
     )?;
-    let dedup: DedupOutput = deduplicate_products(&all_products, None, now);
-    let layaway_out: LayawayReconcileOutput = reconcile_layaways(&all_accounts, now, None);
+    let layaway_out: LayawayReconcileOutput = if options.catalog_cleanup {
+        let imports = cleanup_layaway_actions(&all_accounts, cutoff_at);
+        reconcile_layaways(&all_accounts, cutoff_at, Some(&imports))
+    } else {
+        reconcile_layaways(&all_accounts, now, None)
+    };
+
+    let snapshot = PlanSnapshot {
+        generated_at: now,
+        cleanup_mode: cleanup_mode.clone(),
+        cutoff_at: Some(cutoff_at),
+        stores: extracts,
+    };
+
+    let (cleanup_dedup, cleanup_review_bytes) = crate::cleanup::propose_at(&snapshot, cutoff_at)?;
+    let dedup: DedupOutput = if options.catalog_cleanup {
+        cleanup_dedup
+    } else {
+        deduplicate_products(&all_products, None, now)
+    };
 
     let cp1252_samples: Vec<String> = dedup
         .canonical_products
@@ -180,34 +446,45 @@ pub fn inspect_stores(stores: &[(String, PathBuf)], out_dir: &Path) -> Result<In
         canonical_product_count: dedup.canonical_products.len(),
         exact_barcode_overlap_count: dedup.exact_barcode_overlap_count,
         fuzzy_name_candidate_count: dedup.fuzzy_name_candidate_count,
-        overall_layaway_summary: layaway_out.summary,
+        overall_layaway_summary: layaway_out.summary.clone(),
         cp1252_samples,
     };
 
-    let snapshot = PlanSnapshot {
-        generated_at: now,
-        stores: extracts,
-    };
-
-    fs::write(
-        out_dir.join("cleanup-review.csv"),
-        crate::cleanup::propose(&snapshot)?.1,
-    )?;
+    let cleanup_review_path = out_dir.join("cleanup-review.csv");
+    fs::write(&cleanup_review_path, &cleanup_review_bytes)?;
     crate::outcomes::write(out_dir, &crate::outcomes::reconcile(&all_products, &dedup)?)?;
-    write_product_merges_csv(
-        &out_dir.join("product-merges.csv"),
-        &dedup.merge_manifest_rows,
-    )?;
-    write_layaway_review_csv(
-        &out_dir.join("layaway-review.csv"),
-        &layaway_out.review_rows,
-    )?;
+    let merges_path = out_dir.join("product-merges.csv");
+    write_product_merges_csv(&merges_path, &dedup.merge_manifest_rows)?;
+    let layaway_path = out_dir.join("layaway-review.csv");
+    write_layaway_review_csv(&layaway_path, &layaway_out.review_rows)?;
 
+    let summary_path = out_dir.join("audit-summary.json");
     let summary_json = serde_json::to_string_pretty(&audit_summary)?;
-    fs::write(out_dir.join("audit-summary.json"), summary_json)?;
+    fs::write(&summary_path, summary_json)?;
 
+    let snapshot_path = out_dir.join("plan-snapshot.json");
     let snapshot_json = serde_json::to_string_pretty(&snapshot)?;
-    fs::write(out_dir.join("plan-snapshot.json"), snapshot_json)?;
+    fs::write(&snapshot_path, snapshot_json)?;
+
+    let proposed_totals = compute_proposed_totals(&snapshot.stores, &dedup, &layaway_out);
+    let manifest = PlanManifest {
+        schema_version: 1,
+        build_commit,
+        cleanup_mode,
+        policy_version: crate::cleanup::POLICY_VERSION.to_string(),
+        cutoff_at,
+        generated_at: now,
+        input_hashes,
+        plan_snapshot_sha256: sha256_file(&snapshot_path)?,
+        cleanup_review_sha256: sha256_file(&cleanup_review_path)?,
+        audit_summary_sha256: sha256_file(&summary_path)?,
+        product_outcomes_sha256: sha256_file(&out_dir.join("product-outcomes.csv"))?,
+        layaway_review_sha256: sha256_file(&layaway_path)?,
+        product_merges_sha256: sha256_file(&merges_path)?,
+        proposed_totals,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)?;
+    fs::write(out_dir.join("plan-manifest.json"), manifest_json)?;
 
     Ok(InspectReport {
         out_dir: out_dir.to_path_buf(),
@@ -501,23 +778,13 @@ fn build_migration_bundle(
         .iter()
         .flat_map(|s| s.layaway_accounts.iter().cloned())
         .collect();
+    let cutoff_at = snapshot.effective_cutoff_at();
     // Match the catalog protection cutoff. WriteOff skips the entire account,
     // including clients, line items and payments. Archived tickets load separately.
-    let imports: HashMap<_, _> = all_accounts
-        .iter()
-        .map(|a| {
-            let last = a.open_credit_tickets.iter().map(|t| t.sold_at).max();
-            let action = if crate::cleanup::expired_layaway(last, now) {
-                LayawayAction::WriteOff
-            } else {
-                LayawayAction::Import
-            };
-            ((a.store_code.clone(), a.legacy_client_id), action)
-        })
-        .collect();
+    let imports = cleanup_layaway_actions(&all_accounts, cutoff_at);
     let layaway_out = reconcile_layaways(
         &all_accounts,
-        now,
+        if cleaned { cutoff_at } else { now },
         if cleaned {
             Some(&imports)
         } else {
@@ -1695,12 +1962,142 @@ fn export_store_sqlite(
 fn load_snapshot_and_bundle(
     plan_dir: &Path,
     catalog_cleanup: bool,
+    approval_manifest_path: Option<&Path>,
 ) -> Result<(PlanSnapshot, MigrationBundle)> {
     let snapshot_path = plan_dir.join("plan-snapshot.json");
-    let raw_snapshot = fs::read_to_string(&snapshot_path)
-        .with_context(|| format!("reading {}", snapshot_path.display()))?;
-    let snapshot: PlanSnapshot = serde_json::from_str(&raw_snapshot)
-        .with_context(|| format!("parsing {}", snapshot_path.display()))?;
+    let approved = plan_dir.join("cleanup-approved.csv");
+    if approved.exists() && !catalog_cleanup {
+        bail!(
+            "cleanup-approved.csv exists in {} but --catalog-cleanup was not specified",
+            plan_dir.display()
+        );
+    }
+
+    let manifest_path = plan_dir.join("plan-manifest.json");
+    let plan_manifest: Option<PlanManifest> = if manifest_path.exists() {
+        let raw = fs::read_to_string(&manifest_path)
+            .with_context(|| format!("reading {}", manifest_path.display()))?;
+        let parsed: PlanManifest = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing {}", manifest_path.display()))?;
+        let actual_snapshot_sha = sha256_file(&snapshot_path)?;
+        if actual_snapshot_sha != parsed.plan_snapshot_sha256 {
+            bail!(
+                "plan-snapshot.json SHA-256 mismatch against plan-manifest.json (expected {}, got {})",
+                parsed.plan_snapshot_sha256,
+                actual_snapshot_sha
+            );
+        }
+        let review_path = plan_dir.join("cleanup-review.csv");
+        let actual_review_sha = sha256_file(&review_path)?;
+        if actual_review_sha != parsed.cleanup_review_sha256 {
+            bail!(
+                "cleanup-review.csv SHA-256 mismatch against plan-manifest.json (expected {}, got {})",
+                parsed.cleanup_review_sha256,
+                actual_review_sha
+            );
+        }
+        if catalog_cleanup {
+            let layaways_csv = plan_dir.join("layaway-review.csv");
+            if layaways_csv.exists() {
+                let actual = sha256_file(&layaways_csv)?;
+                if actual != parsed.layaway_review_sha256 {
+                    bail!(
+                        "legacy CSV edits to layaway-review.csv are rejected in --catalog-cleanup mode"
+                    );
+                }
+            }
+            let merges_csv = plan_dir.join("product-merges.csv");
+            if merges_csv.exists() {
+                let actual = sha256_file(&merges_csv)?;
+                if actual != parsed.product_merges_sha256 {
+                    bail!(
+                        "legacy CSV edits to product-merges.csv are rejected in --catalog-cleanup mode"
+                    );
+                }
+            }
+        }
+        Some(parsed)
+    } else {
+        None
+    };
+
+    if let Some(approval_path) = approval_manifest_path {
+        let Some(ref manifest) = plan_manifest else {
+            bail!(
+                "approval manifest {} requires plan-manifest.json in {}",
+                approval_path.display(),
+                plan_dir.display()
+            );
+        };
+        let raw_approval = fs::read_to_string(approval_path).with_context(|| {
+            format!("reading approval manifest {}", approval_path.display())
+        })?;
+        let approval_manifest: ApprovalManifest =
+            serde_json::from_str(&raw_approval).with_context(|| {
+                format!("parsing approval manifest {}", approval_path.display())
+            })?;
+        anyhow::ensure!(
+            approval_manifest.build_commit == manifest.build_commit,
+            "approval manifest build_commit mismatch (expected {}, got {})",
+            manifest.build_commit,
+            approval_manifest.build_commit
+        );
+        anyhow::ensure!(
+            approval_manifest.cleanup_mode == manifest.cleanup_mode,
+            "approval manifest cleanup_mode mismatch (expected {}, got {})",
+            manifest.cleanup_mode,
+            approval_manifest.cleanup_mode
+        );
+        anyhow::ensure!(
+            approval_manifest.policy_version == manifest.policy_version,
+            "approval manifest policy_version mismatch (expected {}, got {})",
+            manifest.policy_version,
+            approval_manifest.policy_version
+        );
+        anyhow::ensure!(
+            approval_manifest.cutoff_at == manifest.cutoff_at,
+            "approval manifest cutoff_at mismatch (expected {}, got {})",
+            manifest.cutoff_at,
+            approval_manifest.cutoff_at
+        );
+        anyhow::ensure!(
+            approval_manifest.input_hashes == manifest.input_hashes,
+            "approval manifest input_hashes mismatch"
+        );
+        anyhow::ensure!(
+            approval_manifest.plan_snapshot_sha256 == manifest.plan_snapshot_sha256,
+            "approval manifest plan_snapshot_sha256 mismatch"
+        );
+        anyhow::ensure!(
+            approval_manifest.cleanup_review_sha256 == manifest.cleanup_review_sha256,
+            "approval manifest cleanup_review_sha256 mismatch"
+        );
+        if approved.exists() {
+            let expected = approval_manifest
+                .cleanup_approved_sha256
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "approval manifest missing required cleanup_approved_sha256 for cleanup-approved.csv"
+                    )
+                })?;
+            let actual = sha256_file(&approved)?;
+            anyhow::ensure!(
+                actual == expected,
+                "cleanup-approved.csv SHA-256 mismatch against approval manifest (expected {expected}, got {actual})"
+            );
+        } else if approval_manifest
+            .cleanup_approved_sha256
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            bail!(
+                "approval manifest specifies cleanup_approved_sha256 but cleanup-approved.csv is missing"
+            );
+        }
+    }
 
     let merges_csv = plan_dir.join("product-merges.csv");
     let product_overrides = if merges_csv.exists() {
@@ -1716,11 +2113,20 @@ fn load_snapshot_and_bundle(
         None
     };
 
-    let approved = plan_dir.join("cleanup-approved.csv");
+    let raw_snapshot = fs::read_to_string(&snapshot_path)
+        .with_context(|| format!("reading {}", snapshot_path.display()))?;
+    let snapshot: PlanSnapshot = serde_json::from_str(&raw_snapshot)
+        .with_context(|| format!("parsing {}", snapshot_path.display()))?;
+
+    let cutoff_at = snapshot.effective_cutoff_at();
     let cleanup = if approved.exists() {
-        Some(crate::cleanup::approved(&snapshot, &fs::read(approved)?)?)
+        Some(crate::cleanup::approved_at(
+            &snapshot,
+            &fs::read(&approved)?,
+            cutoff_at,
+        )?)
     } else if catalog_cleanup {
-        let (catalog, review) = crate::cleanup::propose(&snapshot)?;
+        let (catalog, review) = crate::cleanup::propose_at(&snapshot, cutoff_at)?;
         if fs::read(plan_dir.join("cleanup-review.csv"))? != review {
             bail!("cleanup-review.csv changed or is stale; inspect again before applying");
         }
@@ -1821,13 +2227,33 @@ pub async fn apply_plan_with_cleanup(
     server_url: &str,
     catalog_cleanup: bool,
 ) -> Result<ApplyReport> {
-    let (snapshot, bundle) = load_snapshot_and_bundle(plan_dir, catalog_cleanup)?;
+    apply_plan_with_options(
+        plan_dir,
+        postgres_url,
+        export_sqlite_dir,
+        server_url,
+        catalog_cleanup,
+        None,
+    )
+    .await
+}
+
+pub async fn apply_plan_with_options(
+    plan_dir: &Path,
+    postgres_url: &str,
+    export_sqlite_dir: &Path,
+    server_url: &str,
+    catalog_cleanup: bool,
+    approval_manifest_path: Option<&Path>,
+) -> Result<ApplyReport> {
+    let (snapshot, bundle) =
+        load_snapshot_and_bundle(plan_dir, catalog_cleanup, approval_manifest_path)?;
 
     let pool = PgPoolOptions::new()
         .max_connections(4)
         .connect(postgres_url)
         .await
-        .with_context(|| format!("connecting to PostgreSQL {postgres_url}"))?;
+        .with_context(|| format!("connecting to PostgreSQL {}", redact_pg_url(postgres_url)))?;
 
     let store_tokens = load_postgres(&pool, &bundle, snapshot.generated_at).await?;
 
@@ -1850,7 +2276,17 @@ pub fn apply_plan_sqlite_only_with_cleanup(
     export_sqlite_dir: &Path,
     catalog_cleanup: bool,
 ) -> Result<ApplyReport> {
-    let (snapshot, bundle) = load_snapshot_and_bundle(plan_dir, catalog_cleanup)?;
+    apply_plan_sqlite_only_with_options(plan_dir, export_sqlite_dir, catalog_cleanup, None)
+}
+
+pub fn apply_plan_sqlite_only_with_options(
+    plan_dir: &Path,
+    export_sqlite_dir: &Path,
+    catalog_cleanup: bool,
+    approval_manifest_path: Option<&Path>,
+) -> Result<ApplyReport> {
+    let (snapshot, bundle) =
+        load_snapshot_and_bundle(plan_dir, catalog_cleanup, approval_manifest_path)?;
     export_bundle_sqlite_dir(&bundle, snapshot.generated_at, export_sqlite_dir, "", None)
 }
 
@@ -2276,5 +2712,311 @@ mod tests {
                 .unwrap();
             assert_eq!(rev, "1");
         }
+    }
+
+    fn write_sample_store_json(path: &Path, cutoff_ref: DateTime<Utc>) -> PathBuf {
+        let recent = cutoff_ref - chrono::Duration::days(10);
+        let old_layaway = cutoff_ref - chrono::Duration::days(400);
+        let fixture = serde_json::json!({
+            "store_code": "master",
+            "store_rank": 0,
+            "store_name": "Tienda Matriz",
+            "epoch": "v4/v5-active",
+            "epoch_signals": {
+                "overall_max_sold_at": null,
+                "v4v5_max_sold_at": null,
+                "v2_max_abono_at": null,
+                "v4v5_max_abono_at": null
+            },
+            "departments": [
+                {
+                    "legacy_id": 1,
+                    "name": "CABALLERO",
+                    "is_active": true
+                }
+            ],
+            "products": [
+                {
+                    "legacy_id": 1,
+                    "store_code": "master",
+                    "store_rank": 0,
+                    "barcode": "100001",
+                    "name": "Pantalon Vaquero 32",
+                    "department_name": "CABALLERO",
+                    "cost_cents": 10000,
+                    "price_cents": 25000,
+                    "wholesale_cents": 20000,
+                    "tracks_inventory": true,
+                    "stock_qty": 5,
+                    "min_stock": 1,
+                    "is_active": true,
+                    "last_sold_at": recent.to_rfc3339(),
+                    "last_history_at": recent.to_rfc3339(),
+                    "checked_at": recent.to_rfc3339()
+                }
+            ],
+            "layaway_accounts": [
+                {
+                    "store_code": "master",
+                    "legacy_client_id": 10,
+                    "full_name": "Cliente Reciente",
+                    "phone": null,
+                    "address": null,
+                    "notes": null,
+                    "authoritative_balance_raw": 150.0,
+                    "open_credit_tickets": [
+                        {
+                            "ticket_id": 1,
+                            "folio": "T-001",
+                            "sold_at": recent.to_rfc3339(),
+                            "credit_amount_cents": 15000,
+                            "items": [
+                                {
+                                    "barcode": "100001",
+                                    "product_name": "Pantalon Vaquero 32",
+                                    "quantity": 1,
+                                    "unit_price_cents": 15000,
+                                    "line_total_cents": 15000
+                                }
+                            ]
+                        }
+                    ],
+                    "abonos": []
+                },
+                {
+                    "store_code": "master",
+                    "legacy_client_id": 11,
+                    "full_name": "Cliente Antiguo",
+                    "phone": null,
+                    "address": null,
+                    "notes": null,
+                    "authoritative_balance_raw": 100.0,
+                    "open_credit_tickets": [
+                        {
+                            "ticket_id": 2,
+                            "folio": "T-002",
+                            "sold_at": old_layaway.to_rfc3339(),
+                            "credit_amount_cents": 10000,
+                            "items": [
+                                {
+                                    "barcode": "100001",
+                                    "product_name": "Pantalon Vaquero 32",
+                                    "quantity": 1,
+                                    "unit_price_cents": 10000,
+                                    "line_total_cents": 10000
+                                }
+                            ]
+                        }
+                    ],
+                    "abonos": []
+                }
+            ],
+            "sales_tickets": [],
+            "cortes": [],
+            "cash_movements": []
+        });
+        let p = path.join("master.json");
+        fs::write(&p, serde_json::to_vec_pretty(&fixture).unwrap()).unwrap();
+        p
+    }
+
+    fn read_manifest(plan_dir: &Path) -> PlanManifest {
+        serde_json::from_str(&fs::read_to_string(plan_dir.join("plan-manifest.json")).unwrap())
+            .unwrap()
+    }
+
+    fn approval_from_manifest(
+        manifest: &PlanManifest,
+        cleanup_approved_sha256: Option<String>,
+    ) -> ApprovalManifest {
+        ApprovalManifest {
+            schema_version: manifest.schema_version,
+            build_commit: manifest.build_commit.clone(),
+            cleanup_mode: manifest.cleanup_mode.clone(),
+            policy_version: manifest.policy_version.clone(),
+            cutoff_at: manifest.cutoff_at,
+            input_hashes: manifest.input_hashes.clone(),
+            plan_snapshot_sha256: manifest.plan_snapshot_sha256.clone(),
+            cleanup_review_sha256: manifest.cleanup_review_sha256.clone(),
+            cleanup_approved_sha256,
+        }
+    }
+
+    #[test]
+    fn redact_pg_url_hides_credentials_and_secret_query_params() {
+        assert_eq!(
+            redact_pg_url("postgres://admin:s3cr3t@100.64.0.1:5432/pos?sslmode=disable"),
+            "postgres://***@100.64.0.1:5432/pos?sslmode=disable"
+        );
+        assert_eq!(
+            redact_pg_url("postgresql://user:p@ss:word@db.internal:5432/pos?password=abc&sslmode=require"),
+            "postgresql://***@db.internal:5432/pos?password=***&sslmode=require"
+        );
+        assert_eq!(redact_pg_url("host=db password=secret"), "<redacted>");
+    }
+
+    #[test]
+    fn unified_inspect_apply_catalog_cleanup_and_manifest_checks() {
+        let dir = TempDir::new().unwrap();
+        let cutoff: DateTime<Utc> = "2026-06-01T00:00:00Z".parse().unwrap();
+        let store_json = write_sample_store_json(dir.path(), cutoff);
+        let plan_dir = dir.path().join("plan");
+        let export_dir = dir.path().join("sqlite");
+
+        inspect_stores_with_options(
+            &[("master".to_string(), store_json)],
+            &plan_dir,
+            &InspectOptions {
+                catalog_cleanup: true,
+                cutoff_at: Some(cutoff),
+                build_commit: Some("abc1234".to_string()),
+            },
+        )
+        .unwrap();
+
+        let manifest = read_manifest(&plan_dir);
+        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(manifest.build_commit, "abc1234");
+        assert_eq!(manifest.cleanup_mode, "catalog_cleanup");
+        assert_eq!(manifest.policy_version, crate::cleanup::POLICY_VERSION);
+        assert_eq!(manifest.cutoff_at, cutoff);
+        assert_eq!(manifest.proposed_totals.layaways_imported, 1);
+        assert_eq!(manifest.proposed_totals.layaways_written_off, 1);
+
+        let approval_path = dir.path().join("approval-manifest.json");
+        fs::write(
+            &approval_path,
+            serde_json::to_vec_pretty(&approval_from_manifest(&manifest, None)).unwrap(),
+        )
+        .unwrap();
+
+        let report = apply_plan_sqlite_only_with_options(
+            &plan_dir,
+            &export_dir,
+            true,
+            Some(&approval_path),
+        )
+        .unwrap();
+        assert_eq!(report.products_loaded, manifest.proposed_totals.canonical_products);
+        assert_eq!(report.inventory_rows_loaded, manifest.proposed_totals.total_inventory_rows);
+        assert_eq!(report.layaways_imported, manifest.proposed_totals.layaways_imported);
+        assert_eq!(report.layaways_written_off, manifest.proposed_totals.layaways_written_off);
+
+        // Approval manifest mismatch rejected
+        let mut bad_approval = approval_from_manifest(&manifest, None);
+        bad_approval.build_commit = "other".to_string();
+        let bad_approval_path = dir.path().join("bad-approval.json");
+        fs::write(&bad_approval_path, serde_json::to_vec_pretty(&bad_approval).unwrap()).unwrap();
+        let err = apply_plan_sqlite_only_with_options(
+            &plan_dir,
+            &dir.path().join("out-bad-approval"),
+            true,
+            Some(&bad_approval_path),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("build_commit mismatch"));
+
+        // Unexpected cleanup-approved.csv rejected without --catalog-cleanup
+        let approved_csv = plan_dir.join("cleanup-approved.csv");
+        fs::copy(plan_dir.join("cleanup-review.csv"), &approved_csv).unwrap();
+        let err = apply_plan_sqlite_only_with_options(
+            &plan_dir,
+            &dir.path().join("out-no-flag"),
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--catalog-cleanup"));
+
+        // Missing or wrong cleanup_approved_sha256 rejected
+        let err = apply_plan_sqlite_only_with_options(
+            &plan_dir,
+            &dir.path().join("out-missing-approved-sha"),
+            true,
+            Some(&approval_path),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cleanup_approved_sha256"));
+
+        let wrong_sha_approval = approval_from_manifest(&manifest, Some("0".repeat(64)));
+        fs::write(
+            &bad_approval_path,
+            serde_json::to_vec_pretty(&wrong_sha_approval).unwrap(),
+        )
+        .unwrap();
+        let err = apply_plan_sqlite_only_with_options(
+            &plan_dir,
+            &dir.path().join("out-wrong-approved-sha"),
+            true,
+            Some(&bad_approval_path),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cleanup-approved.csv SHA-256 mismatch"));
+
+        let good_approved_sha = sha256_file(&approved_csv).unwrap();
+        let good_sha_approval = approval_from_manifest(&manifest, Some(good_approved_sha));
+        fs::write(
+            &approval_path,
+            serde_json::to_vec_pretty(&good_sha_approval).unwrap(),
+        )
+        .unwrap();
+        apply_plan_sqlite_only_with_options(
+            &plan_dir,
+            &dir.path().join("out-good-approved"),
+            true,
+            Some(&approval_path),
+        )
+        .unwrap();
+        fs::remove_file(&approved_csv).unwrap();
+
+        // Modified legacy layaway-review.csv rejected in cleanup mode
+        let orig_layaway = fs::read(plan_dir.join("layaway-review.csv")).unwrap();
+        fs::write(plan_dir.join("layaway-review.csv"), b"tampered\n").unwrap();
+        let err = apply_plan_sqlite_only_with_options(
+            &plan_dir,
+            &dir.path().join("out-bad-layaway"),
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("layaway-review.csv"));
+        fs::write(plan_dir.join("layaway-review.csv"), orig_layaway).unwrap();
+
+        // Modified legacy product-merges.csv rejected in cleanup mode
+        let orig_merges = fs::read(plan_dir.join("product-merges.csv")).unwrap();
+        fs::write(plan_dir.join("product-merges.csv"), b"tampered\n").unwrap();
+        let err = apply_plan_sqlite_only_with_options(
+            &plan_dir,
+            &dir.path().join("out-bad-merges"),
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("product-merges.csv"));
+        fs::write(plan_dir.join("product-merges.csv"), orig_merges).unwrap();
+
+        // Tampered cleanup-review.csv rejected
+        let orig_review = fs::read(plan_dir.join("cleanup-review.csv")).unwrap();
+        fs::write(plan_dir.join("cleanup-review.csv"), b"tampered\n").unwrap();
+        let err = apply_plan_sqlite_only_with_options(
+            &plan_dir,
+            &dir.path().join("out-bad-review"),
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cleanup-review.csv SHA-256 mismatch"));
+        fs::write(plan_dir.join("cleanup-review.csv"), orig_review).unwrap();
+
+        // Tampered plan-snapshot.json rejected
+        fs::write(plan_dir.join("plan-snapshot.json"), b"{}").unwrap();
+        let err = apply_plan_sqlite_only_with_options(
+            &plan_dir,
+            &dir.path().join("out-bad-snapshot"),
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("plan-snapshot.json SHA-256 mismatch"));
     }
 }

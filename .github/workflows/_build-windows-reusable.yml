@@ -235,6 +235,9 @@ jobs:
           if (Test-Path "docs/cutover-runbook.md") {
             Copy-Item -Force "docs/cutover-runbook.md" "$prodKit/cutover-runbook.md"
           }
+          if (Test-Path "docs/agent-aided-cutover.md") {
+            Copy-Item -Force "docs/agent-aided-cutover.md" "$prodKit/agent-aided-cutover.md"
+          }
 
           @"
           Firebird 2.5.9 Win32 Embedded Reader Bundle Instructions
@@ -341,6 +344,12 @@ jobs:
           if (-not $pythonCmd) {
             throw "Python 3 is required to package release assets"
           }
+          $kitMetadata = [ordered]@{
+            schema_version = 1
+            commit_sha     = $env:GITHUB_SHA
+            built_at_utc   = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          }
+          $kitMetadata | ConvertTo-Json | Set-Content -Encoding UTF8 "dist-windows/POS-Production-Kit/kit-metadata.json"
           & $pythonCmd.Source tools/ci/publish_rolling_prerelease.py package `
             --local-dir dist-windows/POS-LocalTest `
             --prod-dir dist-windows/POS-Production-Kit `

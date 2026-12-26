@@ -1,6 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { importSeedDatabase, importStoreProfile } from '../lib/ipc';
+import {
+  importSeedDatabase,
+  importStoreProfile,
+  inspectSetupState,
+  installVerifiedPackage,
+  type SetupStateDto,
+} from '../lib/ipc';
 import { protectedInvoke } from '../lib/session';
 
 function databaseBytes(file: File): Promise<string> {
@@ -22,7 +28,21 @@ export function InitialSetup({ stage, refresh, logout }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [credentials, setCredentials] = useState<File>();
+  const [setupState, setSetupState] = useState<SetupStateDto | null>(null);
   const hardware = stage === 'hardware';
+
+  useEffect(() => {
+    let active = true;
+    inspectSetupState()
+      .then((state) => {
+        if (active) setSetupState(state);
+      })
+      .catch(() => {
+        if (active) setSetupState(null);
+      });
+    return () => { active = false; };
+  }, [stage]);
+
   async function run(action: () => Promise<unknown>) {
     setBusy(true);
     setError('');
@@ -36,38 +56,75 @@ export function InitialSetup({ stage, refresh, logout }: {
       setBusy(false);
     }
   }
+
+  const pkg = !hardware ? setupState?.detected_package : null;
+  const stagedLabel = setupState?.staged_store_name && setupState?.staged_store_code
+    ? `Perfil verificado: ${setupState.staged_store_name} (${setupState.staged_store_code})`
+    : 'Perfil verificado';
+
   return <div className="account-page">
     <section className="account-card">
       <h1>Configuración inicial</h1>
       <p>{hardware ? 'Prueba local. Carga solo los ajustes de impresora o continúa con MOCK. Los datos de la tienda se conservan.'
         : stage === 'staged' ? 'El perfil de esta sucursal ya está guardado. Carga la base de datos inicial o finaliza sin datos iniciales.'
         : 'Selecciona el perfil firmado de esta sucursal. Puedes cerrar la aplicación y continuar con el mismo administrador.'}</p>
-      <label>Perfil de la sucursal
-        <input type="file" disabled={busy} accept=".json" onChange={e => {
-          const file = e.target.files?.[0];
-          e.target.value = '';
-          if (file) void run(async () => importStoreProfile({profileJson: await file.text()}));
-        }}/>
-      </label>
-      {stage === 'staged' && <>
-        <strong>Perfil verificado</strong>
-        <label>Base de datos inicial de la sucursal
-          <input type="file" disabled={busy} accept=".sqlite3,.sqlite,.db" onChange={e => {
+
+      {stage === 'staged' && <strong>{stagedLabel}</strong>}
+
+      {pkg && !pkg.valid && pkg.error && (
+        <div role="alert">{pkg.error}</div>
+      )}
+
+      {pkg?.valid && (
+        <div className="verified-package-card">
+          <strong>Paquete verificado detectado</strong>
+          <dl>
+            <dt>Sucursal</dt><dd>{pkg.store_name}</dd>
+            <dt>Código</dt><dd>{pkg.store_code}</dd>
+            <dt>Rol</dt><dd>{pkg.store_role}</dd>
+            <dt>Servidor Master</dt><dd>{pkg.master_api_url}</dd>
+          </dl>
+          <button
+            disabled={busy}
+            onClick={() => void run(() => installVerifiedPackage({
+              packageDir: pkg.package_dir,
+              expectedStoreCode: pkg.store_code,
+            }))}
+          >
+            Instalar paquete verificado de {pkg.store_name}
+          </button>
+        </div>
+      )}
+
+      <details open={!pkg?.valid}>
+        <summary>Elegir archivos manualmente</summary>
+        <label>Perfil de la sucursal
+          <input type="file" disabled={busy} accept=".json" onChange={e => {
             const file = e.target.files?.[0];
             e.target.value = '';
-            if (file) void run(async () => importSeedDatabase({dbBase64: await databaseBytes(file)}));
+            if (file) void run(async () => importStoreProfile({profileJson: await file.text()}));
           }}/>
         </label>
-        <details><summary>Instalar una tienda sin datos iniciales</summary>
-          <label>Credenciales de la sucursal
-            <input type="file" accept=".json" onChange={e => setCredentials(e.target.files?.[0])}/>
+        {stage === 'staged' && <>
+          <label>Base de datos inicial de la sucursal
+            <input type="file" disabled={busy} accept=".sqlite3,.sqlite,.db" onChange={e => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (file) void run(async () => importSeedDatabase({dbBase64: await databaseBytes(file)}));
+            }}/>
           </label>
-          <button disabled={busy || !credentials} onClick={() => void run(async () =>
-            protectedInvoke('finish_setup', {credentialsJson: await credentials?.text()}))}>
-            Finalizar sin base inicial
-          </button>
-        </details>
-      </>}
+          <details><summary>Instalar una tienda sin datos iniciales</summary>
+            <label>Credenciales de la sucursal
+              <input type="file" accept=".json" onChange={e => setCredentials(e.target.files?.[0])}/>
+            </label>
+            <button disabled={busy || !credentials} onClick={() => void run(async () =>
+              protectedInvoke('finish_setup', {credentialsJson: await credentials?.text()}))}>
+              Finalizar sin base inicial
+            </button>
+          </details>
+        </>}
+      </details>
+
       {hardware && <button disabled={busy} onClick={() => void run(() => protectedInvoke('finish_setup'))}>Continuar con MOCK</button>}
       {error && <div role="alert">{error}</div>}
       <button disabled={busy} onClick={logout}>Cerrar sesión</button>

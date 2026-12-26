@@ -184,6 +184,13 @@ pub fn resolve_wizard_config(
     non_interactive: bool,
     mut io: Option<(&mut dyn BufRead, &mut dyn Write)>,
 ) -> Result<WizardTestConfig> {
+    let has_store_name_override = overrides.store_name.is_some();
+    let has_store_code_override = overrides.store_code.is_some();
+    let has_store_role_override = overrides.store_role.is_some();
+    let has_master_url_override = overrides
+        .master_api_url
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty());
     let default_store_name = overrides
         .store_name
         .or_else(|| discovered.store_name.clone())
@@ -200,9 +207,7 @@ pub fn resolve_wizard_config(
     let default_url = if overrides.local_only {
         String::new()
     } else {
-        overrides
-            .master_api_url
-            .unwrap_or_else(|| "https://100.64.0.1:8443".to_string())
+        overrides.master_api_url.unwrap_or_default()
     };
     let default_printer = overrides
         .printer
@@ -279,6 +284,35 @@ pub fn resolve_wizard_config(
 
     let (reader, writer) = io.take().expect("checked is_some");
     writeln!(writer, "\n=== Asistente de Migración POS (Windows -> Nuevo POS) ===")?;
+    if has_store_name_override
+        || has_store_code_override
+        || has_store_role_override
+        || (has_master_url_override && !overrides.local_only)
+    {
+        writeln!(
+            writer,
+            "Valores preconfigurados (presione Enter para confirmar o escriba un nuevo valor):"
+        )?;
+        if has_store_name_override {
+            writeln!(writer, "  Nombre de la tienda: {default_store_name}")?;
+        }
+        if has_store_code_override {
+            writeln!(writer, "  Código corto de tienda: {default_code}")?;
+        }
+        if has_store_role_override {
+            writeln!(
+                writer,
+                "  Rol de la tienda: {}",
+                match default_role {
+                    StoreRole::Master => "master",
+                    StoreRole::Satellite => "satellite",
+                }
+            )?;
+        }
+        if has_master_url_override && !overrides.local_only {
+            writeln!(writer, "  URL Tailscale del servidor Master: {default_url}")?;
+        }
+    }
     if !hardware.printers.is_empty() {
         writeln!(writer, "Impresoras detectadas:")?;
         for (idx, p) in hardware.printers.iter().enumerate() {
@@ -696,5 +730,69 @@ mod tests {
         );
         assert_eq!(report.drawer_kick_bytes, vec![0x1B, 0x70, 0x01, 0x10, 0x20]);
         assert_eq!(sink.sent_jobs.len(), 3);
+    }
+
+    #[test]
+    fn default_master_url_is_empty_without_override() {
+        let discovery = mock_discovery_result();
+        let hw = probe_hardware(true);
+        let cfg = resolve_wizard_config(&discovery, &hw, ConfigOverrides::default(), true, None)
+            .unwrap();
+        assert_eq!(cfg.master_api_url, "");
+    }
+
+    #[test]
+    fn interactive_confirmation_accepts_overrides_and_skips_empty_url() {
+        let discovery = mock_discovery_result();
+        let hw = probe_hardware(true);
+        let overrides = ConfigOverrides {
+            store_name: Some("Tienda Norte".to_string()),
+            store_code: Some("norte".to_string()),
+            store_role: Some(StoreRole::Master),
+            master_api_url: Some("https://master.example.ts.net:8443".to_string()),
+            ..ConfigOverrides::default()
+        };
+        let simulated_enter = b"\n\n\n\n\n\n\n";
+        let mut reader = Cursor::new(&simulated_enter[..]);
+        let mut output = Vec::new();
+        let cfg = resolve_wizard_config(
+            &discovery,
+            &hw,
+            overrides,
+            false,
+            Some((&mut reader, &mut output)),
+        )
+        .unwrap();
+        assert_eq!(cfg.store_name, "Tienda Norte");
+        assert_eq!(cfg.store_code, "norte");
+        assert_eq!(cfg.store_role, StoreRole::Master);
+        assert_eq!(cfg.master_api_url, "https://master.example.ts.net:8443");
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("Valores preconfigurados"));
+        assert!(text.contains("Tienda Norte"));
+        assert!(text.contains("norte"));
+        assert!(text.contains("master"));
+        assert!(text.contains("https://master.example.ts.net:8443"));
+
+        let empty_url_overrides = ConfigOverrides {
+            master_api_url: Some(String::new()),
+            ..ConfigOverrides::default()
+        };
+        let simulated_no_url = b"\n\n\n\n\n";
+        let mut reader = Cursor::new(&simulated_no_url[..]);
+        let mut output = Vec::new();
+        let cfg_empty = resolve_wizard_config(
+            &discovery,
+            &hw,
+            empty_url_overrides,
+            false,
+            Some((&mut reader, &mut output)),
+        )
+        .unwrap();
+        assert_eq!(cfg_empty.master_api_url, "");
+        assert_eq!(cfg_empty.bearer_token, None);
+        let text_empty = String::from_utf8(output).unwrap();
+        assert!(!text_empty.contains("URL Tailscale del servidor Master"));
+        assert!(!text_empty.contains("Token Bearer"));
     }
 }

@@ -123,11 +123,14 @@ Normalmente el paquete de GitHub Actions ya los incluye dentro de `fbembed\` y `
    - Haga clic en **"Más información"** (*More info*).
    - Haga clic en **"Ejecutar de todas formas"** (*Run anyway*).
 6. **Contenido de `POS-Production-Kit\`:**
-   - `1-Capturar-Hardware-Tienda.bat` — Captura perfil de hardware y sucursal en cada una de las 3 PCs.
-   - `2-Preparar-Migracion-3-Tiendas.bat` — Toma segura de los 3 `PDVDATA.FDB`, inspección (`inspect`), revisión CSV y aplicación (`apply`) a PostgreSQL + SQLite semilla.
-   - `3-Instalar-Servidor-Master.bat` — Genera clave `age` (`C:\POS\keys\backup-age-key.txt`), registra el Servicio Windows `PosMasterServer` y programa respaldo diario cifrado a Google Drive.
+   - `Empezar-POS.bat` — Punto de entrada principal para operadores (una sola acción visible, detección de etapa y modo solo lectura `-StatusJson`).
+   - `agent-aided-cutover.md` — Guía breve en español para operador y agente local.
+   - `kit-metadata.json` — Metadatos verificables de la versión y el `commit_sha` del kit.
+   - `tools/production-setup/` — Scripts PowerShell de corte, estado, credenciales DPAPI (`secret-store.ps1`), migración e instalación.
+   - `1-Capturar-Hardware-Tienda.bat`, `2-Preparar-Migracion-3-Tiendas.bat`, `3-Instalar-Servidor-Master.bat` — Scripts numerados mantenidos como respaldo de soporte técnico.
+   - `Opcional-Actualizar-Sucursal-Rezagada.bat` — Flujo opcional para reconciliar una sucursal rezagada.
    - `installer\` — Instalador NSIS `.exe` de **`POS Boutique`** (`pos-desktop`).
-   - `master-server.exe`, `store-port-wizard.exe`, `fdb-migrator-win32\` (con `fbembed/` si CI lo incluyó), `scripts\` (`apps/master-server/scripts/`) y `cutover-runbook.md`.
+   - `master-server.exe`, `store-port-wizard.exe`, `fdb-migrator-win32\`, `fbembed\` (con `fbembed/MANIFEST.txt` de los 13 archivos Win32 si CI los incluyó), `scripts\` (incluye `scripts/secret-store.ps1`, `backup.ps1`, `restore.ps1`, `verify-backup.ps1` e `install-windows-service.ps1`) y `cutover-runbook.md`.
 
 ### Español — Política de Promoción, Versionado y Rollback de Producción
 1. **Conservar el juego exacto antes de probar en VM:** Guarde intactos los 4 archivos descargados y verificados (`POS-LocalTest.zip`, `POS-Production-Kit.zip`, `build-info.json`, `SHA256SUMS.txt`) **antes** de iniciar la verificación en la VM Windows.
@@ -227,39 +230,45 @@ Run **`1-Capturar-Hardware-Tienda.bat`** on **Master**, **Store 2**, and **Store
 
 ---
 
-## 4. Paso 2 — Migración de las 3 Tiendas y Revisión CSV (`2-Preparar-Migracion-3-Tiendas.bat`)
+## 4. Paso 2 — Migración de las 3 Tiendas y Revisión Unificada (`Empezar-POS.bat` / `2-Preparar-Migracion-3-Tiendas.bat`)
 
 ### ¿Dónde coloco las 3 bases de datos exportadas? / Where do I place the 3 exported databases?
 - **Español:**
+  - **Flujo recomendado:** Use **`Empezar-POS.bat`** (o el paquete USB de cierre) para reunir las 3 exportaciones sin editar rutas manualmente. El script numerado `2-Preparar-Migracion-3-Tiendas.bat` permanece solo como respaldo de soporte.
   - **Opción A (Más fácil — autodetección):** Coloque los 3 archivos exportados **directamente dentro de la carpeta descomprimida `POS-Production-Kit\`** (junto a `2-Preparar-Migracion-3-Tiendas.bat`, sin subcarpetas) con estos nombres:
     - Tienda 1: `master.fdb` (o `tienda1.fdb` / `.fbk` / `.zip`, o `principal.fdb` / `.fbk`)
     - Tienda 2: `tienda2.fdb` (o `store2...` / `sucursal2...` en `.fdb`, `.fbk` o `.zip`)
     - Tienda 3: `tienda3.fdb` (o `store3...` / `sucursal3...` en `.fdb`, `.fbk` o `.zip`)
-  - **Opción B (Desde USB o cualquier carpeta):** Déjelos en su USB, Escritorio o Descargas con nombres distinguibles y seleccione cada uno en el selector de archivos de Windows cuando se ejecute `2-Preparar-Migracion-3-Tiendas.bat`.
+  - **Opción B (Desde USB o cualquier carpeta):** Déjelos en su USB, Escritorio o Descargas con nombres distinguibles y seleccione cada uno en el selector de archivos de Windows cuando el flujo los solicite.
   - **Nota:** Los archivos exportados `.fdb`, `.fbk` y `.zip` se procesan automáticamente y los originales nunca se modifican.
 - **English:**
+  - **Recommended flow:** Use **`Empezar-POS.bat`** (or the closing USB transfer bundle) so operators avoid manual paths; `2-Preparar-Migracion-3-Tiendas.bat` remains available as a support fallback.
   - **Option A (Easiest — auto-detect):** Put the 3 exported files directly inside the unzipped `POS-Production-Kit\` folder (next to `2-Preparar-Migracion-3-Tiendas.bat`, no subfolder needed) named `master.fdb` (or `tienda1.fdb`/`.fbk`/`.zip`), `tienda2.fdb` (`store2...`), and `tienda3.fdb` (`store3...`).
-  - **Option B (From USB or any folder):** Leave them on USB, Desktop, or Downloads with distinguishable names and pick each one in the Windows file picker when `2-Preparar-Migracion-3-Tiendas.bat` runs.
+  - **Option B (From USB or any folder):** Leave them on USB, Desktop, or Downloads with distinguishable names and pick each one in the Windows file picker when prompted.
   - **Note:** `.fdb`, `.fbk`, and `.zip` exports are all handled automatically and originals are never modified.
 
 ### Español
 > **REGLA CRÍTICA:** Nunca modifique ni abra los `PDVDATA.FDB` originales dentro de *Abarrotes PDV*.
 
 1. Exporte o copie las 3 bases de datos (`.fdb`, `.fbk` o `.zip`) hacia la PC Master o USB (si lee directamente el `PDVDATA.FDB` activo, cierre *Abarrotes PDV* brevemente durante la copia; si ya exportó copias, no necesita cerrarlo). El script verifica SHA-256 bit a bit y marca cada copia `raw` como solo lectura (`+R`).
-2. En la **PC Master**, haga doble clic en **`2-Preparar-Migracion-3-Tiendas.bat`** en fase de **inspección**:
-   - Ejecuta `fdb-migrator.exe inspect` sobre copias temporales privadas (decodificando `CP1252` -> **UTF-8 NFC**).
-3. **Revisión obligatoria de CSVs con la/el dueña(o)** en `C:\POS\migration\plan\` (o ruta indicada por el script):
-   - **`product-outcomes.csv`:** Trazabilidad completa fila por fila (`source_stock` vs `target_shop_stock`, `review_required`, `review_reason`, `conflict`) para auditar existencias negativas, `NULL` o no resueltas antes de aplicar.
-   - **`product-merges.csv`:** Revisa duplicados entre las 3 sucursales; el ganador de precio/catálogo se elige automáticamente por **`MAX(VENDIDO_EN)`** y las variantes distintas (*caballero bombacho*, `"black"` vs `"negro"`) permanecen separadas. Confirme nombres, códigos y precios.
-   - **`layaway-review.csv`:** Lista apartados activos con saldo positivo (clientes en saldo cero ya podados) agrupados en **`<=60d`**, **`61-365d`** y **`>365d`**. Cambie la columna `action` de **`IMPORT`** a **`WRITE_OFF`** únicamente en los apartados antiguos incobrables que no deban pasar. Todos los apartados migrados quedan con **`stock_already_deducted = true`** para evitar doble descuento de inventario al liquidarse.
-4. **Aplicar migración y manejo seguro de `$PostgresUrl`:** Vuelva a ejecutar **`2-Preparar-Migracion-3-Tiendas.bat`** (`prepare-production-migration.ps1`) en modo **Apply**. El script solicita `$PostgresUrl` mediante `Read-Host -AsSecureString`, la convierte temporalmente vía BSTR y limpia el búfer con `ZeroFreeBSTR` para poblar PostgreSQL (`pos_master`) y generar las semillas por sucursal:
+2. En la **PC Master**, ejecute **`Empezar-POS.bat`** (o, como respaldo de soporte, `2-Preparar-Migracion-3-Tiendas.bat`) en fase de **inspección**:
+   - Ejecuta **`fdb-migrator.exe inspect --catalog-cleanup`** sobre copias temporales privadas (decodificando `CP1252` -> **UTF-8 NFC**).
+   - Genera **`plan-manifest.json`** (con `build_commit`, `cleanup_mode`, `input_hashes`, `plan_snapshot_sha256` y `cleanup_review_sha256`) junto con `audit-summary.json`, `product-outcomes.csv`, `cleanup-review.csv` y `plan-snapshot.json` en `C:\POS\migration\plan\`.
+3. **Revisión unificada obligatoria con la/el dueña(o)** en `C:\POS\migration\plan\` (sin editar CSVs a mano):
+   - **`audit-summary.json`:** Resumen de conteos por tienda (`Blanco`, `Gómez Palacio`, `Carranza`) y métricas de migración/limpieza.
+   - **`product-outcomes.csv`:** Trazabilidad fila por fila (`source_stock` vs `target_shop_stock`, `review_required`, `review_reason`, `conflict`) para auditar existencias negativas, `NULL` o no resueltas.
+   - **`cleanup-review.csv`:** Propuesta unificada de bajas de catálogo, conflictos y exclusiones de cuentas/apartados para revisión con el dueño. Todos los apartados migrados conservan **`stock_already_deducted = true`** para evitar doble descuento de inventario al liquidarse.
+   - **Aprobación única vinculada (`approval-manifest.json`):** Tras confirmar explícitamente que **no ocurrieron ventas después del cierre** (`no_post_freeze_sales_confirmed: true`) y aprobar el resumen en una sola respuesta del dueño, el flujo escribe **`approval-manifest.json`** ligado por SHA-256 a `plan-manifest.json`, `plan-snapshot.json` y `cleanup-review.csv` (además del `cleanup_approved_sha256` opcional solo si corresponde).
+   - **Protección contra cambios heredados:** En modo `--catalog-cleanup`, **`fdb-migrator apply` rechaza cualquier edición manual de los CSV heredados `layaway-review.csv` o `product-merges.csv`**, y **rechaza la presencia inesperada de `cleanup-approved.csv`** cuando no se ejecuta con `--catalog-cleanup`. Si se requiere cambiar algo, corrija la entrada o las reglas y repita `inspect` en un plan nuevo.
+4. **Aplicar migración y manejo protegido de credenciales (DPAPI + stdin):** Al confirmar, el flujo ejecuta `fdb-migrator.exe apply --catalog-cleanup --plan <planDir> --approval-manifest <approval-manifest.json> --postgres-url-stdin` para poblar PostgreSQL (`pos_master`) y generar las semillas SQLite por sucursal:
    - `pos-master.db`
    - `pos-store2.db`
    - `pos-store3.db`
-   - **Advertencia de seguridad operativa:** `Start-Transcript` envuelve la sesión y `$PostgresUrl` se pasa como argumento de línea de comandos a `fdb-migrator apply`; trate los logs/transcripciones locales como sensibles (bórrelos o protéjalos tras el corte) y evite compartir la ventana de consola o la lista de procesos durante el paso *Apply*.
+   - **Credencial protegida con DPAPI (`C:\POS\keys\master-db.dpapi`):** `secret-store.ps1` cifra `DATABASE_URL` con `DPAPI LocalMachine` y ACL NTFS estricta (`SYSTEM`, Administradores y, solo lectura, el usuario de respaldo cuando aplica) para evitar volver a pedir la URL de la base de datos en cada paso.
+   - **Sin URL en línea de comandos:** `fdb-migrator apply` y `reconcile-labels` reciben la conexión por **`--postgres-url-stdin`**; los scripts de PostgreSQL usan variables de entorno de proceso (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`) y las limpian en `finally`. Los registros locales redactan secretos automáticamente; aun así, proteja la carpeta de trabajo y las transcripciones locales.
 
 ### English
-Close *Abarrotes PDV* on all 3 PCs, run **`2-Preparar-Migracion-3-Tiendas.bat`** (`prepare-production-migration.ps1`) to verify SHA-256 read-only copies and run `fdb-migrator inspect`. Review **`product-outcomes.csv`** (per-row stock/conflict audit), **`product-merges.csv`** (winner by `MAX(VENDIDO_EN)`), and **`layaway-review.csv`** (`<=60d`, `61-365d`, `>365d`; `IMPORT` vs `WRITE_OFF`; `stock_already_deducted = true`) with the owner. Then run the **Apply** step: `$PostgresUrl` is read via `Read-Host -AsSecureString` + BSTR conversion + `ZeroFreeBSTR` to populate PostgreSQL `pos_master` and export `pos-master.db`, `pos-store2.db`, and `pos-store3.db`. **Caveat:** `Start-Transcript` runs around the session and `PostgresUrl` is passed on the CLI to `fdb-migrator apply`—treat session transcripts as sensitive and remove/restrict them after cutover.
+Close *Abarrotes PDV* on all 3 PCs (or use verified post-freeze exports), then run **`Empezar-POS.bat`** (or support fallback `2-Preparar-Migracion-3-Tiendas.bat`) to verify SHA-256 read-only copies and run **`fdb-migrator inspect --catalog-cleanup`**, which writes **`plan-manifest.json`**, `plan-snapshot.json`, **`audit-summary.json`**, **`product-outcomes.csv`**, and **`cleanup-review.csv`**. Review the unified summary with the owner—do **not** manually edit legacy CSVs. Confirm no post-freeze sales occurred and record a single owner approval in **`approval-manifest.json`**, SHA-256-bound to `plan-manifest.json` / `plan-snapshot.json` / `cleanup-review.csv` (`stock_already_deducted = true` on migrated layaways). Legacy edits to `layaway-review.csv` or `product-merges.csv` are rejected in `--catalog-cleanup` mode, and an unexpected `cleanup-approved.csv` is rejected without `--catalog-cleanup`. During **Apply**, **`DATABASE_URL`** is loaded from DPAPI-protected **`C:\POS\keys\master-db.dpapi`** (`secret-store.ps1`, `LocalMachine` + strict NTFS ACL) and piped to `fdb-migrator apply` / `reconcile-labels` via **`--postgres-url-stdin`** (no CLI URL argument), while `psql`/`pg_dump`/`pg_restore` helpers pass temporary process-scoped **`PG*`** env vars (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`) cleared in `finally`, producing `pos-master.db`, `pos-store2.db`, and `pos-store3.db`.
 
 ---
 
@@ -272,8 +281,10 @@ Close *Abarrotes PDV* on all 3 PCs, run **`2-Preparar-Migracion-3-Tiendas.bat`**
    - **RESPALDO OFFLINE OBLIGATORIO DE `backup-age-key.txt`:** Sin este archivo **nadie puede descifrar los respaldos de Google Drive**. Apenas termine de generarse:
      - Copie `C:\POS\keys\backup-age-key.txt` a una **memoria USB dedicada** guardada en lugar seguro / caja fuerte.
      - **Imprima en papel** (o anote a mano con doble verificación) la clave secreta `AGE-SECRET-KEY-1...` y guárdela fuera de la tienda.
+   - **Credencial protegida DPAPI (`C:\POS\keys\master-db.dpapi`):** `setup-master-production.ps1` reutiliza la URL almacenada con `secret-store.ps1` (`DPAPI LocalMachine` + ACL NTFS estricta) o la solicita de forma oculta una sola vez para guardarla protegida. En la elevación UAC, `-DatabaseUrl` y `-AdminToken` nunca se reenvían por línea de comandos; `backup.ps1` y `restore.ps1` descifran `master-db.dpapi` en memoria y usan variables temporales `PG*` (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`) limpiadas en `finally`.
    - Copia **`master-server.exe`** de forma persistente a **`C:\POS\bin\master-server.exe`**, ejecuta el **bootstrap inicial de administrador** (`master-server.exe --bootstrap-admin`, con `$env:DATABASE_URL` asignado temporalmente y restaurado en `finally`), y lo instala como el servicio Windows **`PosMasterServer`** (arranque automático y reinicio ante fallos) llamando a `C:\POS\scripts\install-windows-service.ps1` (usando `New-Service` con soporte para rutas con espacios, registro inmediato sin reinicio de variables en `REG_MULTI_SZ` `Environment`, `-BackupGDriveDir "G:\Mi unidad\POS-Backups"` auto-detectado y `-BackupTaskUser` del usuario de Google Drive).
-   - Programa la tarea diaria **`PosMasterServer-DailyBackup`** a las **`02:30`** (`pg_dump` -> `zstd` -> `age` + `.sha256` + `.manifest.json`, copia a Google Drive y rotación a 30 días).
+   - Programa la tarea diaria **`PosMasterServer-DailyBackup`** a las **`02:30`** (`pg_dump` -> `zstd` -> `age` + `.sha256` + `.manifest.json`, copia a Google Drive y rotación a 30 días), con recuperación automática ante equipos apagados o sesiones cerradas: disparador **`-AtLogOn`** para `-BackupTaskUser` y **`-StartWhenAvailable`** en `Task Scheduler`.
+   - **Estado y alertas de respaldo omitido (`last-backup-status.json`):** Cada ejecución de `backup.ps1` actualiza atómicamente `C:\POS\backups\last-backup-status.json` (`status`, `archive_name`, `archive_sha256`, `gdrive_required`, `gdrive_delivered`, `gdrive_dir`, `error` redactado). `Empezar-POS.bat -StatusJson` (`cutover-status.ps1`) lee ese archivo y el último resultado de la tarea para alertar respaldos fallidos (`failed`) u omitidos por sesión cerrada de Google Drive (`missed_user_signed_out`).
 3. **Verificar servicio y respaldo inicial:**
    ```powershell
    Invoke-RestMethod http://127.0.0.1:8080/health
@@ -282,7 +293,7 @@ Close *Abarrotes PDV* on all 3 PCs, run **`2-Preparar-Migracion-3-Tiendas.bat`**
    Confirme desde Sucursal 2 y Sucursal 3 que responde `Invoke-RestMethod http://<MASTER_TAILSCALE_IP>:8080/health`.
 
 ### English
-Run **`3-Instalar-Servidor-Master.bat`** (`setup-master-production.ps1`) as Administrator on Master. It generates **`C:\POS\keys\backup-age-key.txt`**, runs initial admin bootstrap (`--bootstrap-admin` with `$env:DATABASE_URL` temporarily set and restored in `finally`), installs the `PosMasterServer` Windows Service (`install-windows-service.ps1` with `-BackupGDriveDir` and `-BackupTaskUser`), and schedules daily encrypted backups at `02:30`. **Immediately copy `C:\POS\keys\backup-age-key.txt` to an offline USB AND print/write down `AGE-SECRET-KEY-1...` in a safe place**—backups cannot be decrypted without it. Verify `/health` over Tailscale from Store 2 and Store 3 and run an initial `backup.ps1`.
+Run **`Empezar-POS.bat`** (or support fallback **`3-Instalar-Servidor-Master.bat`** / `setup-master-production.ps1`) as Administrator on Master. It reads **`DATABASE_URL`** from DPAPI-protected **`C:\POS\keys\master-db.dpapi`** (`secret-store.ps1`, `LocalMachine` scope + strict NTFS ACL) or prompts once securely; secrets are never forwarded on UAC elevation, and `backup.ps1`/`restore.ps1` use temporary process-scoped **`PG*`** env vars cleared in `finally`. It generates **`C:\POS\keys\backup-age-key.txt`**, runs `--bootstrap-admin` (with `$env:DATABASE_URL` restored in `finally`), installs the `PosMasterServer` Windows Service (`install-windows-service.ps1` with `-BackupGDriveDir` and `-BackupTaskUser`), and schedules daily encrypted backups at `02:30` with catch-up via **`-AtLogOn`** (for `-BackupTaskUser`) and **`-StartWhenAvailable`**. Each run atomically updates **`C:\POS\backups\last-backup-status.json`**, which `Empezar-POS.bat -StatusJson` checks to surface `failed` or `missed_user_signed_out` alerts. **Immediately copy `C:\POS\keys\backup-age-key.txt` to an offline USB AND print/write down `AGE-SECRET-KEY-1...` in a safe place**—backups cannot be decrypted without it. Verify `/health` over Tailscale from Store 2 and Store 3 and run an initial `backup.ps1`.
 
 ---
 
@@ -330,7 +341,7 @@ Barra principal: `F1 Venta` · `F2 Clientes` · `F3 Productos` · `F4 Inventario
     -ArchivePath "C:\POS\backups\pos_master_<TIMESTAMP>.dump.zst.age" `
     -AgeIdentityFile "C:\POS\keys\backup-age-key.txt"
   ```
-  Confirmar que el `.dump.zst.age`, `.sha256` y `.manifest.json` también se sincronizaron en `G:\Mi unidad\POS-Backups` (y opcionalmente probar `restore.ps1` en una base temporal `pos_restore_test`).
+  Confirmar que `C:\POS\backups\last-backup-status.json` marca `ok` (sin alerta `missed_user_signed_out` ni `failed`) y que el `.dump.zst.age`, `.sha256` y `.manifest.json` también se sincronizaron en `G:\Mi unidad\POS-Backups` (y opcionalmente probar `restore.ps1` en una base temporal `pos_restore_test`).
 
 ### Español — Plan de Reversión de Emergencia (Rollback a *Abarrotes PDV*)
 Si ocurre un incidente bloqueante el Día 1:

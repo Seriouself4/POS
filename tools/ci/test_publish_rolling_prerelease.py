@@ -320,6 +320,12 @@ class PackagingTests(unittest.TestCase):
                         run_attempt="1",
                     )
 
+    def test_sensitive_path_exact_allowlist(self) -> None:
+        self.assertFalse(pub._is_sensitive_path("tools/production-setup/secret-store.ps1"))
+        self.assertFalse(pub._is_sensitive_path("scripts/secret-store.ps1"))
+        self.assertTrue(pub._is_sensitive_path("foo/secret-store.ps1"))
+        self.assertTrue(pub._is_sensitive_path("tools/production-setup/my-secret.txt"))
+
     def test_package_rejects_oversized_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -1002,6 +1008,32 @@ class WorkflowPolicyTests(unittest.TestCase):
                 self.assertNotIn("${{", block_text, msg="Raw expression found in reusable run block")
                 continue
             i += 1
+
+    def test_reusable_stages_agent_guide_and_kit_metadata(self) -> None:
+        self.assertIn("docs/agent-aided-cutover.md", self.reusable_text)
+        self.assertIn("$prodKit/agent-aided-cutover.md", self.reusable_text)
+        meta_idx = self.reusable_text.find("dist-windows/POS-Production-Kit/kit-metadata.json")
+        pkg_idx = self.reusable_text.find("publish_rolling_prerelease.py package")
+        self.assertGreater(meta_idx, -1)
+        self.assertGreater(pkg_idx, meta_idx)
+        self.assertIn("schema_version = 1", self.reusable_text)
+        self.assertIn("commit_sha     = $env:GITHUB_SHA", self.reusable_text)
+        self.assertIn("built_at_utc", self.reusable_text)
+
+    def test_agent_aided_cutover_relative_links_resolve_in_prod_kit(self) -> None:
+        guide = (REPO_ROOT / "docs" / "agent-aided-cutover.md").read_text(encoding="utf-8")
+        sentinel_set = set(pub.PROD_SENTINELS)
+        links = re.findall(r"\[[^\]]+\]\(([^)]+)\)", guide)
+        self.assertGreater(len(links), 0, msg="Expected at least one relative link in docs/agent-aided-cutover.md")
+        for raw_target in links:
+            if raw_target.startswith(("http://", "https://", "mailto:", "#")):
+                continue
+            rel = raw_target.split("#", 1)[0].strip()
+            if not rel:
+                continue
+            with self.subTest(link=raw_target):
+                self.assertTrue((REPO_ROOT / "docs" / rel).is_file(), msg=f"Link missing under docs/: {rel}")
+                self.assertIn(rel, sentinel_set, msg=f"Link target not packaged in PROD_SENTINELS: {rel}")
 
 
 if __name__ == "__main__":
