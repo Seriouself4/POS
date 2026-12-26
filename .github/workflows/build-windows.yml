@@ -334,9 +334,6 @@ jobs:
           Copy-Item -Force dist-windows/fdb-migrator-win32/README-fbembed.txt "$localKit/fdb-migrator-win32/README-fbembed.txt"
           Copy-Item -Force dist-windows/fdb-migrator-win32/README-fbembed.txt "$prodKit/fdb-migrator-win32/README-fbembed.txt"
 
-          Compress-Archive -Path "$localKit" -DestinationPath "dist-windows/POS-LocalTest.zip" -Force
-          Compress-Archive -Path "$prodKit" -DestinationPath "dist-windows/POS-Production-Kit.zip" -Force
-
       - name: Verify static CRT and Firebird 2.5.9 Win32 bundle
         shell: pwsh
         run: |
@@ -415,6 +412,7 @@ jobs:
         with:
           name: POS-LocalTest
           path: dist-windows/POS-LocalTest/
+          retention-days: 7
           if-no-files-found: error
 
       - name: Upload POS-Production-Kit artifact
@@ -422,11 +420,5 @@ jobs:
         with:
           name: POS-Production-Kit
           path: dist-windows/POS-Production-Kit/
-          if-no-files-found: error
-
-      - name: Upload Windows build artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-artifacts
-          path: dist-windows/
+          retention-days: 7
           if-no-files-found: error
