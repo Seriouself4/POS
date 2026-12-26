@@ -47,7 +47,7 @@ impl Default for LabelPrinterConfig {
             gap_dots: DEFAULT_LABEL_GAP_DOTS,
             x_offset_dots: 0,
             y_offset_dots: 0,
-            rotation: 0,
+            rotation: 2,
             darkness: 10,
         }
     }
@@ -516,7 +516,7 @@ pub fn render_calibration_label(cfg: &LabelPrinterConfig) -> Vec<u8> {
     let info2 = format!("X{} Y{} R{}", cfg.x_offset_dots, cfg.y_offset_dots, cfg.rotation);
     push_text(&mut buf, cfg, 20, 18, 2, 1, 1, &info1);
     push_text(&mut buf, cfg, 20, 38, 2, 1, 1, &info2);
-    push_text(&mut buf, cfg, 270, 24, 3, 2, 2, "$1,250");
+    push_text(&mut buf, cfg, 240, 24, 3, 2, 2, "$1,250");
     push_barcode(&mut buf, cfg, 36, 72, "UE0", 3, 3, 92, "0100032");
     buf.extend_from_slice(b"P1\n");
     buf
@@ -625,30 +625,28 @@ mod tests {
     #[test]
     fn renders_upce_a1_a2_hybrid_epl() {
         let cfg = LabelPrinterConfig::default();
-        let bytes = render_label_epl(
-            &LabelData {
-                barcode: "01000328".into(),
-                label_text: Some("PANTALON NIÑO 32".into()),
-                product_name: "Fallback".into(),
-                size: Some("32".into()),
-                price_cents: 125_000,
-            },
-            &cfg,
-            2,
-        )
-        .unwrap();
+        assert_eq!(cfg.rotation, 2);
+        let sample = LabelData {
+            barcode: "01000328".into(),
+            label_text: Some("PANTALON NIÑO 32".into()),
+            product_name: "Fallback".into(),
+            size: Some("32".into()),
+            price_cents: 125_000,
+        };
+        let bytes = render_label_epl(&sample, &cfg, 2).unwrap();
         let s = String::from_utf8_lossy(&bytes);
         assert!(s.starts_with("N\nI8,A,001\nD10\nq400\nQ200,24\n"));
-        assert!(s.contains("LO16,38,368,2\n"));
-        assert!(s.contains("B36,44,0,UE0,4,4,116,N,\"0100032\"\n"));
-        assert!(s.contains("A68,164,0,4,1,1,N,\"0 100032 8\"\n"));
-        // "$1,250" has length 6 -> Font 2, 2x3 (20/ch) -> x = 388 - 120 = 268
-        assert!(s.contains("A268,44,0,2,2,3,N,\"$1,250\"\n"));
+        // Default 180-degree rotation transforms (x, y) -> (400 - x, 200 - y)
+        assert!(s.contains("LO16,160,368,2\n"));
+        assert!(s.contains("B364,156,2,UE0,4,4,116,N,\"0100032\"\n"));
+        assert!(s.contains("A332,36,2,4,1,1,N,\"0 100032 8\"\n"));
+        // "$1,250" has length 6 -> Font 2, 2x3 (20/ch) -> x = 388 - 120 = 268 -> rx = 400 - 268 = 132
+        assert!(s.contains("A132,156,2,2,2,3,N,\"$1,250\"\n"));
         assert!(!s.contains("PRECIO"));
         assert!(s.ends_with("P2\n"));
         assert!(bytes.contains(&0xD1)); // Ñ in CP1252
 
-        // 5-char price "$320" -> length 4 <= 5 -> Font 3, 2x3 (24/ch) -> x = 388 - 96 = 292
+        // 5-char price "$320" -> length 4 <= 5 -> Font 3, 2x3 (24/ch) -> x = 388 - 96 = 292 -> rx = 108
         let short_price = render_label_epl(
             &LabelData {
                 barcode: "00285360".into(),
@@ -662,30 +660,54 @@ mod tests {
         )
         .unwrap();
         let sp = String::from_utf8_lossy(&short_price);
-        assert!(sp.contains("A292,44,0,3,2,3,N,\"$320\"\n"));
+        assert!(sp.contains("A108,156,2,3,2,3,N,\"$320\"\n"));
+
+        // Explicit 0-degree rotation remains supported with upright coordinates
+        let upright_cfg = LabelPrinterConfig {
+            rotation: 0,
+            ..Default::default()
+        };
+        let upright = render_label_epl(&sample, &upright_cfg, 2).unwrap();
+        let us = String::from_utf8_lossy(&upright);
+        assert!(us.contains("LO16,38,368,2\n"));
+        assert!(us.contains("B36,44,0,UE0,4,4,116,N,\"0100032\"\n"));
+        assert!(us.contains("A68,164,0,4,1,1,N,\"0 100032 8\"\n"));
+        assert!(us.contains("A268,44,0,2,2,3,N,\"$1,250\"\n"));
     }
 
     #[test]
     fn renders_code128_and_rotation_and_calibration() {
         let cfg = LabelPrinterConfig::default();
-        let bytes = render_label_epl(
-            &LabelData {
-                barcode: "AS070601".into(),
-                label_text: Some("CHAMARRA AS070601".into()),
-                product_name: "Chamarra".into(),
-                size: Some("M".into()),
-                price_cents: 249_000,
+        let data = LabelData {
+            barcode: "AS070601".into(),
+            label_text: Some("CHAMARRA AS070601".into()),
+            product_name: "Chamarra".into(),
+            size: Some("M".into()),
+            price_cents: 249_000,
+        };
+        let bytes = render_label_epl(&data, &cfg, 1).unwrap();
+        let s = String::from_utf8_lossy(&bytes);
+        // 101 modules -> narrow=3 -> bx=(400-303)/2=48 -> rotated 180 deg: (400-48, 200-80) = (352, 120)
+        assert!(s.contains("A384,192,2,4,1,1,N,\"CHAMARRA AS070601\"\n"));
+        assert!(s.contains("A384,164,2,3,2,2,N,\"$2,490\"\n"));
+        assert!(s.contains("B352,120,2,1,3,6,78,N,\"AS070601\"\n"));
+        assert!(s.contains("A256,38,2,4,1,1,N,\"AS070601\"\n"));
+
+        // Explicit 0-degree rotation
+        let upright_bytes = render_label_epl(
+            &data,
+            &LabelPrinterConfig {
+                rotation: 0,
+                ..Default::default()
             },
-            &cfg,
             1,
         )
         .unwrap();
-        let s = String::from_utf8_lossy(&bytes);
-        // 101 modules -> narrow=3 -> bx=(400-303)/2=48
-        assert!(s.contains("A16,8,0,4,1,1,N,\"CHAMARRA AS070601\"\n"));
-        assert!(s.contains("A16,36,0,3,2,2,N,\"$2,490\"\n"));
-        assert!(s.contains("B48,80,0,1,3,6,78,N,\"AS070601\"\n"));
-        assert!(s.contains("A144,162,0,4,1,1,N,\"AS070601\"\n"));
+        let us = String::from_utf8_lossy(&upright_bytes);
+        assert!(us.contains("A16,8,0,4,1,1,N,\"CHAMARRA AS070601\"\n"));
+        assert!(us.contains("A16,36,0,3,2,2,N,\"$2,490\"\n"));
+        assert!(us.contains("B48,80,0,1,3,6,78,N,\"AS070601\"\n"));
+        assert!(us.contains("A144,162,0,4,1,1,N,\"AS070601\"\n"));
 
         // 180-degree rotation + offsets
         let rot_cfg = LabelPrinterConfig {
@@ -709,12 +731,13 @@ mod tests {
         .unwrap();
         let rs = String::from_utf8_lossy(&rot_bytes);
         assert!(rs.contains("D12\n"));
-        assert!(rs.contains(",2,UE0,4,4,116,N,\"0028536\"\n"));
+        assert!(rs.contains("B360,158,2,UE0,4,4,116,N,\"0028536\"\n"));
 
         let cal = String::from_utf8_lossy(&render_calibration_label(&rot_cfg)).into_owned();
         assert!(cal.contains("X8,8,2,392,192\n"));
         assert!(cal.contains("q400 Q200,24 D12"));
         assert!(cal.contains("X4 Y-2 R2"));
+        assert!(cal.contains("A156,178,2,3,2,2,N,\"$1,250\"\n"));
         assert!(cal.ends_with("P1\n"));
 
         assert!(render_label_epl(
@@ -779,9 +802,9 @@ mod tests {
                 .unwrap(),
             )
             .into_owned();
-            assert!(epl.contains(&format!(",0,{expected_font},1,1,N,\"")));
+            assert!(epl.contains(&format!(",2,{expected_font},1,1,N,\"")));
             assert!(epl.contains("$450"));
-            assert!(epl.contains("LO16,38,368,2\n"));
+            assert!(epl.contains("LO16,160,368,2\n"));
         }
 
         // >80 chars clamps cleanly to 80

@@ -3063,6 +3063,7 @@ async fn test_print_product_label_headless_validation_grant_and_sink_isolation()
     assert_eq!(state.mock_label_printer.recorded_jobs().len(), 1);
     let epl = String::from_utf8_lossy(&state.mock_label_printer.last_job().unwrap()).to_string();
     assert!(epl.contains("N\n"));
+    assert!(epl.contains(",2,UE0,"));
     assert!(epl.contains("P3\n"));
     assert!(epl.contains("PANT STRETCH 32"));
     assert!(state.mock_printer.recorded_jobs().is_empty());
@@ -3073,6 +3074,9 @@ async fn test_label_printer_config_persistence_clamping_and_printer_grant() {
     let state = AppState::open_in_memory().unwrap();
     {
         let conn = state.conn().unwrap();
+        let initial = load_label_printer_config(&conn).unwrap();
+        assert_eq!(initial.config.rotation, 2);
+
         let err = save_label_printer_config(
             &conn,
             &LabelPrinterConfigDto {
@@ -3125,7 +3129,7 @@ async fn test_label_printer_config_persistence_clamping_and_printer_grant() {
             gap_dots: 24,
             x_offset_dots: 4,
             y_offset_dots: -6,
-            rotation: 1,
+            rotation: 0,
             darkness: 8,
         },
     )
@@ -3135,10 +3139,12 @@ async fn test_label_printer_config_persistence_clamping_and_printer_grant() {
     assert_eq!(status.label_printer.height_dots, 240);
     assert_eq!(status.label_printer.x_offset_dots, 4);
     assert_eq!(status.label_printer.y_offset_dots, -6);
+    assert_eq!(status.label_printer.rotation, 0);
 
     print_label_calibration_test_headless(&state).unwrap();
     assert_eq!(state.mock_label_printer.recorded_jobs().len(), 1);
     let cal = String::from_utf8_lossy(&state.mock_label_printer.last_job().unwrap()).to_string();
+    assert!(cal.contains("X4 Y-6 R0"));
     assert!(cal.contains("P1\n"));
     assert!(state.mock_printer.recorded_jobs().is_empty());
 }

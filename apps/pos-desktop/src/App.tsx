@@ -54,7 +54,7 @@ const DEFAULT_STORE_STATUS: StoreStatusDto = {
     gapDots: 24,
     xOffsetDots: 0,
     yOffsetDots: 0,
-    rotation: 0,
+    rotation: 2,
     darkness: 8,
   },
 };

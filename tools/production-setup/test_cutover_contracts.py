@@ -15,7 +15,12 @@ import publish_rolling_prerelease as pub  # noqa: E402
 
 PROD_SETUP_DIR = REPO_ROOT / "tools" / "production-setup"
 MASTER_SCRIPTS_DIR = REPO_ROOT / "apps" / "master-server" / "scripts"
+LOCAL_TEST_DIR = REPO_ROOT / "tools" / "local-test"
 PS1_DIRS = (PROD_SETUP_DIR, MASTER_SCRIPTS_DIR)
+ALL_PS1_DIRS = (PROD_SETUP_DIR, MASTER_SCRIPTS_DIR, LOCAL_TEST_DIR)
+PS_SCOPE_PREFIXES = frozenset(
+    {"env", "script", "global", "local", "private", "using", "variable", "function"}
+)
 
 MUTATING_CMDLETS = (
     "Set-Content",
@@ -49,6 +54,180 @@ def _iter_ps1_files() -> list[Path]:
     for directory in PS1_DIRS:
         files.extend(sorted(directory.glob("*.ps1")))
     return files
+
+
+def _iter_all_ps1_files() -> list[Path]:
+    files: list[Path] = []
+    for directory in ALL_PS1_DIRS:
+        files.extend(sorted(directory.glob("*.ps1")))
+    return files
+
+
+UNBRACED_VAR_INTERP_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)([?:])")
+
+
+def _find_unbraced_var_interpolations(text: str) -> list[tuple[int, str]]:
+    """Find unbraced `$Var?` or `$Var:` inside PowerShell double-quoted strings and here-strings."""
+    hits: list[tuple[int, str]] = []
+    i = 0
+    n = len(text)
+    line_no = 1
+    in_block_comment = False
+    in_line_comment = False
+    in_single = False
+    in_double = False
+    in_here_single = False
+    in_here_double = False
+    subexpr_stack: list[list[object]] = []  # [outer_mode, paren_depth]
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+
+        if in_block_comment:
+            if ch == "#" and nxt == ">":
+                in_block_comment = False
+                i += 2
+                continue
+            if ch == "\n":
+                line_no += 1
+            i += 1
+            continue
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+                line_no += 1
+            i += 1
+            continue
+
+        if in_here_single:
+            if ch == "\n":
+                line_no += 1
+                if text[i + 1 : i + 3] == "'@":
+                    in_here_single = False
+                    i += 3
+                    continue
+            i += 1
+            continue
+
+        if in_here_double:
+            if ch == "`" and i + 1 < n:
+                if nxt == "\n":
+                    line_no += 1
+                i += 2
+                continue
+            if ch == "\n":
+                line_no += 1
+                if text[i + 1 : i + 3] == '"@':
+                    in_here_double = False
+                    i += 3
+                    continue
+                i += 1
+                continue
+            if ch == "$" and nxt == "(":
+                subexpr_stack.append(["here_double", 1])
+                in_here_double = False
+                i += 2
+                continue
+            if ch == "$":
+                match = UNBRACED_VAR_INTERP_RE.match(text, i)
+                if match:
+                    var_name, punct = match.group(1), match.group(2)
+                    if not (punct == ":" and var_name.lower() in PS_SCOPE_PREFIXES):
+                        hits.append((line_no, match.group(0)))
+                    i = match.end()
+                    continue
+            i += 1
+            continue
+
+        if in_single:
+            if ch == "'" and nxt == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            elif ch == "\n":
+                line_no += 1
+            i += 1
+            continue
+
+        if in_double:
+            if ch == "`" and i + 1 < n:
+                if nxt == "\n":
+                    line_no += 1
+                i += 2
+                continue
+            if ch == '"' and nxt == '"':
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+                i += 1
+                continue
+            if ch == "\n":
+                line_no += 1
+                i += 1
+                continue
+            if ch == "$" and nxt == "(":
+                subexpr_stack.append(["double", 1])
+                in_double = False
+                i += 2
+                continue
+            if ch == "$":
+                match = UNBRACED_VAR_INTERP_RE.match(text, i)
+                if match:
+                    var_name, punct = match.group(1), match.group(2)
+                    if not (punct == ":" and var_name.lower() in PS_SCOPE_PREFIXES):
+                        hits.append((line_no, match.group(0)))
+                    i = match.end()
+                    continue
+            i += 1
+            continue
+
+        # Normal code context
+        if ch == "<" and nxt == "#":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "#":
+            in_line_comment = True
+            i += 1
+            continue
+        if ch == "@" and nxt == "'":
+            in_here_single = True
+            i += 2
+            continue
+        if ch == "@" and nxt == '"':
+            in_here_double = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if subexpr_stack:
+            if ch == "(":
+                subexpr_stack[-1][1] = int(subexpr_stack[-1][1]) + 1
+            elif ch == ")":
+                depth = int(subexpr_stack[-1][1]) - 1
+                if depth == 0:
+                    mode = subexpr_stack.pop()[0]
+                    if mode == "double":
+                        in_double = True
+                    else:
+                        in_here_double = True
+                else:
+                    subexpr_stack[-1][1] = depth
+        if ch == "\n":
+            line_no += 1
+        i += 1
+
+    return hits
 
 
 def _strip_ps_comments_and_strings(text: str) -> tuple[str, str]:
@@ -355,6 +534,35 @@ class CutoverContractTests(unittest.TestCase):
         for cmd in MUTATING_CMDLETS:
             with self.subTest(cmdlet=cmd):
                 self.assertNotRegex(no_comments, rf"(?i)\b{re.escape(cmd)}\b")
+
+    def test_no_unbraced_var_question_or_colon_in_double_quoted_strings(self) -> None:
+        # Sanity-check lexer on positive and negative synthetic samples.
+        sample = (
+            '# comment "$Ignored?"\n'
+            "<# block \"$AlsoIgnored:\" #>\n"
+            "'single $SingleIgnored? $SingleColon:'\n"
+            '"escaped `$Escaped? `$Escaped: braced ${Ok}? ${Ok}: scope $env:PATH $script:Foo"\n'
+            '"bad $StoreLabel? and $Other:"\n'
+            '@"\n'
+            'here $HereBad? `$HereEscaped: $global:Ok\n'
+            '"@\n'
+        )
+        self.assertEqual(
+            _find_unbraced_var_interpolations(sample),
+            [(5, "$StoreLabel?"), (5, "$Other:"), (7, "$HereBad?")],
+        )
+
+        ps1_files = _iter_all_ps1_files()
+        self.assertGreater(len(ps1_files), 0)
+        for path in ps1_files:
+            text = path.read_bytes().decode("utf-8-sig")
+            rel = str(path.relative_to(REPO_ROOT))
+            with self.subTest(file=rel):
+                self.assertEqual(
+                    _find_unbraced_var_interpolations(text),
+                    [],
+                    msg=f"Unbraced $Var? or $Var: in double-quoted string in {rel}",
+                )
 
     def test_agent_aided_cutover_links_resolve_in_docs_and_kit_root(self) -> None:
         guide = (REPO_ROOT / "docs" / "agent-aided-cutover.md").read_text(encoding="utf-8")

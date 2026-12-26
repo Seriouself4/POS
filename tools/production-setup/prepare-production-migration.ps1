@@ -451,7 +451,7 @@ function Resolve-StoreFdb {
             }
             Write-Host ""
             Write-Host "[$StoreLabel] Archivo detectado en '$ResolvedKitRoot': $detected" -ForegroundColor Cyan
-            $useDetected = Read-Host "¿Usar este archivo para $StoreLabel? [S/n] (Enter = Sí)"
+            $useDetected = Read-Host "¿Usar este archivo para ${StoreLabel}? [S/n] (Enter = Sí)"
             if ([string]::IsNullOrWhiteSpace($useDetected) -or $useDetected -match '^[SsYy]$') {
                 return $detected
             }

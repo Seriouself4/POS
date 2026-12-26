@@ -474,4 +474,62 @@ describe('ConfigView label printer section', () => {
       expect(mockedIpc.printLabelCalibrationTest).toHaveBeenCalledTimes(1),
     );
   });
+
+  it('defaults rotation select to 2 (180°) when labelPrinter is undefined and allows saving explicit rotation 0', async () => {
+    const statusWithoutLabelPrinter = {
+      ...STORE_STATUS,
+      labelPrinter: undefined,
+    } as unknown as StoreStatusDto;
+    const onStatusUpdated = vi.fn();
+    mockedIpc.updateLabelPrinterConfig.mockResolvedValueOnce({
+      ...STORE_STATUS,
+      labelPrinter: {
+        labelPrinterName: '',
+        widthDots: 400,
+        heightDots: 200,
+        gapDots: 24,
+        xOffsetDots: 0,
+        yOffsetDots: 0,
+        rotation: 0,
+        darkness: 8,
+      },
+    });
+
+    render(
+      <Grants.Provider value={['printer']}>
+        <ConfigView
+          storeStatus={statusWithoutLabelPrinter}
+          onStatusUpdated={onStatusUpdated}
+          onNotify={vi.fn()}
+        />
+      </Grants.Provider>,
+    );
+
+    const rotationSelect = screen.getByLabelText(
+      'Rotación',
+    ) as HTMLSelectElement;
+    expect(rotationSelect.value).toBe('2');
+
+    fireEvent.change(rotationSelect, { target: { value: '0' } });
+    expect(rotationSelect.value).toBe('0');
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Guardar impresora de etiquetas' }),
+    );
+    await waitFor(() =>
+      expect(mockedIpc.updateLabelPrinterConfig).toHaveBeenCalledWith({
+        config: {
+          labelPrinterName: '',
+          widthDots: 400,
+          heightDots: 200,
+          gapDots: 24,
+          xOffsetDots: 0,
+          yOffsetDots: 0,
+          rotation: 0,
+          darkness: 8,
+        },
+      }),
+    );
+    expect(onStatusUpdated).toHaveBeenCalled();
+  });
 });

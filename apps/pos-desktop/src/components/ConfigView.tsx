@@ -80,7 +80,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
     String(storeStatus.labelPrinter?.yOffsetDots ?? 0),
   );
   const [labelRotation, setLabelRotation] = useState(
-    String(storeStatus.labelPrinter?.rotation ?? 0),
+    String(storeStatus.labelPrinter?.rotation ?? 2),
   );
   const [labelDarkness, setLabelDarkness] = useState(
     String(storeStatus.labelPrinter?.darkness ?? 8),

@@ -684,7 +684,7 @@ mod tests {
         send_test_label(&mut sink).unwrap();
         assert_eq!(sink.sent_jobs.len(), 1);
         let job = String::from_utf8_lossy(&sink.sent_jobs[0]);
-        assert!(job.contains("UE0,4,4,116,N,\"0023036\""));
+        assert!(job.contains("B364,156,2,UE0,4,4,116,N,\"0023036\""));
         assert!(job.contains("$439"));
         assert!(job.ends_with("P1\n"));
     }
