@@ -911,7 +911,8 @@ $resume = $false
 if ($effectiveMode -eq "Interactive" -and -not $NonInteractive -and $initial.stage -eq "plan_approved" -and $initial.apply_state -eq "idle") {
     try {
         Assert-ApprovedInputs
-        $resume = (Read-Host "Continuar con la migración aprobada (S/N)") -match '^[SsYy]$'
+        Write-Host -NoNewline "Continuar con la migración aprobada (S/N): "
+        $resume = (Read-Host) -match '^[SsYy]$'
     } catch {
         Write-Warning ("La aprobación ya no coincide con los archivos o el plan (" + $_.Exception.Message + "). Inspeccione las tres exportaciones otra vez.")
     }
