@@ -11,6 +11,7 @@ param()
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch {}
 
 $scriptDir = $PSScriptRoot
 $startScript = Join-Path $scriptDir "start-pos-cutover.ps1"
@@ -188,6 +189,7 @@ function Invoke-StartFixture {
     $exitCode = 0
     $outText = ""
     try {
+        $global:LASTEXITCODE = 0
         $outText = (& $startScript @Params 2>&1 | Out-String)
         $exitCode = $LASTEXITCODE
     } catch {
@@ -375,15 +377,17 @@ try {
         $fx = New-ApprovedPlanFixture -WorkDir $work
 
         # Valid baseline passes DryRun Apply
-        $validOut = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ApprovalPath $fx.ApprovalPath -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
+        $global:LASTEXITCODE = 0
+        $validOut = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ApprovalPath $fx.ApprovalPath -ServerUrl "http://100.64.0.10:8080" *>&1 | Out-String)
         $allCapturedOutput.Add($validOut)
-        Assert-Condition ($LASTEXITCODE -eq 0 -and $validOut -match "\[DRY-RUN\]") "Valid approved plan should pass Apply -DryRun"
+        Assert-Condition ($LASTEXITCODE -eq 0 -and $validOut -match "\[DRY-RUN\]") ("Valid approved plan should pass Apply -DryRun (exit={0}, out={1})" -f $LASTEXITCODE, $validOut)
 
         # Tamper cleanup-review.csv
         Set-Content -LiteralPath $fx.CleanupReviewPath -Value "sku,action`nA1,delete" -Encoding UTF8
         $tamperedBlocked = $false
         try {
-            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ApprovalPath $fx.ApprovalPath -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
+            $global:LASTEXITCODE = 0
+            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ApprovalPath $fx.ApprovalPath -ServerUrl "http://100.64.0.10:8080" *>&1 | Out-String)
             $allCapturedOutput.Add($out)
             if ($LASTEXITCODE -ne 0) { $tamperedBlocked = $true }
         } catch {
@@ -397,7 +401,8 @@ try {
         Set-Content -LiteralPath $fx.CleanupApprovedPath -Value "sku,action`nA1,override" -Encoding UTF8
         $unexpectedBlocked = $false
         try {
-            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ApprovalPath $fx.ApprovalPath -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
+            $global:LASTEXITCODE = 0
+            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ApprovalPath $fx.ApprovalPath -ServerUrl "http://100.64.0.10:8080" *>&1 | Out-String)
             $allCapturedOutput.Add($out)
             if ($LASTEXITCODE -ne 0) { $unexpectedBlocked = $true }
         } catch {
@@ -652,8 +657,8 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
         $resumeCode = $LASTEXITCODE
         $allCapturedOutput.Add($resumeOut)
         Assert-Condition ($resumeCode -eq 0) ("Interactive approved-plan resume failed with exit {0}: {1}" -f $resumeCode, $resumeOut)
-        Assert-Condition ($resumeOut -match "Continuar con la migración aprobada") "Interactive resume must prompt to continue approved migration"
-        Assert-Condition ($resumeOut -match "\[DRY-RUN\]") "Interactive resume with S must enter Apply DryRun"
+        Assert-Condition ($resumeOut -match "Continuar con la migración aprobada") ("Interactive resume must prompt to continue approved migration, got: {0}" -f $resumeOut)
+        Assert-Condition ($resumeOut -match "\[DRY-RUN\]") ("Interactive resume with S must enter Apply DryRun, got: {0}" -f $resumeOut)
 
         # 11b. Source FDB hash mismatch invalidates plan (Interactive warning + Apply rejection)
         $origStore2 = Get-Content -LiteralPath $fx.Store2RawPath -Raw
@@ -665,7 +670,8 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
 
         $srcBlocked = $false
         try {
-            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
+            $global:LASTEXITCODE = 0
+            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ServerUrl "http://100.64.0.10:8080" *>&1 | Out-String)
             $allCapturedOutput.Add($out)
             if ($LASTEXITCODE -ne 0 -and $out -match "store2") { $srcBlocked = $true }
         } catch {
@@ -680,7 +686,8 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
         Write-AtomicUtf8File -Path $fx.PlanManifestPath -Content '{"schema_version":1,"cleanup_mode":"tampered"}' -Context "plan-manifest.json"
         $manifestBlocked = $false
         try {
-            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
+            $global:LASTEXITCODE = 0
+            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ServerUrl "http://100.64.0.10:8080" *>&1 | Out-String)
             $allCapturedOutput.Add($out)
             if ($LASTEXITCODE -ne 0 -and $out -match "plan o las decisiones") { $manifestBlocked = $true }
         } catch {
@@ -696,7 +703,8 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
         Write-CutoverState -WorkDir $work -State $badState | Out-Null
         $targetBlocked = $false
         try {
-            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
+            $global:LASTEXITCODE = 0
+            $out = (& $prepScript -Mode Apply -NonInteractive -DryRun -WorkDir $work -KitRoot $kitDir -ServerUrl "http://100.64.0.10:8080" *>&1 | Out-String)
             $allCapturedOutput.Add($out)
             if ($LASTEXITCODE -ne 0 -and $out -match "otra tienda") { $targetBlocked = $true }
         } catch {
