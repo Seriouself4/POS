@@ -182,6 +182,26 @@ function Invoke-StatusFixture {
     return ($raw | ConvertFrom-Json)
 }
 
+function Invoke-ChildPowershell {
+    param(
+        [string]$InputText = "",
+        [string[]]$Arguments
+    )
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $global:LASTEXITCODE = 0
+        $out = ($InputText | & powershell.exe -NoProfile -ExecutionPolicy Bypass @Arguments 2>&1 | Out-String)
+        $code = $LASTEXITCODE
+        return [PSCustomObject][ordered]@{
+            ExitCode = $code
+            Output   = $out
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Invoke-StartFixture {
     param(
         [hashtable]$Params
@@ -653,8 +673,9 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
         $fx = New-ApprovedPlanFixture -WorkDir $work
 
         # 11a. Valid approved plan resumes in Interactive mode when user answers "S"
-        $resumeOut = ("S" | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $prepScript -Mode Interactive -DryRun -WorkDir $work -KitRoot $kitDir -ServerUrl "http://100.64.0.10:8080" 2>&1 | Out-String)
-        $resumeCode = $LASTEXITCODE
+        $resumeRes = Invoke-ChildPowershell -InputText "S" -Arguments @("-File", $prepScript, "-Mode", "Interactive", "-DryRun", "-WorkDir", $work, "-KitRoot", $kitDir, "-ServerUrl", "http://100.64.0.10:8080")
+        $resumeOut = $resumeRes.Output
+        $resumeCode = $resumeRes.ExitCode
         $allCapturedOutput.Add($resumeOut)
         Assert-Condition ($resumeCode -eq 0) ("Interactive approved-plan resume failed with exit {0}: {1}" -f $resumeCode, $resumeOut)
         Assert-Condition ($resumeOut -match "Continuar con la migración aprobada") ("Interactive resume must prompt to continue approved migration, got: {0}" -f $resumeOut)
@@ -664,7 +685,8 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
         $origStore2 = Get-Content -LiteralPath $fx.Store2RawPath -Raw
         Set-Content -LiteralPath $fx.Store2RawPath -Value "tampered-store2-fdb-bytes" -Encoding UTF8
         $missingMasterStop = Join-Path $work "nonexistent-master-stop-inspect.fdb"
-        $warnOut = ("" | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $prepScript -Mode Interactive -DryRun -WorkDir $work -KitRoot $kitDir -MasterFdb $missingMasterStop -Store2Fdb $missingMasterStop -Store3Fdb $missingMasterStop 2>&1 | Out-String)
+        $warnRes = Invoke-ChildPowershell -InputText "" -Arguments @("-File", $prepScript, "-Mode", "Interactive", "-DryRun", "-WorkDir", $work, "-KitRoot", $kitDir, "-MasterFdb", $missingMasterStop, "-Store2Fdb", $missingMasterStop, "-Store3Fdb", $missingMasterStop)
+        $warnOut = $warnRes.Output
         $allCapturedOutput.Add($warnOut)
         Assert-Condition ($warnOut -match "La aprobación ya no coincide con los archivos o el plan" -and $warnOut -match "Cambió la base de store2") ("Interactive invalidation must report source hash mismatch, got: {0}" -f $warnOut)
 
@@ -797,19 +819,22 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
         # 13b. Live non-admin -NonInteractive guard verification when running unelevated
         $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
         if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-            $mOut = ("" | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $masterSetupScript -NonInteractive 2>&1 | Out-String)
-            $mCode = $LASTEXITCODE
+            $mRes = Invoke-ChildPowershell -InputText "" -Arguments @("-File", $masterSetupScript, "-NonInteractive")
+            $mOut = $mRes.Output
+            $mCode = $mRes.ExitCode
             $allCapturedOutput.Add($mOut)
             Assert-Condition ($mCode -eq 5) ("Non-admin setup-master-production.ps1 -NonInteractive must exit 5, got {0}" -f $mCode)
 
             $uacWork = Join-Path $tempRoot "s13-uac-work"
-            $pOut = ("" | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $prepScript -Mode Apply -NonInteractive -WorkDir $uacWork -KitRoot $kitDir 2>&1 | Out-String)
-            $pCode = $LASTEXITCODE
+            $pRes = Invoke-ChildPowershell -InputText "" -Arguments @("-File", $prepScript, "-Mode", "Apply", "-NonInteractive", "-WorkDir", $uacWork, "-KitRoot", $kitDir)
+            $pOut = $pRes.Output
+            $pCode = $pRes.ExitCode
             $allCapturedOutput.Add($pOut)
             Assert-Condition ($pCode -ne 0 -and $pOut -match "Administrador") "Non-admin prepare-production-migration.ps1 -NonInteractive must fail fast without UAC"
 
-            $rOut = ("" | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $reconcileScript -NonInteractive -StoreCode "store2" -WorkDir $uacWork 2>&1 | Out-String)
-            $rCode = $LASTEXITCODE
+            $rRes = Invoke-ChildPowershell -InputText "" -Arguments @("-File", $reconcileScript, "-NonInteractive", "-StoreCode", "store2", "-WorkDir", $uacWork)
+            $rOut = $rRes.Output
+            $rCode = $rRes.ExitCode
             $allCapturedOutput.Add($rOut)
             Assert-Condition ($rCode -ne 0 -and $rOut -match "Administrador") "Non-admin reconcile-staggered-store.ps1 -NonInteractive must fail fast without UAC"
         }
