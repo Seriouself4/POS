@@ -210,8 +210,8 @@ function Ensure-FirebirdWin32Dlls {
         if (-not (Test-Path -LiteralPath $fbclientInMigrator -PathType Leaf)) {
             Copy-Item -LiteralPath $fbembedInMigrator -Destination $fbclientInMigrator -Force
         }
-        if ((Test-Firebird13FilesPresent -TargetDir $MigratorDir).Count -eq 0) {
-            if ((Test-Firebird13FilesPresent -TargetDir $FbembedDir).Count -gt 0) {
+        if (@(Test-Firebird13FilesPresent -TargetDir $MigratorDir).Count -eq 0) {
+            if (@(Test-Firebird13FilesPresent -TargetDir $FbembedDir).Count -gt 0) {
                 Copy-FirebirdRuntimeFiles -SourceDir $MigratorDir -TargetDir $FbembedDir
             }
             return
@@ -231,7 +231,7 @@ function Ensure-FirebirdWin32Dlls {
         if (Test-Path -LiteralPath (Join-Path $dir "fbembed.dll") -PathType Leaf) {
             Copy-FirebirdRuntimeFiles -SourceDir $dir -TargetDir $FbembedDir
             Copy-FirebirdRuntimeFiles -SourceDir $dir -TargetDir $MigratorDir
-            if ((Test-Firebird13FilesPresent -TargetDir $MigratorDir).Count -eq 0) {
+            if (@(Test-Firebird13FilesPresent -TargetDir $MigratorDir).Count -eq 0) {
                 return
             }
         }

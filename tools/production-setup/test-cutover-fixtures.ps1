@@ -316,6 +316,7 @@ try {
             StoreCode          = "master"
             ProbeOverridesPath = $ovPath
             NonInteractive     = $true
+            DryRun             = $true
         }
         Assert-Condition ($run.ExitCode -eq 3) "Expected exit 3 for MISSING_DEPS_NO_WINGET, got $($run.ExitCode)"
         Add-FixtureResult -Name "1. No winget (offline match + Spanish blocker)" -Passed $true
@@ -455,6 +456,7 @@ Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $work "migration/sqlit
             StoreCode          = "master"
             ProbeOverridesPath = $ovPath
             NonInteractive     = $true
+            DryRun             = $true
         }
         Assert-Condition ($run.ExitCode -eq 3) "Interrupted Apply must block re-run with exit 3, got $($run.ExitCode)"
         Add-FixtureResult -Name "6. Interrupted Apply blocks re-run (APPLY_INTERRUPTED)" -Passed $true
@@ -632,6 +634,7 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
             StoreCode          = "master"
             ProbeOverridesPath = $ovPath
             NonInteractive     = $true
+            DryRun             = $true
         }
         Assert-Condition ($run.ExitCode -eq 3) "Existing live install must block overwrite with exit 3, got $($run.ExitCode)"
         Add-FixtureResult -Name "10. Existing live DB & service (EXISTING_LIVE_INSTALL)" -Passed $true
@@ -831,6 +834,7 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
                 StoreCode          = "master"
                 ProbeOverridesPath = $bOvPath
                 NonInteractive     = $true
+                DryRun             = $true
             }
             Assert-Condition ($bRun.ExitCode -eq 0) ("Completed Blanco recovery (desktop_live_db={0}) failed with exit {1}: {2}" -f $desktopLive, $bRun.ExitCode, $bRun.Output)
             Assert-Condition ($bRun.Output -notmatch "property .+ cannot be found") "Completed Blanco recovery hit StrictMode property error"

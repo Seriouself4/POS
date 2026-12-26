@@ -416,8 +416,8 @@ function Ensure-FirebirdWin32Dlls {
         if (-not (Test-Path -LiteralPath $fbclientInMigrator -PathType Leaf)) {
             Copy-Item -LiteralPath $fbembedInMigrator -Destination $fbclientInMigrator -Force
         }
-        if ((Test-Firebird13FilesPresent -TargetDir $MigratorDir).Count -eq 0) {
-            if ((Test-Firebird13FilesPresent -TargetDir $FbembedDir).Count -gt 0) {
+        if (@(Test-Firebird13FilesPresent -TargetDir $MigratorDir).Count -eq 0) {
+            if (@(Test-Firebird13FilesPresent -TargetDir $FbembedDir).Count -gt 0) {
                 Copy-FirebirdRuntimeFiles -SourceDir $MigratorDir -TargetDir $FbembedDir
             }
             return
@@ -436,7 +436,7 @@ function Ensure-FirebirdWin32Dlls {
         if (Test-Path -LiteralPath (Join-Path $dir "fbembed.dll") -PathType Leaf) {
             Copy-FirebirdRuntimeFiles -SourceDir $dir -TargetDir $FbembedDir
             Copy-FirebirdRuntimeFiles -SourceDir $dir -TargetDir $MigratorDir
-            if ((Test-Firebird13FilesPresent -TargetDir $MigratorDir).Count -eq 0) {
+            if (@(Test-Firebird13FilesPresent -TargetDir $MigratorDir).Count -eq 0) {
                 return
             }
         }
@@ -842,7 +842,7 @@ function Assert-ApprovedInputs {
         (Get-FileSha256Lower -Path $reviewCsv) -ne $approved.cleanup_review_sha256 -or
         (Get-OptionalApprovalCsvSha -PlanDir $planDir) -ne $approved.cleanup_approved_sha256 -or
         $approved.no_post_freeze_sales_confirmed -ne $true -or $approved.cleanup_mode -ne "catalog_cleanup" -or
-        $approved.build_commit -ne $effectiveBuildCommit -or $approved.input_hashes.Count -ne 3) {
+        $approved.build_commit -ne $effectiveBuildCommit -or @($approved.input_hashes).Count -ne 3) {
         throw "El plan o las decisiones de limpieza cambiaron. Repita la inspección."
     }
     foreach ($code in $storeCodes) {
