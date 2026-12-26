@@ -659,7 +659,7 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
         $origStore2 = Get-Content -LiteralPath $fx.Store2RawPath -Raw
         Set-Content -LiteralPath $fx.Store2RawPath -Value "tampered-store2-fdb-bytes" -Encoding UTF8
         $missingMasterStop = Join-Path $work "nonexistent-master-stop-inspect.fdb"
-        $warnOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $prepScript -Mode Interactive -DryRun -WorkDir $work -KitRoot $kitDir -MasterFdb $missingMasterStop 2>&1 | Out-String)
+        $warnOut = ("" | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $prepScript -Mode Interactive -DryRun -WorkDir $work -KitRoot $kitDir -MasterFdb $missingMasterStop -Store2Fdb $missingMasterStop -Store3Fdb $missingMasterStop 2>&1 | Out-String)
         $allCapturedOutput.Add($warnOut)
         Assert-Condition ($warnOut -match "La aprobación ya no coincide con los archivos o el plan" -and $warnOut -match "Cambió la base de store2") ("Interactive invalidation must report source hash mismatch, got: {0}" -f $warnOut)
 
@@ -789,18 +789,18 @@ if ($args -contains "private-value" -or ($input | Out-String).Trim() -ne "privat
         # 13b. Live non-admin -NonInteractive guard verification when running unelevated
         $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
         if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-            $mOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $masterSetupScript -NonInteractive 2>&1 | Out-String)
+            $mOut = ("" | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $masterSetupScript -NonInteractive 2>&1 | Out-String)
             $mCode = $LASTEXITCODE
             $allCapturedOutput.Add($mOut)
             Assert-Condition ($mCode -eq 5) ("Non-admin setup-master-production.ps1 -NonInteractive must exit 5, got {0}" -f $mCode)
 
             $uacWork = Join-Path $tempRoot "s13-uac-work"
-            $pOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $prepScript -Mode Apply -NonInteractive -WorkDir $uacWork -KitRoot $kitDir 2>&1 | Out-String)
+            $pOut = ("" | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $prepScript -Mode Apply -NonInteractive -WorkDir $uacWork -KitRoot $kitDir 2>&1 | Out-String)
             $pCode = $LASTEXITCODE
             $allCapturedOutput.Add($pOut)
             Assert-Condition ($pCode -ne 0 -and $pOut -match "Administrador") "Non-admin prepare-production-migration.ps1 -NonInteractive must fail fast without UAC"
 
-            $rOut = (& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $reconcileScript -NonInteractive -StoreCode "store2" -WorkDir $uacWork 2>&1 | Out-String)
+            $rOut = ("" | & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $reconcileScript -NonInteractive -StoreCode "store2" -WorkDir $uacWork 2>&1 | Out-String)
             $rCode = $LASTEXITCODE
             $allCapturedOutput.Add($rOut)
             Assert-Condition ($rCode -ne 0 -and $rOut -match "Administrador") "Non-admin reconcile-staggered-store.ps1 -NonInteractive must fail fast without UAC"

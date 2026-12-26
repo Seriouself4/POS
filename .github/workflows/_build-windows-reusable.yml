@@ -24,6 +24,7 @@ jobs:
           persist-credentials: false
 
       - name: Check production scripts and launchers on Windows PowerShell 5.1
+        timeout-minutes: 5
         shell: powershell
         run: |
           Set-StrictMode -Version Latest

@@ -53,7 +53,7 @@ function Select-FileViaDialog {
         [string]$InitialDirectory = "C:\"
     )
 
-    if (-not [Environment]::UserInteractive) { return $null }
+    if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected -or $env:CI -eq 'true') { return $null }
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         $dialog = New-Object System.Windows.Forms.OpenFileDialog
@@ -88,7 +88,7 @@ function Select-FolderViaDialog {
         [string]$InitialDirectory = "C:\"
     )
 
-    if (-not [Environment]::UserInteractive) { return $null }
+    if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected -or $env:CI -eq 'true') { return $null }
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -927,7 +927,7 @@ if ($effectiveMode -eq "Interactive" -and -not $NonInteractive -and $initial.sta
 Write-Host "Seleccione una exportación por tienda. Confirme la asignación antes de aplicar."
         $rawHashes = @{}
 
-            $fdbSources = @{
+            $fdbSources = [ordered]@{
                 master = Resolve-StoreFdb -StoreKey "master" -StoreLabel "Blanco (master)" -ExplicitPath $MasterFdb -ResolvedKitRoot $resolvedKitRoot -NoPrompt:$NonInteractive
                 store2 = Resolve-StoreFdb -StoreKey "store2" -StoreLabel "Gómez Palacio (store2)" -ExplicitPath $Store2Fdb -ResolvedKitRoot $resolvedKitRoot -NoPrompt:$NonInteractive
                 store3 = Resolve-StoreFdb -StoreKey "store3" -StoreLabel "Carranza (store3)" -ExplicitPath $Store3Fdb -ResolvedKitRoot $resolvedKitRoot -NoPrompt:$NonInteractive

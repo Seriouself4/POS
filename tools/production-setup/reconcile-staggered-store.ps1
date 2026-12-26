@@ -72,7 +72,7 @@ function Select-FileViaDialog {
         [string]$InitialDirectory = "C:\"
     )
 
-    if (-not [Environment]::UserInteractive) { return $null }
+    if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected -or $env:CI -eq 'true') { return $null }
     try {
         Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
         $dialog = New-Object System.Windows.Forms.OpenFileDialog
