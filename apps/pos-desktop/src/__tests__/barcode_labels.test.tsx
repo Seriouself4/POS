@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { CatalogView } from '../components/CatalogView';
 import { ConfigView } from '../components/ConfigView';
 import { BarcodeLabelPreview } from '../components/BarcodeLabelPreview';
@@ -33,6 +33,7 @@ vi.mock('../lib/ipc', () => ({
   updateLabelPrinterConfig: vi.fn(),
   printLabelCalibrationTest: vi.fn(),
   searchProducts: vi.fn(),
+  getProductSiblings: vi.fn(),
   upsertProduct: vi.fn(),
   listInventory: vi.fn(),
   listProductStoreInventories: vi.fn(),
@@ -273,6 +274,9 @@ describe('barcodeSvg helpers and layouts', () => {
 describe('CatalogView label panel', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockedIpc.getProductSiblings.mockResolvedValue({
+      color: '', previousId: null, nextId: null, sameColor: [], otherColors: [],
+    });
     mockedIpc.searchProducts.mockResolvedValue([SAVED_PRODUCT]);
     mockedIpc.listProductStoreInventories.mockResolvedValue([]);
     mockedIpc.completeProducts.mockResolvedValue({
@@ -305,13 +309,172 @@ describe('CatalogView label panel', () => {
       barcode: '02884200',
       symbology: 'upc_e',
     });
-    mockedIpc.printProductLabel.mockResolvedValue({
-      copies: 3,
+    mockedIpc.printProductLabel.mockImplementation(async ({ copies }) => ({
+      copies,
       symbology: 'upc_e',
       printerName: 'ZEBRA-LP2824',
       effectiveLabelText: 'CAMISA OXFORD M',
       formattedPrice: '$499',
+    }));
+  });
+
+  const small = { ...SAVED_PRODUCT, id: 'small', size: 'S', barcode: '00285361' };
+  const large = { ...SAVED_PRODUCT, id: 'large', size: 'L', barcode: '00285362' };
+
+  async function openSizes() {
+    const products = [small, SAVED_PRODUCT, large];
+    mockedIpc.getProductSiblings.mockImplementation(async (id) => {
+      const index = products.findIndex(p => p.id === id);
+      return {
+        color: SAVED_PRODUCT.color,
+        previousId: products[index - 1]?.id ?? null,
+        nextId: products[index + 1]?.id ?? null,
+        sameColor: products.filter(product => product.id !== id),
+        otherColors: [],
+      };
     });
+    render(
+      <Grants.Provider value={ALL_GRANTS}>
+        <CatalogView storeStatus={STORE_STATUS} onNotify={vi.fn()} />
+      </Grants.Provider>,
+    );
+    const barcode = screen.getByLabelText('Código o nombre de producto');
+    fireEvent.focus(barcode);
+    fireEvent.change(barcode, { target: { value: SAVED_PRODUCT.barcode } });
+    fireEvent.mouseDown(await screen.findByRole('option', { name: /Camisa Oxford Azul/ }));
+    const previous = await screen.findByRole('button', { name: /Talla anterior/ });
+    const next = screen.getByRole('button', { name: /Talla siguiente/ });
+    await waitFor(() => expect(previous).toBeEnabled());
+    const copies = screen.getByLabelText<HTMLInputElement>('Copias');
+    const size = screen.getByLabelText('Talla');
+    return { copies, size, previous, next };
+  }
+
+  it('steps both directions without wrapping, selects copies and prints repeatedly on the current size', async () => {
+    const { copies, size, previous, next } = await openSizes();
+    fireEvent.change(copies, { target: { value: '12' } });
+    fireEvent.click(previous);
+    expect(size).toHaveValue('S');
+    expect(previous).toBeDisabled();
+    expect(copies).toHaveFocus();
+    expect([copies.selectionStart, copies.selectionEnd]).toEqual([0, 2]);
+    fireEvent.keyDown(copies, { key: 'ArrowDown' });
+    expect(size).toHaveValue('S');
+    await waitFor(() => expect(next).toBeEnabled());
+    fireEvent.keyDown(copies, { key: 'ArrowUp' });
+    expect(size).toHaveValue('M');
+    await waitFor(() => expect(next).toBeEnabled());
+    fireEvent.click(next);
+    expect(size).toHaveValue('L');
+    expect(next).toBeDisabled();
+    expect(copies).toHaveValue('12');
+    fireEvent.keyDown(copies, { key: 'Enter' });
+    fireEvent.keyDown(copies, { key: 'Enter', repeat: true });
+    expect(mockedIpc.printProductLabel).toHaveBeenCalledTimes(1);
+    expect(mockedIpc.printProductLabel).toHaveBeenCalledWith({ productId: large.id, copies: 12 });
+    await screen.findByText(/12 etiquetas a/);
+    expect(copies).toHaveFocus();
+    expect(copies.selectionEnd).toBe(2);
+    expect(size).toHaveValue('L');
+    fireEvent.change(copies, { target: { value: '3' } });
+    fireEvent.keyDown(copies, { key: 'Enter' });
+    await screen.findByText(/3 etiquetas a/);
+    expect(mockedIpc.printProductLabel).toHaveBeenCalledTimes(2);
+    expect(mockedIpc.upsertProduct).not.toHaveBeenCalled();
+    await waitFor(() => expect(previous).toBeEnabled());
+    fireEvent.keyDown(copies, { key: 'ArrowDown' });
+    expect(size).toHaveValue('M');
+    await waitFor(() => expect(next).toBeEnabled());
+    expect(mockedIpc.listProductStoreInventories).toHaveBeenCalledWith({ productId: large.id });
+  });
+
+  it('ignores a late size lookup after clearing and selecting another product', async () => {
+    const { previous } = await openSizes();
+    let finish!: () => void;
+    mockedIpc.getProductSiblings.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({
+        color: small.color, sameColor: [SAVED_PRODUCT], otherColors: [],
+        previousId: null, nextId: SAVED_PRODUCT.id,
+      });
+    }));
+    fireEvent.click(previous);
+    expect(previous).toBeDisabled();
+    fireEvent.click(screen.getByText('Limpiar / Nueva Prenda'));
+    const barcode = screen.getByLabelText('Código o nombre de producto');
+    fireEvent.focus(barcode);
+    fireEvent.change(barcode, { target: { value: SAVED_PRODUCT.barcode } });
+    fireEvent.mouseDown(await screen.findByRole('option', { name: /Camisa Oxford Azul/ }));
+    const reloaded = await screen.findByRole('button', { name: /Talla anterior/ });
+    await waitFor(() => expect(reloaded).toBeEnabled());
+    await act(async () => { finish(); });
+    expect(reloaded).toBeEnabled();
+    expect(screen.getByLabelText('Talla')).toHaveValue('M');
+  });
+
+  it('keeps edits on cancel and requires explicit discard before stepping', async () => {
+    const { copies, size, previous, next } = await openSizes();
+    const label = screen.getByLabelText('Texto de etiqueta');
+    fireEvent.change(label, { target: { value: 'Cambio pendiente' } });
+    fireEvent.click(previous);
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'ArrowUp' });
+    fireEvent.click(screen.getByText('Cancelar'));
+    expect(label).toHaveValue('Cambio pendiente');
+    expect(size).toHaveValue('M');
+    fireEvent.keyDown(label, { key: 'ArrowDown' });
+    fireEvent.click(screen.getByText('Descartar cambios y cambiar talla'));
+    expect(size).toHaveValue('S');
+    expect(copies).toHaveFocus();
+    await waitFor(() => expect(next).toBeEnabled());
+    expect(mockedIpc.upsertProduct).not.toHaveBeenCalled();
+  });
+
+  it('respects native selects and open suggestions, then steps before cached suggestions reopen', async () => {
+    const { copies, size, next } = await openSizes();
+    fireEvent.keyDown(screen.getByLabelText('Departamento'), { key: 'ArrowUp' });
+    expect(size).toHaveValue('M');
+    mockedIpc.completeCatalogField.mockResolvedValue({
+      items: ['M', 'Mediana'], totalMatches: 2, truncated: false, commonPrefix: 'M',
+    });
+    fireEvent.focus(size);
+    fireEvent.change(size, { target: { value: 'Me' } });
+    await screen.findByRole('option', { name: 'Mediana' });
+    fireEvent.keyDown(size, { key: 'ArrowDown' });
+    expect(size).toHaveAttribute('aria-activedescendant');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.keyDown(size, { key: 'Enter' });
+    expect(size).toHaveValue('M');
+    fireEvent.keyDown(size, { key: 'ArrowDown' });
+    expect(size).toHaveValue('S');
+    expect(copies).toHaveFocus();
+    await waitFor(() => expect(next).toBeEnabled());
+  });
+
+  it('leaves Enter in the product form available for native submission', async () => {
+    const { next } = await openSizes();
+    mockedIpc.upsertProduct.mockResolvedValueOnce({ ...SAVED_PRODUCT });
+    const price = screen.getByLabelText('Precio Venta ($)');
+    const allowed = fireEvent.keyDown(price, { key: 'Enter' });
+    expect(allowed).toBe(true);
+    // jsdom does not perform the default implicit form submission.
+    fireEvent.submit(price.closest('form')!);
+    await waitFor(() => expect(mockedIpc.upsertProduct).toHaveBeenCalledTimes(1));
+    expect(mockedIpc.printProductLabel).not.toHaveBeenCalled();
+    await waitFor(() => expect(next).toBeEnabled());
+  });
+
+  it('blocks duplicate requests during printing and preserves 1–100 validation', async () => {
+    const { copies } = await openSizes();
+    for (const value of ['0', '101']) {
+      fireEvent.change(copies, { target: { value } });
+      fireEvent.keyDown(copies, { key: 'Enter' });
+    }
+    expect(mockedIpc.printProductLabel).not.toHaveBeenCalled();
+    fireEvent.change(copies, { target: { value: '100' } });
+    fireEvent.keyDown(copies, { key: 'Enter' });
+    fireEvent.keyDown(copies, { key: 'Enter' });
+    expect(mockedIpc.printProductLabel).toHaveBeenCalledTimes(1);
+    await screen.findByText(/100 etiquetas a/);
+    expect(copies).toHaveFocus();
   });
 
   it('supports generating barcode, editing labelText counter, printing saved product, and keeps #prod-sku absent', async () => {

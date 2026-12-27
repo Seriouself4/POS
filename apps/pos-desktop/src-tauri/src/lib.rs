@@ -108,6 +108,8 @@ pub fn run() {
             commands::catalog::complete_catalog_field,
             commands::catalog::get_catalog_parse_vocab,
             commands::catalog::upsert_product,
+            commands::catalog::autofill::get_product_siblings,
+            commands::catalog::autofill::apply_product_price_autofill,
             commands::catalog::get_product_delete_info,
             commands::catalog::soft_delete_product,
             commands::catalog::generate_product_barcode,

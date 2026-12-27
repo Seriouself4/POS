@@ -8,6 +8,11 @@ use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
 
 use crate::fabric_color::extract_wash_group;
 
+// Non-SQLite consumers only use the display-size parser.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+pub(crate) mod siblings;
+pub use siblings::sibling_display_size;
+
 /// Provenance type of a department or product for margin and analytics separation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -29,6 +29,8 @@ import type {
   ProductCompletionMode,
   ProductCompletionResultDto,
   ProductDeleteInfo,
+  ProductPriceAutofillInput,
+  ProductSiblingsDto,
   ProductStockDto,
   ProductStoreStockDto,
   ProductUpsertInput,
@@ -170,6 +172,19 @@ export function upsertProduct(args: {
   input: ProductUpsertInput;
 }): Promise<ProductStockDto> {
   return invoke<ProductStockDto>('upsert_product', args);
+}
+
+export function getProductSiblings(
+  productId: string,
+  edited?: ProductUpsertInput,
+): Promise<ProductSiblingsDto> {
+  return invoke('get_product_siblings', { productId, edited });
+}
+
+export function applyProductPriceAutofill(
+  input: ProductPriceAutofillInput,
+): Promise<{ product: ProductStockDto; updatedCount: number }> {
+  return invoke('apply_product_price_autofill', { input });
 }
 
 export function listInventory(args: {

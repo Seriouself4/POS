@@ -114,6 +114,30 @@ export interface ProductUpsertInput {
   active: boolean;
 }
 
+export interface ProductSiblingsDto {
+  color: string;
+  inferredSizes?: Record<string, string>;
+  previousId: string | null;
+  nextId: string | null;
+  sameColor: ProductStockDto[];
+  otherColors: { color: string; products: ProductStockDto[] }[];
+}
+
+export interface ProductPriceChange {
+  productId: string;
+  expectedName: string;
+  expectedSize: string;
+  expectedColor: string;
+  expectedPriceCents: number;
+  priceCents: number;
+}
+
+export interface ProductPriceAutofillInput {
+  primary: ProductUpsertInput;
+  expectedPriceCents: number;
+  siblings: ProductPriceChange[];
+}
+
 export interface SaleItemInput {
   productId: string;
   qty: number;

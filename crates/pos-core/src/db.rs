@@ -1,5 +1,13 @@
 //! Embedded SQL schema migrations and optional database helpers.
 
+#[cfg(feature = "sqlite")]
+pub mod price;
+
+#[cfg(feature = "sqlite")]
+mod siblings;
+#[cfg(feature = "sqlite")]
+pub use siblings::{product_siblings, ProductSiblings, SiblingDetails};
+
 /// Initial SQLite schema for per-store offline-first POS databases.
 pub const SQLITE_INITIAL_MIGRATION: &str = include_str!("../migrations/sqlite/0001_initial.sql");
 

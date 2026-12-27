@@ -20,6 +20,9 @@ vi.mock('../lib/ipc', () => ({
   updateLabelPrinterConfig: vi.fn(),
   printLabelCalibrationTest: vi.fn(),
   searchProducts: vi.fn(),
+  getProductSiblings: vi.fn().mockResolvedValue({
+    color: '', previousId: null, nextId: null, sameColor: [], otherColors: [],
+  }),
   upsertProduct: vi.fn(),
   listInventory: vi.fn(),
   listProductStoreInventories: vi.fn(),

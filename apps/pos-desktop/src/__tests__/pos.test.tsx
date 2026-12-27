@@ -44,6 +44,9 @@ vi.mock('../lib/ipc', () => ({
   getCatalogParseVocab: vi.fn(),
   completeClients: vi.fn(),
   onCatalogUpdated: vi.fn(),
+  getProductSiblings: vi.fn().mockResolvedValue({
+    color: '', previousId: null, nextId: null, sameColor: [], otherColors: [],
+  }),
   upsertProduct: vi.fn(),
   getInventoryFilterOptions: vi.fn(),
   listInventory: vi.fn(),

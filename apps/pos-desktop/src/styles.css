@@ -2323,3 +2323,55 @@ textarea:focus-visible,
     display: none !important;
   }
 }
+
+.price-autofill {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.price-autofill h2 {
+  margin: 0 0 6px;
+  font-size: 1.2rem;
+}
+
+.price-autofill .price-difference {
+  background: var(--bg-row-selected);
+  padding: 3px 6px;
+  border-radius: 3px;
+}
+
+.price-autofill-list {
+  overflow: auto;
+  border: 1px solid var(--border);
+}
+
+.price-autofill-list table.pos-table tbody th {
+  position: static;
+  background: var(--bg-row-selected);
+}
+
+.price-autofill-list input[type='text'] {
+  width: 9em;
+}
+
+.price-autofill-list input[aria-invalid='true'] {
+  border-color: var(--border-danger);
+  background: var(--bg-danger);
+}
+
+.price-autofill [role='alert'] {
+  color: var(--text-danger);
+}
+
+.price-autofill .price-warning {
+  background: var(--bg-warning);
+  color: var(--text-warning);
+  padding: 3px 6px;
+  margin-right: 6px;
+}
+
+.price-autofill footer {
+  justify-content: flex-end;
+}

@@ -10,6 +10,8 @@ import { useCan } from '../lib/session';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   adjustInventory,
+  applyProductPriceAutofill,
+  getProductSiblings,
   completeCatalogField,
   completeProducts,
   generateProductBarcode,
@@ -35,12 +37,15 @@ import {
 import { useTabCompletion } from '../hooks/useTabCompletion';
 import { BarcodeLabelPreview } from './BarcodeLabelPreview';
 import { CompletionList, completionOptionId } from './CompletionList';
+import { PriceAutofillDialog } from './PriceAutofillDialog';
 import { NumericInput } from './NumericInput';
 import type {
   CatalogParseVocabDto,
   OriginType,
   ProductDeleteInfo,
   ProductStockDto,
+  ProductSiblingsDto,
+  ProductPriceChange,
   ProductStoreStockDto,
   ProductUpsertInput,
   StoreStatusDto,
@@ -101,6 +106,22 @@ const EMPTY_FORM: {
   active: true,
 };
 
+function productForm(p: ProductStockDto): typeof EMPTY_FORM {
+  return {
+    id: p.id,
+    barcode: p.barcode,
+    name: p.name,
+    labelText: p.labelText ?? '',
+    category: p.category,
+    originType: p.originType ?? '',
+    size: p.size,
+    color: p.color,
+    pricePesos: (p.priceCents / 100).toFixed(2),
+    costPesos: (p.costCents / 100).toFixed(2),
+    active: p.active,
+  };
+}
+
 export const CatalogView: React.FC<CatalogViewProps> = ({
   onNotify, storeStatus,
 }) => {
@@ -108,6 +129,15 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   const [form, setForm] = useState(EMPTY_FORM);
   const [loadedProduct, setLoadedProduct] = useState<ProductStockDto | null>(null);
   const [storeInventories, setStoreInventories] = useState<ProductStoreStockDto[]>([]);
+  const [siblings, setSiblings] = useState<ProductSiblingsDto | null>(null);
+  const [pendingSize, setPendingSize] = useState<ProductStockDto | null>(null);
+  const [preview, setPreview] = useState<{
+    primary: ProductUpsertInput;
+    expectedPriceCents: number;
+    siblings: ProductSiblingsDto;
+  } | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const copiesRef = useRef<HTMLInputElement>(null);
   const [saving, setSaving] = useState(false);
   const [storeDeltas, setStoreDeltas] = useState<Record<string, string>>({});
   const [adjustingStoreId, setAdjustingStoreId] = useState<string | null>(null);
@@ -234,13 +264,16 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     };
   }, [refreshParseVocab]);
 
+  const stockRequest = useRef(0);
   async function loadStoreStocks(productId: string) {
     if (!can("stock_local") && !can("stock_other")) return;
+    const request = ++stockRequest.current;
     try {
       const stocks = await listProductStoreInventories({ productId });
-      if (loadedProductIdRef.current !== productId) return;
+      if (request !== stockRequest.current || loadedProductIdRef.current !== productId) return;
       setStoreInventories(can('stock_other') ? stocks : stocks.filter(stock => stock.storeId === storeStatus?.storeId));
     } catch (err) {
+      if (request !== stockRequest.current || loadedProductIdRef.current !== productId) return;
       onNotify(
         err instanceof Error
           ? err.message
@@ -250,8 +283,9 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     }
   }
 
-  async function selectExistingProduct(p: ProductStockDto) {
-    if (loadedProductIdRef.current === p.id) return;
+  function loadProduct(p: ProductStockDto) {
+    setSiblings(null);
+    setStoreDeltas({});
     sizeCompletion.close();
     colorCompletion.close();
     loadedProductIdRef.current = p.id;
@@ -259,22 +293,14 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     colorProvRef.current = 'loaded';
     setStoreInventories([]);
     setLoadedProduct(p);
-    setForm({
-      id: p.id,
-      barcode: p.barcode,
-      name: p.name,
-      labelText: p.labelText ?? '',
-      category: p.category,
-      originType: p.originType ?? '',
-      size: p.size,
-      color: p.color,
-      pricePesos: (p.priceCents / 100).toFixed(2),
-      costPesos: (p.costCents / 100).toFixed(2),
-      active: p.active,
-    });
+    setForm(productForm(p));
     setLabelFeedback(null);
+  }
+
+  function selectExistingProduct(p: ProductStockDto) {
+    if (loadedProductIdRef.current === p.id) return;
+    loadProduct(p);
     onNotify('Prenda existente encontrada — modo actualización');
-    await loadStoreStocks(p.id);
   }
 
   function handleReset() {
@@ -285,6 +311,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
     nameCompletion.close();
     sizeCompletion.close();
     colorCompletion.close();
+    setSiblings(null);
     setForm(EMPTY_FORM);
     setLoadedProduct(null);
     setStoreInventories([]);
@@ -400,13 +427,66 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   });
 
   useEffect(() => {
-    if (loadedProduct?.id) {
-      void loadStoreStocks(loadedProduct.id);
+    if (!loadedProduct) return;
+    let cancelled = false;
+    void loadStoreStocks(loadedProduct.id);
+    void getProductSiblings(loadedProduct.id).then((result) => {
+      if (!cancelled) setSiblings(result);
+    }).catch((err) => {
+      if (!cancelled) onNotify(err instanceof Error ? err.message : 'Error consultando tallas', true);
+    });
+    return () => { cancelled = true; };
+  }, [loadedProduct]);
+
+  const previous = siblings?.sameColor.find(p => p.id === siblings.previousId);
+  const next = siblings?.sameColor.find(p => p.id === siblings.nextId);
+  const editorBlocked = saving || Boolean(deleteModal || preview || pendingSize);
+  const navigationBlocked = editorBlocked || generatingBarcode || loadingDeleteInfo;
+
+  function focusCopies() {
+    copiesRef.current?.focus();
+    copiesRef.current?.select();
+  }
+
+  const focusAfterStep = useRef(false);
+  useEffect(() => {
+    if (focusAfterStep.current) {
+      focusAfterStep.current = false;
+      focusCopies();
     }
-  }, [loadedProduct?.id]);
+  }, [loadedProduct]);
+
+  function changeSize(product: ProductStockDto) {
+    focusAfterStep.current = true;
+    setPendingSize(null);
+    loadProduct(product);
+  }
+
+  function requestSize(product?: ProductStockDto) {
+    if (!product || !loadedProduct || navigationBlocked) return;
+    const baseline = productForm(loadedProduct);
+    const fields = Object.keys(baseline) as (keyof typeof form)[];
+    if (fields.some(key => form[key] !== baseline[key])) {
+      setPendingSize(product);
+      return;
+    }
+    changeSize(product);
+  }
+
+  function handleSizeKey(e: React.KeyboardEvent) {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    if (!loadedProduct || navigationBlocked || e.nativeEvent.isComposing ||
+        e.ctrlKey || e.metaKey || e.altKey || e.shiftKey ||
+        e.target instanceof HTMLSelectElement || barcodeCompletion.isOpen ||
+        nameCompletion.isOpen || sizeCompletion.isOpen || colorCompletion.isOpen) return;
+    e.preventDefault();
+    e.stopPropagation();
+    requestSize(e.key === 'ArrowDown' ? previous : next);
+  }
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
+    if (saving || preview || pendingSize || deleteModal) return;
     if (!canEdit && !can('prices')) return;
     if ((!canEdit || !can('prices')) && !form.id) {
       onNotify(
@@ -471,24 +551,16 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         costCents: parsedCost.value,
         active: form.active,
       };
+      if (loadedProduct && loadedProduct.priceCents !== input.priceCents) {
+        const family = await getProductSiblings(loadedProduct.id, input);
+        if (family.sameColor.length || family.otherColors.some(group => group.products.length)) {
+          setPreviewError(null);
+          setPreview({ primary: input, expectedPriceCents: loadedProduct.priceCents, siblings: family });
+          return;
+        }
+      }
       const saved = await upsertProduct({ input });
-      loadedProductIdRef.current = saved.id;
-      sizeProvRef.current = 'loaded';
-      colorProvRef.current = 'loaded';
-      setLoadedProduct(saved);
-      setForm({
-        id: saved.id,
-        barcode: saved.barcode,
-        name: saved.name,
-        labelText: saved.labelText ?? '',
-        category: saved.category,
-        originType: saved.originType ?? '',
-        size: saved.size,
-        color: saved.color,
-        pricePesos: (saved.priceCents / 100).toFixed(2),
-        costPesos: (saved.costCents / 100).toFixed(2),
-        active: saved.active,
-      });
+      loadProduct(saved);
       onNotify(
         form.id
           ? canEdit
@@ -497,12 +569,32 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
           : `Prenda "${saved.name}" guardada.`,
       );
       void refreshParseVocab();
-      await loadStoreStocks(saved.id);
     } catch (err) {
       onNotify(
         err instanceof Error ? err.message : 'Error guardando prenda',
         true,
       );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function confirmPrices(changes: ProductPriceChange[]) {
+    if (!preview || saving) return;
+    setSaving(true);
+    setPreviewError(null);
+    try {
+      const { product, updatedCount } = await applyProductPriceAutofill({
+        primary: preview.primary,
+        expectedPriceCents: preview.expectedPriceCents,
+        siblings: changes,
+      });
+      setPreview(null);
+      loadProduct(product);
+      void refreshParseVocab();
+      onNotify(`Prenda "${product.name}" actualizada. Otras prendas actualizadas: ${updatedCount}.`);
+    } catch (err) {
+      setPreviewError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -536,6 +628,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         deltaQty: parsedDelta,
         reason: 'Ajuste desde catálogo',
       });
+      if (loadedProductIdRef.current !== form.id) return;
       setStoreDeltas((prev) => ({ ...prev, [storeStock.storeId]: '' }));
       onNotify(
         `Existencia ajustada en ${storeStock.storeName} (${parsedDelta > 0 ? `+${parsedDelta}` : parsedDelta}).`,
@@ -574,6 +667,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
   }
 
   async function handlePrintLabel() {
+    if (printingLabel) return;
     if (!form.id) {
       const msg = 'Guarda la prenda antes de imprimir la etiqueta.';
       setLabelFeedback({ text: msg, isError: true });
@@ -599,10 +693,12 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
         productId: form.id,
         copies,
       });
+      if (loadedProductIdRef.current !== form.id) return;
       const msg = `Enviada${result.copies === 1 ? '' : 's'} ${result.copies} etiqueta${result.copies === 1 ? '' : 's'} a ${result.printerName}.`;
       setLabelFeedback({ text: msg, isError: false });
       onNotify(msg);
     } catch (err) {
+      if (loadedProductIdRef.current !== form.id) return;
       const msg =
         err instanceof Error ? err.message : 'Error imprimiendo etiqueta';
       setLabelFeedback({ text: msg, isError: true });
@@ -641,14 +737,14 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       : 'Guardar Prenda';
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+    <div onKeyDownCapture={handleSizeKey} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       {!canEdit && (
         <div className="notice-readonly" role="status">
           {can('prices') ? 'Solo puedes cambiar precios. Busca una prenda existente por código o descripción.' : 'Solo lectura. Busca una prenda existente por código o descripción.'}
         </div>
       )}
 
-      <div className="catalog-layout-grid">
+      <div className="catalog-layout-grid" inert={editorBlocked}>
       <div className="panel">
         <div className="panel-header">
           <h2>{heading}</h2>
@@ -1025,11 +1121,35 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
             />
           </div>
 
+          {loadedProduct && (
+            <div className="label-actions-row" style={{ alignItems: 'center' }}>
+              <button type="button" className="btn" disabled={!previous || navigationBlocked}
+                onClick={() => requestSize(previous)}>
+                Talla anterior ↓
+              </button>
+              <strong aria-live="polite">{loadedProduct.size}</strong>
+              <button type="button" className="btn" disabled={!next || navigationBlocked}
+                onClick={() => requestSize(next)}>
+                Talla siguiente ↑
+              </button>
+            </div>
+          )}
+
           <div className="label-actions-row">
             <div className="field" style={{ width: 92 }}>
               <label htmlFor="prod-label-copies">Copias</label>
               <NumericInput
                 id="prod-label-copies"
+                ref={copiesRef}
+                onKeyDown={(e) => {
+                  if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!e.repeat && form.id) {
+                    void handlePrintLabel();
+                    focusCopies();
+                  }
+                }}
                 kind="uint"
                 value={copiesInput}
                 onValueChange={setCopiesInput}
@@ -1083,7 +1203,7 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
       </div>
 
       {form.id && (can('stock_local') || can('stock_other')) && (
-        <div className="panel">
+        <div className="panel" inert={editorBlocked}>
           <div className="panel-header">
             <h2>Existencias por Sucursal</h2>
             <span style={{ fontSize: 'calc(12px * var(--pos-text-scale, 1))', color: 'var(--text-muted)' }}>
@@ -1154,6 +1274,37 @@ export const CatalogView: React.FC<CatalogViewProps> = ({
                 )}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {preview && (
+        <PriceAutofillDialog
+          {...preview}
+          busy={saving}
+          error={previewError}
+          onCancel={() => setPreview(null)}
+          onConfirm={confirmPrices}
+        />
+      )}
+
+      {pendingSize && (
+        <div className="modal-backdrop">
+          <div className="modal-card narrow" role="dialog" aria-modal="true"
+            aria-labelledby="discard-size-title"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setPendingSize(null);
+            }}>
+            <h2 id="discard-size-title">Hay cambios sin guardar</h2>
+            <p>Si cambias a la talla {pendingSize.size}, se perderán los cambios de esta prenda.</p>
+            <div className="row">
+              <button type="button" className="btn" autoFocus onClick={() => setPendingSize(null)}>
+                Cancelar
+              </button>
+              <button type="button" className="btn btn-danger" onClick={() => changeSize(pendingSize)}>
+                Descartar cambios y cambiar talla
+              </button>
+            </div>
           </div>
         </div>
       )}

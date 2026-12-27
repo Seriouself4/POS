@@ -1345,7 +1345,13 @@ fn classify_upsert(
     let Some(existing) = existing else {
         return UpsertKind::NewOrBoth;
     };
-    let metadata_changed = existing.sku.trim() != norm.sku
+    // Imported rows can lack a SKU. Compare the same barcode fallback used
+    // by normalize_product_input without writing it during a price-only edit.
+    let saved_sku = match existing.sku.trim() {
+        "" => existing.barcode.trim(),
+        sku => sku,
+    };
+    let metadata_changed = saved_sku != norm.sku
         || existing.barcode.trim() != norm.barcode
         || existing.name.trim() != norm.name
         || existing.label_text.as_deref() != norm.label_text.as_deref()
@@ -1395,74 +1401,55 @@ fn upsert_product_with_account(
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
     let existing = find_existing_product(&tx, norm.clean_id.as_deref(), &norm.barcode)?;
-    let kind = classify_upsert(existing.as_ref(), &norm);
+    let id = save_product(&tx, &store_id, &now, &norm, existing.as_ref(), account)?;
+    let product = get_single_product_stock(&tx, &store_id, &id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(product)
+}
+
+fn save_product(
+    tx: &rusqlite::Transaction<'_>,
+    store_id: &str,
+    now: &str,
+    norm: &NormalizedProductInput,
+    existing: Option<&ExistingProductRow>,
+    account: Option<&pos_core::accounts::Account>,
+) -> Result<String, String> {
+    let kind = classify_upsert(existing, norm);
     ensure_upsert_allowed(kind, account)?;
-
-    if kind == UpsertKind::NoChange {
-        let existing_id = existing.expect("NoChange requires existing product").id;
-        tx.commit().map_err(|e| e.to_string())?;
-        return get_single_product_stock(&conn, &store_id, &existing_id);
-    }
-
-    if kind == UpsertKind::PriceOnly {
-        let existing = existing.expect("PriceOnly requires existing product");
-        tx.execute(
-            "UPDATE products
-             SET price_cents = ?2,
-                 price_updated_at = ?3,
-                 price_updated_by_store_id = ?4,
-                 updated_at = ?3
-             WHERE id = ?1",
-            params![existing.id, norm.price_cents, now, store_id],
-        )
-        .map_err(|e| e.to_string())?;
-
-        let payload = serde_json::json!({
-            "id": existing.id,
-            "barcode": norm.barcode,
-            "priceCents": norm.price_cents,
-            "oldPriceCents": existing.price_cents,
-            "priceUpdatedAt": now,
-            "priceUpdatedByStoreId": store_id,
-        });
-        enqueue_outbox(
-            &tx,
-            &store_id,
-            "product",
-            &existing.id,
-            "price_update",
-            &payload,
-        )?;
-        tx.commit().map_err(|e| e.to_string())?;
-        return get_single_product_stock(&conn, &store_id, &existing.id);
+    if let Some(row) = existing {
+        if kind == UpsertKind::NoChange {
+            return Ok(row.id.clone());
+        }
+        if kind == UpsertKind::PriceOnly {
+            autofill::change_price(
+                tx, store_id, now, &row.id, row.price_cents, norm.price_cents,
+            )?;
+            return Ok(row.id.clone());
+        }
     }
 
     let is_new = existing.is_none();
-    let (product_id, price_updated_at, price_updated_by_store_id) = match existing {
-        Some(row) if kind == UpsertKind::CatalogOnly => (
-            row.id,
-            if row.price_updated_at.trim().is_empty() {
-                now.clone()
-            } else {
-                row.price_updated_at
-            },
-            if row.price_updated_by_store_id.trim().is_empty() {
-                store_id.clone()
-            } else {
-                row.price_updated_by_store_id
-            },
-        ),
-        Some(row) => (row.id, now.clone(), store_id.clone()),
-        None => (
-            norm.clean_id
-                .clone()
-                .unwrap_or_else(|| format!("prod-{}", Uuid::new_v4())),
-            now.clone(),
-            store_id.clone(),
-        ),
-    };
+    let product_id = norm
+        .clean_id
+        .clone()
+        .or_else(|| existing.map(|row| row.id.clone()))
+        .unwrap_or_else(|| format!("prod-{}", Uuid::new_v4()));
+    let mut price_updated_at = now;
+    let mut price_updated_by_store_id = store_id;
+    if let Some(row) = existing {
+        if !row.price_updated_at.trim().is_empty() {
+            price_updated_at = &row.price_updated_at;
+        }
+        if !row.price_updated_by_store_id.trim().is_empty() {
+            price_updated_by_store_id = &row.price_updated_by_store_id;
+        }
+    }
+    // For combined edits the metadata write preserves the old price until
+    // change_price performs the same checked update as a price-only edit.
+    let initial_price = existing.map_or(norm.price_cents, |row| row.price_cents);
 
-    let dept_id = ensure_default_department(&tx, &norm.category)?;
+    let dept_id = ensure_default_department(tx, &norm.category)?;
     let is_active_int: i64 = if norm.active { 1 } else { 0 };
     let origin_type_str = norm.origin_type.map(|o| o.as_str());
     tx.execute(
@@ -1496,7 +1483,7 @@ fn upsert_product_with_account(
             norm.label_text,
             norm.size,
             norm.color,
-            norm.price_cents,
+            initial_price,
             norm.cost_cents,
             price_updated_at,
             price_updated_by_store_id,
@@ -1522,6 +1509,16 @@ fn upsert_product_with_account(
         .map_err(|e| e.to_string())?;
     }
 
+    if let Some(row) = existing {
+        if kind == UpsertKind::NewOrBoth {
+            autofill::change_price(
+                tx, store_id, now, &row.id, row.price_cents, norm.price_cents,
+            )?;
+            price_updated_at = now;
+            price_updated_by_store_id = store_id;
+        }
+    }
+
     let payload = serde_json::json!({
         "id": product_id,
         "sku": norm.sku,
@@ -1538,11 +1535,11 @@ fn upsert_product_with_account(
         "active": norm.active,
         "originType": norm.origin_type,
     });
-    enqueue_outbox(&tx, &store_id, "product", &product_id, "upsert", &payload)?;
-    tx.commit().map_err(|e| e.to_string())?;
-
-    get_single_product_stock(&conn, &store_id, &product_id)
+    enqueue_outbox(tx, store_id, "product", &product_id, "upsert", &payload)?;
+    Ok(product_id)
 }
+
+pub mod autofill;
 
 pub fn upsert_product_headless(
     state: &AppState,
