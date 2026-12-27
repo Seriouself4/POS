@@ -44,4 +44,11 @@ describe('InitialSetup', () => {
     expect(await screen.findByText('Blanco (master)')).toBeInTheDocument();
     expect(command).toHaveBeenCalledWith('preview_enrollment', { code: null });
   });
+
+  it('hides logout when enrolling without a local session', async () => {
+    command.mockResolvedValueOnce({ session_id: 'device', blanco: true });
+    render(<InitialSetup stage="fresh" refresh={vi.fn()} />);
+    expect(await screen.findByText('Verificar base de Blanco')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Cerrar sesión' })).toBeNull();
+  });
 });

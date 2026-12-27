@@ -925,6 +925,7 @@ fn default_fuzzy_action(
     }
     if candidate.stock_by_store.values().any(|q| *q != 0)
         || candidate.stock_by_store.len() != candidate.sources.len()
+        || winner.stock_by_store.len() != winner.sources.len()
         || !winner.stock_by_store.values().any(|q| *q > 0)
     {
         return (MergeAction::KeepSeparate, "Nonzero or unresolved inventory; reconcile per shop before merging");
@@ -983,7 +984,8 @@ fn build_canonical_entry(
         cost_cents: winner.cost_cents,
         price_cents: winner.price_cents,
         wholesale_cents: winner.wholesale_cents,
-        tracks_inventory: winner.tracks_inventory,
+        // The latest sale determines the price, not whether another shop tracks stock.
+        tracks_inventory: group.iter().any(|item| item.tracks_inventory),
         min_stock: winner.min_stock,
         is_active: winner.is_active,
         winner_store_code: winner.store_code.clone(),
@@ -1330,6 +1332,7 @@ pub fn deduplicate_products(
         for (cand_code, target_code) in barcode_alias_target {
             if let Some(cand) = by_code.remove(&cand_code) {
                 if let Some(target) = by_code.get_mut(&target_code) {
+                    target.tracks_inventory |= cand.tracks_inventory;
                     target.sources.extend(cand.sources);
                     for (store, qty) in cand.stock_by_store {
                         *target.stock_by_store.entry(store.clone()).or_insert(0) += qty;
@@ -1413,6 +1416,23 @@ mod tests {
             last_history_at: None,
             checked_at: None,
         }
+    }
+
+    #[test]
+    fn inventory_tracking_survives_an_untracked_price_winner() {
+        let now = Utc::now();
+        let mut winner = sample_record("master", 0, "7501001", "Camisa", 12000, 0, Some(now));
+        winner.tracks_inventory = false;
+        winner.stock_qty = None;
+        let satellite = sample_record("store3", 2, "7501001", "Camisa", 9000, -2, None);
+        let merged = deduplicate_products(&[winner.clone(), satellite], None, now);
+        assert_eq!(merged.canonical_products.len(), 1);
+        let product = &merged.canonical_products[0];
+        assert_eq!(product.winner_store_code, "master");
+        assert!(product.tracks_inventory);
+        assert!(!product.stock_by_store.contains_key("master"));
+        assert_eq!(product.stock_by_store["store3"], -2);
+        assert!(!deduplicate_products(&[winner], None, now).canonical_products[0].tracks_inventory);
     }
 
     #[test]

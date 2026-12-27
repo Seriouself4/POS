@@ -327,6 +327,27 @@ pub fn parse_store_spec(raw: &str) -> Result<(String, PathBuf)> {
     Ok((code.to_string(), PathBuf::from(path)))
 }
 
+fn canonical_store_name(code: &str) -> Option<&'static str> {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "master" | "blanco" => Some("Blanco"),
+        "store2" | "gomez" | "gomez_palacio" => Some("Gómez Palacio"),
+        "store3" | "carranza" => Some("Carranza"),
+        _ => None,
+    }
+}
+
+fn resolve_store_name(code: &str, raw_name: &str) -> String {
+    let trimmed_raw = raw_name.trim();
+    let trimmed_code = code.trim();
+    if trimmed_raw.is_empty() || trimmed_raw.eq_ignore_ascii_case(trimmed_code) {
+        canonical_store_name(trimmed_code)
+            .unwrap_or(trimmed_code)
+            .to_string()
+    } else {
+        trimmed_raw.to_string()
+    }
+}
+
 /// Runs the read-only `inspect` workflow and writes plan CSVs + JSONs to `out_dir`.
 pub fn inspect_stores(stores: &[(String, PathBuf)], out_dir: &Path) -> Result<InspectReport> {
     inspect_stores_with_options(stores, out_dir, &InspectOptions::default())
@@ -375,12 +396,7 @@ pub fn inspect_stores_with_options(
             sha256,
         });
 
-        let label = match code.as_str() {
-            "master" => "Blanco",
-            "store2" => "Gómez Palacio",
-            "store3" => "Carranza",
-            _ => code.as_str(),
-        };
+        let label = canonical_store_name(code).unwrap_or(code.as_str());
         let start = std::time::Instant::now();
         let progress = || -> Result<()> {
             use std::io::Write;
@@ -413,6 +429,7 @@ pub fn inspect_stores_with_options(
             result
         })
         .with_context(|| format!("extracting store '{code}' from {}", path.display()))?;
+        extract.store_name = resolve_store_name(&extract.store_code, &extract.store_name);
         for product in &mut extract.products {
             crate::variant::enrich(product);
         }
@@ -777,7 +794,7 @@ fn build_migration_bundle(
         stores.push(StoreRow {
             id,
             code: s.store_code.clone(),
-            name: s.store_name.clone(),
+            name: resolve_store_name(&s.store_code, &s.store_name),
             role: role.to_string(),
         });
     }
@@ -3256,5 +3273,144 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("plan-snapshot.json SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn resolve_store_name_maps_canonical_codes_and_preserves_custom_names() {
+        assert_eq!(resolve_store_name("master", ""), "Blanco");
+        assert_eq!(resolve_store_name("master", "master"), "Blanco");
+        assert_eq!(resolve_store_name("blanco", "  "), "Blanco");
+        assert_eq!(resolve_store_name("store2", "store2"), "Gómez Palacio");
+        assert_eq!(resolve_store_name("store2", "Store2"), "Gómez Palacio");
+        assert_eq!(resolve_store_name("gomez", ""), "Gómez Palacio");
+        assert_eq!(resolve_store_name("gomez_palacio", "gomez_palacio"), "Gómez Palacio");
+        assert_eq!(resolve_store_name("store3", "store3"), "Carranza");
+        assert_eq!(resolve_store_name("carranza", ""), "Carranza");
+        assert_eq!(resolve_store_name("custom_code", ""), "custom_code");
+        assert_eq!(resolve_store_name("custom_code", "custom_code"), "custom_code");
+        assert_eq!(resolve_store_name("store2", "Sucursal 2"), "Sucursal 2");
+        assert_eq!(resolve_store_name("master", "Tienda Matriz"), "Tienda Matriz");
+    }
+
+    #[test]
+    fn inspect_and_apply_sqlite_resolves_canonical_store_names_and_preserves_custom() {
+        let dir = TempDir::new().unwrap();
+        let cutoff: DateTime<Utc> = "2026-06-01T00:00:00Z".parse().unwrap();
+        let template_path = write_sample_store_json(dir.path(), cutoff);
+        let template = fs::read_to_string(&template_path).unwrap();
+
+        let write_fixture = |file_name: &str, code: &str, rank: usize, raw_name: &str| -> PathBuf {
+            let mut fixture: serde_json::Value =
+                serde_json::from_str(&template.replace("master", code)).unwrap();
+            fixture["store_code"] = code.into();
+            fixture["store_rank"] = rank.into();
+            fixture["store_name"] = raw_name.into();
+            fixture["products"][0]["store_code"] = code.into();
+            fixture["products"][0]["store_rank"] = rank.into();
+            for acc in fixture["layaway_accounts"].as_array_mut().unwrap() {
+                acc["store_code"] = code.into();
+            }
+            let file = dir.path().join(file_name);
+            fs::write(&file, serde_json::to_vec(&fixture).unwrap()).unwrap();
+            file
+        };
+
+        // 1. Canonical resolution for raw-code and empty store_name values.
+        let sources = vec![
+            ("master".to_string(), write_fixture("m.json", "master", 0, "master")),
+            ("store2".to_string(), write_fixture("s2.json", "store2", 1, "store2")),
+            ("store3".to_string(), write_fixture("s3.json", "store3", 2, "")),
+        ];
+        let plan_dir = dir.path().join("plan-canonical");
+        let export_dir = dir.path().join("sqlite-canonical");
+        inspect_stores(&sources, &plan_dir).unwrap();
+
+        let expected = [
+            ("master", "Blanco"),
+            ("store2", "Gómez Palacio"),
+            ("store3", "Carranza"),
+        ];
+
+        let audit: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(plan_dir.join("audit-summary.json")).unwrap())
+                .unwrap();
+        for (idx, (code, name)) in expected.iter().enumerate() {
+            assert_eq!(audit["stores"][idx]["store_code"], *code);
+            assert_eq!(audit["stores"][idx]["store_name"], *name);
+        }
+
+        let snapshot: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(plan_dir.join("plan-snapshot.json")).unwrap(),
+        )
+        .unwrap();
+        for (idx, (code, name)) in expected.iter().enumerate() {
+            assert_eq!(snapshot["stores"][idx]["store_code"], *code);
+            assert_eq!(snapshot["stores"][idx]["store_name"], *name);
+        }
+
+        apply_plan_sqlite_only_with_options(&plan_dir, &export_dir, false, None).unwrap();
+
+        for (code, expected_active_name) in expected {
+            let conn = Connection::open(export_dir.join(format!("pos-{code}.db"))).unwrap();
+            for (row_code, expected_name) in expected {
+                let db_name: String = conn
+                    .query_row(
+                        "SELECT name FROM stores WHERE code = ?1",
+                        params![row_code],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(db_name, expected_name);
+            }
+            let active_name_json: String = conn
+                .query_row(
+                    "SELECT value_json FROM app_settings WHERE key = 'active_store_name'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let active_name: String = serde_json::from_str(&active_name_json).unwrap();
+            assert_eq!(active_name, expected_active_name);
+        }
+
+        // 2. Custom fixture store_name is preserved end-to-end.
+        let custom_sources = vec![
+            (
+                "master".to_string(),
+                write_fixture("cm.json", "master", 0, "Tienda Matriz"),
+            ),
+            (
+                "store2".to_string(),
+                write_fixture("cs2.json", "store2", 1, "Sucursal 2"),
+            ),
+        ];
+        let custom_plan = dir.path().join("plan-custom");
+        let custom_export = dir.path().join("sqlite-custom");
+        inspect_stores(&custom_sources, &custom_plan).unwrap();
+        apply_plan_sqlite_only_with_options(&custom_plan, &custom_export, false, None).unwrap();
+
+        let custom_audit: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(custom_plan.join("audit-summary.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(custom_audit["stores"][0]["store_name"], "Tienda Matriz");
+        assert_eq!(custom_audit["stores"][1]["store_name"], "Sucursal 2");
+
+        let conn = Connection::open(custom_export.join("pos-store2.db")).unwrap();
+        let db_name: String = conn
+            .query_row("SELECT name FROM stores WHERE code = 'store2'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(db_name, "Sucursal 2");
+        let active_name_json: String = conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'active_store_name'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let active_name: String = serde_json::from_str(&active_name_json).unwrap();
+        assert_eq!(active_name, "Sucursal 2");
     }
 }

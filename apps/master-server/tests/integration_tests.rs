@@ -2166,7 +2166,7 @@ async fn test_admin_restock_queue_deduction_and_cutoff_reset() {
     .await;
 
     // Seed store_inventory quantities
-    for (pid, qty) in [(prod_a, 8_i64), (prod_b, 4_i64), (prod_c, 10_i64)] {
+    for (pid, qty) in [(prod_a, -8_i64), (prod_c, 10_i64)] {
         sqlx::query(
             "INSERT INTO store_inventory (store_id, product_id, quantity) VALUES ($1, $2, $3)",
         )
@@ -2308,14 +2308,15 @@ async fn test_admin_restock_queue_deduction_and_cutoff_reset() {
     assert_eq!(queue_resp.items[0].net_sold_qty, 3);
     assert_eq!(queue_resp.items[0].master_restocked_qty, 0);
     assert_eq!(queue_resp.items[0].pending_qty, 3);
-    assert_eq!(queue_resp.items[0].current_stock_qty, 4);
+    assert!(!queue_resp.items[0].stock_known);
 
     assert_eq!(queue_resp.items[1].name, "Playera Básica M");
     assert_eq!(queue_resp.items[1].size.as_deref(), Some("M"));
     assert_eq!(queue_resp.items[1].net_sold_qty, 5);
     assert_eq!(queue_resp.items[1].master_restocked_qty, 2);
     assert_eq!(queue_resp.items[1].pending_qty, 3);
-    assert_eq!(queue_resp.items[1].current_stock_qty, 8);
+    assert!(queue_resp.items[1].stock_known);
+    assert_eq!(queue_resp.items[1].current_stock_qty, -8);
 
     // Reset cutoff to t_restock + 1h -> queue becomes empty
     let reset_cutoff = t_restock + Duration::hours(1);
@@ -4837,6 +4838,7 @@ async fn test_admin_inventory_reports_apartados_reserved_and_available_qty() {
     assert!(status.is_success(), "{status}: {body}");
     let summary: pos_core::inventory_report::InventorySummaryResponse = serde_json::from_str(&body).unwrap();
     assert_eq!(summary.totals.sku_count, 503);
+    assert!(summary.totals.stock_partial);
     assert_eq!(summary.totals.stock_qty, 18);
     assert_eq!(summary.totals.apartados_qty, 4);
     assert_eq!(summary.totals.reserved_un_deducted_qty, 2);

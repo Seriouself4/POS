@@ -101,7 +101,7 @@ pub fn adjust_inventory_headless(
     let new_qty = current_qty
         .checked_add(delta_qty)
         .ok_or_else(|| "Stock quantity overflow".to_string())?;
-    if new_qty < 0 {
+    if delta_qty < 0 && new_qty < 0 {
         return Err(format!(
             "Insufficient stock: current {current_qty}, delta {delta_qty}"
         ));
@@ -358,7 +358,7 @@ pub fn query_inventory_summary_sqlite(
         let mut stmt = conn
             .prepare(
                 "SELECT p.id, p.sku, p.barcode, p.name, COALESCE(pg.name, ''), COALESCE(d.name, 'General'),
-                        COALESCE(p.color, ''), COALESCE(p.size, ''), COALESCE(si.quantity, 0),
+                        COALESCE(p.color, ''), COALESCE(p.size, ''), si.quantity,
                         COALESCE(holds.apartados, 0), COALESCE(holds.reserved, 0), COALESCE(si.min_stock, p.min_stock),
                         s.id, s.code, s.name,
                         COALESCE(p.origin_type, d.origin_type, 'manufactured'),
@@ -403,7 +403,8 @@ pub fn query_inventory_summary_sqlite(
                     category: r.get(5)?,
                     color: r.get(6)?,
                     size: r.get(7)?,
-                    stock_qty: r.get(8)?,
+                    stock_qty: r.get::<_, Option<i64>>(8)?.unwrap_or_default(),
+                    stock_missing: matches!(r.get_ref(8)?, rusqlite::types::ValueRef::Null),
                     apartados_qty: r.get(9)?,
                     reserved_un_deducted_qty: r.get(10)?,
                     min_stock: r.get(11)?,
@@ -440,7 +441,7 @@ pub fn query_inventory_summary_sqlite(
     let mut stmt = conn
         .prepare(
             "SELECT p.id, p.sku, p.barcode, p.name, COALESCE(pg.name, ''), COALESCE(d.name, 'General'),
-                    COALESCE(p.color, ''), COALESCE(p.size, ''), COALESCE(si.quantity, 0),
+                    COALESCE(p.color, ''), COALESCE(p.size, ''), si.quantity,
                     COALESCE(holds.apartados, 0), COALESCE(holds.reserved, 0), COALESCE(si.min_stock, p.min_stock),
                     COALESCE(p.origin_type, d.origin_type, 'manufactured'),
                     sales.last_sold_at
@@ -482,7 +483,8 @@ pub fn query_inventory_summary_sqlite(
                 category: r.get(5)?,
                 color: r.get(6)?,
                 size: r.get(7)?,
-                stock_qty: r.get(8)?,
+                stock_qty: r.get::<_, Option<i64>>(8)?.unwrap_or_default(),
+                stock_missing: matches!(r.get_ref(8)?, rusqlite::types::ValueRef::Null),
                 apartados_qty: r.get(9)?,
                 reserved_un_deducted_qty: r.get(10)?,
                 min_stock: r.get(11)?,
@@ -829,6 +831,10 @@ mod summary_tests {
         let report = query_inventory_summary_sqlite(&conn, &query, "local", false).unwrap();
         assert_eq!(report.totals.sku_count, 501);
         assert_eq!(report.totals.stock_qty, 7);
+        assert!(report.totals.stock_partial);
+        let items = &report.rows[0].items;
+        assert!(!items.iter().find(|i| i.product_id == "p1").unwrap().stock_missing);
+        assert!(items.iter().find(|i| i.product_id == "p2").unwrap().stock_missing);
         assert_eq!(report.totals.apartados_qty, 5);
         assert_eq!(report.totals.reserved_un_deducted_qty, 2);
         assert_eq!(report.totals.available_qty, 5);

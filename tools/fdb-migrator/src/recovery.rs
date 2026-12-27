@@ -362,9 +362,36 @@ pub(super) async fn record_stores(
     snapshot: &PlanSnapshot,
     binding: &Binding,
 ) -> Result<()> {
+    let catalog: std::collections::HashSet<_> =
+        bundle.products.iter().map(|p| p.barcode.as_str()).collect();
     for (store, extract) in bundle.stores.iter().zip(&snapshot.stores) {
         let source = binding.source(&store.code);
-        crate::reconcile_store::record_baseline(tx, store.id, extract, source).await?;
+        let mut product_map = std::collections::BTreeMap::new();
+        let mut scan_aliases = std::collections::BTreeMap::new();
+        for row in &bundle.outcomes {
+            let barcode = row.source_barcode.trim();
+            if barcode == row.target_barcode {
+                continue;
+            }
+            if row.store == store.code {
+                product_map.insert(barcode, row.product_id);
+            }
+            if bundle.cleaned
+                && row.target_barcode != crate::cleanup::lookup_reference(barcode, &row.store)
+                && (row.store == store.code || !catalog.contains(barcode))
+            {
+                scan_aliases.entry(barcode).or_insert(row.product_id);
+            }
+        }
+        crate::reconcile_store::record_baseline_with_mappings(
+            tx,
+            store.id,
+            extract,
+            source,
+            &product_map,
+            &scan_aliases,
+        )
+        .await?;
     }
     Ok(())
 }

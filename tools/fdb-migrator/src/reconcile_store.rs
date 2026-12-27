@@ -20,7 +20,7 @@ mod cutover;
 use crate::firebird::{extract_store, StoreExtract};
 use crate::layaway_reconcile::{reconcile_layaways, LayawayAction};
 use crate::loader::{deterministic_uuid, normalize_movement_type, normalize_payment_method};
-pub use cutover::record_baseline;
+pub use cutover::{record_baseline, record_baseline_with_mappings};
 
 /// CLI / library options for `reconcile-store`.
 #[derive(Debug, Clone)]
@@ -98,7 +98,14 @@ pub async fn run_reconcile_store(opts: &ReconcileStoreOptions) -> Result<Reconci
     }
 
     let work = tempfile::tempdir()?;
-    let source = work.path().join("final.fdb");
+    // Keep the format of the hashed copy so extraction restores a backup exactly once.
+    let source = work
+        .path()
+        .join(if crate::firebird::is_firebird_backup(&opts.fdb) {
+            "final.fbk"
+        } else {
+            "final.fdb"
+        });
     fs::copy(&opts.fdb, &source)?;
     let raw_hash = crate::loader::sha256_file(&source)?;
     let hash = if let Some(path) = &opts.source_file {
@@ -180,8 +187,25 @@ pub async fn reconcile_store_extract(
         tx.rollback().await?;
         return Ok(report);
     };
+    // Older baselines used the source barcode directly for every product.
+    let product_map: HashMap<String, Uuid> = receipt
+        .get("product_map")
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    // A merged barcode can be scannable in every store even though only
+    // the original store reviewed its stock mapping. Reserve it for scans.
+    let scan_aliases = &receipt["scan_aliases"];
+    let check_new_barcode = |barcode: &str| -> Result<()> {
+        anyhow::ensure!(
+            scan_aliases.get(barcode).is_none(),
+            "barcode {barcode} conflicts with a reviewed scan alias: review required"
+        );
+        Ok(())
+    };
 
-    // 1. Insert missing departments (ON CONFLICT (name) DO NOTHING).
+    // Cleanup may have changed capitalization. The normalized ID can already
+    // exist even when the case-sensitive name is new.
     let mut dept_names: Vec<String> = Vec::new();
     let mut seen_dept_lower: HashSet<String> = HashSet::new();
     for d in &extracted.departments {
@@ -209,7 +233,7 @@ pub async fn reconcile_store_extract(
         let res = sqlx::query(
             "INSERT INTO departments (id, name, origin_type, updated_at, deleted_at)
              VALUES ($1, $2, $3, $4, NULL)
-             ON CONFLICT (name) DO NOTHING",
+             ON CONFLICT DO NOTHING",
         )
         .bind(dept_id)
         .bind(name)
@@ -236,9 +260,10 @@ pub async fn reconcile_store_extract(
     // 2. Insert ONLY brand-new products (never overwrite existing Master rows).
     for p in &extracted.products {
         let barcode = p.barcode.trim();
-        if barcode.is_empty() {
+        if barcode.is_empty() || product_map.contains_key(barcode) {
             continue;
         }
+        check_new_barcode(barcode)?;
         let prod_id = deterministic_uuid("product", barcode);
         let dept_info = p
             .department_name
@@ -300,13 +325,22 @@ pub async fn reconcile_store_extract(
     }
 
     // Load barcode -> product_id map from PG (source of truth for existing & newly inserted).
-    let prod_rows = sqlx::query("SELECT id, barcode FROM products")
+    let prod_rows = sqlx::query("SELECT id, barcode, min_stock FROM products")
         .fetch_all(&mut *tx)
         .await?;
     let mut barcode_to_product_id: HashMap<String, Uuid> = HashMap::with_capacity(prod_rows.len());
+    let mut catalog = HashMap::with_capacity(prod_rows.len());
     for r in prod_rows {
         let id: Uuid = r.get("id");
         let barcode: String = r.get("barcode");
+        catalog.insert(id, (barcode.clone(), r.get::<i32, _>("min_stock")));
+        barcode_to_product_id.insert(barcode, id);
+    }
+    for (barcode, id) in product_map {
+        anyhow::ensure!(
+            catalog.contains_key(&id),
+            "missing reviewed product for {barcode}"
+        );
         barcode_to_product_id.insert(barcode, id);
     }
 
@@ -374,6 +408,7 @@ pub async fn reconcile_store_extract(
     }
 
     for (id, barcode, name, price_cents) in stubs_to_create {
+        check_new_barcode(&barcode)?;
         let res = sqlx::query(
             "INSERT INTO products (
                 id, barcode, name, department_id, origin_type, cost_cents, price_cents,
@@ -466,8 +501,7 @@ pub async fn reconcile_store_extract(
         report.sales_tickets_inserted += 1;
 
         for (item_idx, item) in t.items.iter().enumerate() {
-            let (_, ref barcode_snapshot) = resolved_sales_items[t_idx][item_idx];
-            let product_id = barcode_to_product_id[barcode_snapshot];
+            let (product_id, ref barcode_snapshot) = resolved_sales_items[t_idx][item_idx];
             let item_id = deterministic_uuid("sales_ticket_item", &format!("{tkey}:{item_idx}"));
             sqlx::query(
                 "INSERT INTO sales_ticket_items (
@@ -595,25 +629,41 @@ pub async fn reconcile_store_extract(
         existing_inv.insert(r.get("product_id"), (r.get("quantity"), r.get("min_stock")));
     }
 
-    let mut seen_inv_product: HashSet<Uuid> = HashSet::new();
+    // A reviewed merge can contribute multiple signed counts to one shop SKU.
+    let mut quantities = HashMap::new();
+    let mut unknown = HashSet::new();
     for p in &extracted.products {
-        let Some(new_qty) = p.stock_qty else {
-            continue;
-        };
         let barcode = p.barcode.trim();
-        let Some(&product_id) = barcode_to_product_id.get(barcode) else {
+        let product_id = *barcode_to_product_id
+            .get(barcode)
+            .with_context(|| format!("unresolved inventory barcode {barcode}"))?;
+        let Some(new_qty) = p.stock_qty else {
+            unknown.insert(product_id);
             continue;
         };
-        if !seen_inv_product.insert(product_id) {
-            continue;
+        let (target, default_min) = &catalog[&product_id];
+        let (total, min_stock) = quantities.entry(product_id).or_insert((0i64, *default_min));
+        *total = total
+            .checked_add(new_qty)
+            .context("inventory quantity overflow")?;
+        if barcode == target {
+            *min_stock = p.min_stock.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         }
-        let min_stock = p.min_stock.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    }
+    for (product_id, (new_qty, min_stock)) in quantities {
+        let barcode = &catalog[&product_id].0;
+        anyhow::ensure!(
+            !unknown.contains(&product_id),
+            "partial stock for {barcode}"
+        );
         let old_opt = existing_inv.get(&product_id).copied();
         if old_opt == Some((new_qty, min_stock)) {
             continue;
         }
         let old_qty = old_opt.map(|(quantity, _)| quantity).unwrap_or(0);
-        let delta = new_qty - old_qty;
+        let delta = new_qty
+            .checked_sub(old_qty)
+            .context("inventory delta overflow")?;
         report.stock_deltas.insert(barcode.to_owned(), delta);
 
         sqlx::query(
@@ -731,8 +781,7 @@ pub async fn reconcile_store_extract(
         report.layaways_replaced += 1;
 
         for (item_idx, item) in l.items.iter().enumerate() {
-            let (_, ref barcode_snapshot) = resolved_layaway_items[l_idx][item_idx];
-            let product_id = barcode_to_product_id[barcode_snapshot];
+            let (product_id, ref barcode_snapshot) = resolved_layaway_items[l_idx][item_idx];
             let item_id = deterministic_uuid("layaway_item", &format!("{key}:{item_idx}"));
             sqlx::query(
                 "INSERT INTO layaway_items (
@@ -951,6 +1000,12 @@ async fn export_checked(
         .find(|r| r.get::<String, _>("code") == store_code)
         .with_context(|| format!("store '{store_code}' not found in PostgreSQL `stores`"))?;
     let target_store_id: Uuid = target_row.get("id");
+    let scan_aliases: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT evidence->'scan_aliases' FROM legacy_cutover WHERE store_id=$1")
+            .bind(target_store_id)
+            .fetch_optional(&mut *snapshot)
+            .await?
+            .flatten();
     let target_store_name: String = target_row.get("name");
     let target_store_role: String = target_row.get("role");
 
@@ -1202,6 +1257,15 @@ async fn export_checked(
                     r.get::<Option<String>, _>("origin_type"),
                     r.get::<Option<String>, _>("label_text"),
                 ])?;
+            }
+        }
+
+        if let Some(value) = scan_aliases {
+            let aliases: HashMap<String, Uuid> = serde_json::from_value(value)?;
+            let mut stmt = tx
+                .prepare("INSERT INTO legacy_scan_aliases (barcode, product_id) VALUES (?1, ?2)")?;
+            for (barcode, id) in aliases {
+                stmt.execute(params![barcode, id.to_string()])?;
             }
         }
 

@@ -886,6 +886,10 @@ pub struct StoreDto {
     pub is_active: bool,
 }
 
+fn legacy_store_stock_known() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProductStoreStockDto {
@@ -893,6 +897,8 @@ pub struct ProductStoreStockDto {
     pub store_code: String,
     pub store_name: String,
     pub role: String,
+    #[serde(default = "legacy_store_stock_known")]
+    pub stock_known: bool,
     pub stock_qty: i64,
     pub apartados_qty: i64,
     pub reserved_un_deducted_qty: i64,

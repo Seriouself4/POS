@@ -521,7 +521,7 @@ pub async fn get_inventory_summary(
                 COALESCE(p.color,'') color,COALESCE(p.size,'') size,
                 COALESCE(p.origin_type,d.origin_type,'manufactured') origin_type,
                 s.id store_id,s.code store_code,s.name store_name,
-                COALESCE(si.quantity,0) stock_qty,
+                COALESCE(si.quantity,0) stock_qty, si.quantity IS NULL AS stock_missing,
                 COALESCE(holds.apartados,0)::bigint apartados_qty,COALESCE(holds.reserved,0)::bigint reserved_qty,
                 COALESCE(si.min_stock,p.min_stock)::bigint min_stock,
                 last_sale.last_sold_at
@@ -569,6 +569,7 @@ pub async fn get_inventory_summary(
                     .and_then(OriginType::parse)
                     .unwrap_or_default(),
                 stock_qty: r.try_get("stock_qty")?,
+                stock_missing: r.try_get("stock_missing")?,
                 apartados_qty: r.try_get("apartados_qty")?,
                 reserved_un_deducted_qty: r.try_get("reserved_qty")?,
                 min_stock: r.try_get("min_stock")?,

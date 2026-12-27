@@ -31,6 +31,7 @@ export function allows(grants: Grant[], grant: Grant) {
 export interface Account { id: string; username: string; enabled: boolean; grants: Grant[]; version?: number }
 export interface Session {
   setupStage?: string;
+  anonymousEnrollment?: boolean;
   bootstrap: boolean; offline: boolean; expiresAt: string | null;
   account: Account | null; conflicts: number; nonce: string | null;
   isAdmin?: boolean;

@@ -48,6 +48,7 @@ pub fn actor_context(c: &Connection) -> Result<Option<ActorContext>> {
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub(crate) setup_stage: String,
+    pub(crate) anonymous_enrollment: bool,
     pub(crate) bootstrap: bool,
     pub(crate) offline: bool,
     pub(crate) expires_at: Option<DateTime<Utc>>,
@@ -82,6 +83,12 @@ impl Device {
     pub(crate) fn local(&self) -> bool {
         !self.enrolled && self.url.is_empty() && self.key.is_empty()
     }
+    pub(crate) fn can_enroll_anonymously(&self, c: &Connection, stage: &str) -> Result<bool> {
+        if !self.local() || !matches!(stage, "fresh" | "staged") {
+            return Ok(false);
+        }
+        no_accounts(c)
+    }
     fn request(&self, s: &AppState, path: &str) -> Result<reqwest::RequestBuilder> {
         if self.key.is_empty() || self.url.is_empty() {
             return Err("Falta configurar la credencial de la tienda.".into());
@@ -110,16 +117,25 @@ fn clock(c: &Connection) -> Result<()> {
  }
     Ok(())
 }
+fn no_accounts(c: &Connection) -> Result<bool> {
+    c.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM cashier_accounts)",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
 pub(crate) fn status(c: &Connection) -> Result<Status> {
     let d = Device::load(c)?;
-    let bootstrap = d.local()
-        && c.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM cashier_accounts)",
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .map_err(err)?;
-    if d.local() && !bootstrap && !local_list(c)?.iter().any(Account::is_admin) {
+    let setup_stage = crate::commands::setup::stage(c)?;
+    let anonymous_enrollment = d.can_enroll_anonymously(c, &setup_stage)?;
+    let bootstrap =
+        d.local() && !matches!(setup_stage.as_str(), "fresh" | "staged") && no_accounts(c)?;
+    if d.local()
+        && !bootstrap
+        && !anonymous_enrollment
+        && !local_list(c)?.iter().any(Account::is_admin)
+    {
         return Err(
             "No hay un administrador completo. Se requiere resolución explícita del propietario."
                 .into(),
@@ -141,7 +157,8 @@ pub(crate) fn status(c: &Connection) -> Result<Status> {
         if id == d.id && unchanged && s.account.enabled && s.expires_at > Utc::now() {
             let is_admin = s.account.is_admin();
             return Ok(Status {
-                setup_stage: crate::commands::setup::stage(c)?,
+                setup_stage,
+                anonymous_enrollment,
                 bootstrap,
                 offline,
                 expires_at: (!d.local()).then_some(s.expires_at),
@@ -154,7 +171,8 @@ pub(crate) fn status(c: &Connection) -> Result<Status> {
         clear(c)?;
     }
     Ok(Status {
-        setup_stage: crate::commands::setup::stage(c)?,
+        setup_stage,
+        anonymous_enrollment,
         bootstrap,
         offline: false,
         expires_at: None,
@@ -442,7 +460,12 @@ pub async fn cashier_bootstrap(
     *state.last_receipt.lock().map_err(err)? = None;
     let mut c = state.conn()?;
     let d = Device::load(&c)?;
-    if !d.local() {
+    if !d.local()
+        || matches!(
+            crate::commands::setup::stage(&c)?.as_str(),
+            "fresh" | "staged"
+        )
+    {
         return Err(DENIED.into());
     }
     let a = save_local(

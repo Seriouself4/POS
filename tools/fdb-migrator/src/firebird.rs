@@ -1,4 +1,4 @@
-//! Firebird `.FDB` (ODS 11.2 & ODS 10.1 via Wine `gbak`) and JSON fixture extractor.
+//! Firebird database, gbak backup and JSON fixture extractor.
 
 use std::collections::HashMap;
 use std::fs;
@@ -100,7 +100,7 @@ pub struct LegacyCashMovement {
     pub created_at: DateTime<Utc>,
 }
 
-/// Full normalized extract for a single store (`.FDB` or `.json`).
+/// Full normalized extract for a single store (`.FDB`, `.FBK` or `.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoreExtract {
     pub store_code: String,
@@ -163,7 +163,7 @@ impl FirebirdPaths {
     }
 }
 
-/// Extracts a store database from either a `.fdb` file (read-only temp copy) or `.json` fixture.
+/// Extracts a store database from a private copy of a database or backup, or a JSON fixture.
 pub fn extract_store(
     path: &Path,
     store_code: &str,
@@ -203,9 +203,13 @@ pub fn extract_store(
     )
 }
 
+pub(crate) fn is_firebird_backup(src: &Path) -> bool {
+    src.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("fbk"))
+}
+
 fn copy_readonly_to_temp(src: &Path) -> Result<(TempDir, PathBuf)> {
     let dir = TempDir::new().context("creating temporary Firebird workspace")?;
-    let dst = dir.path().join("source.fdb");
+    let dst = dir.path().join(if is_firebird_backup(src) { "source.fbk" } else { "source.fdb" });
     fs::copy(src, &dst)
         .with_context(|| format!("copying {} to {}", src.display(), dst.display()))?;
     let mut perms = fs::metadata(&dst)
@@ -294,7 +298,6 @@ fn run_isql_raw(paths: &FirebirdPaths, db_path: &Path, sql: &str) -> Result<Vec<
 #[cfg(not(windows))]
 fn convert_ods10_via_wine_gbak(paths: &FirebirdPaths, src_fdb: &Path, work_dir: &Path) -> Result<PathBuf> {
     let fbk_path = work_dir.join("backup.fbk");
-    let dst_fdb = work_dir.join("upgraded_ods11.fdb");
     let gbak_exe = paths.win32_dir.join("gbak.exe");
 
     let wine_out = Command::new("wine")
@@ -315,33 +318,47 @@ fn convert_ods10_via_wine_gbak(paths: &FirebirdPaths, src_fdb: &Path, work_dir: 
         bail!("wine gbak.exe backup failed: {}", stderr.trim());
     }
 
-    let lock_dir = TempDir::new().context("creating FIREBIRD_LOCK for gbak restore")?;
-    let tmp_dir = TempDir::new().context("creating FIREBIRD_TMP for gbak restore")?;
-    let gbak_linux = paths.linux_dir.join("bin").join("gbak");
-    let lib_dir = paths.linux_dir.join("lib");
-    let restore_out = Command::new(&gbak_linux)
+    restore_backup(paths, &fbk_path, work_dir)
+}
+
+fn restore_backup(paths: &FirebirdPaths, fbk_path: &Path, work_dir: &Path) -> Result<PathBuf> {
+    let dst_fdb = work_dir.join("restored.fdb");
+    #[cfg(windows)]
+    let gbak = paths.win32_dir.join("gbak.exe");
+    #[cfg(not(windows))]
+    let gbak = paths.linux_dir.join("bin").join("gbak");
+    let mut command = Command::new(&gbak);
+    #[cfg(windows)]
+    command.env("FIREBIRD", &paths.win32_dir);
+    #[cfg(not(windows))]
+    command
+        .env("FIREBIRD", &paths.linux_dir)
+        .env("LD_LIBRARY_PATH", paths.linux_dir.join("lib"));
+    let restore_out = command
         .arg("-c")
         .arg("-user")
         .arg("SYSDBA")
         .arg("-pass")
         .arg("masterkey")
-        .arg(&fbk_path)
+        .arg(fbk_path)
         .arg(&dst_fdb)
-        .env("FIREBIRD", &paths.linux_dir)
-        .env("LD_LIBRARY_PATH", &lib_dir)
-        .env("FIREBIRD_LOCK", lock_dir.path())
-        .env("FIREBIRD_TMP", tmp_dir.path())
+        .env("FIREBIRD_LOCK", work_dir)
+        .env("FIREBIRD_TMP", work_dir)
         .output()
-        .with_context(|| format!("running {} -c", gbak_linux.display()))?;
+        .with_context(|| format!("running {} -c", gbak.display()))?;
     if !restore_out.status.success() {
         let stderr = String::from_utf8_lossy(&restore_out.stderr);
-        bail!("linux gbak -c restore failed: {}", stderr.trim());
+        bail!("gbak -c restore failed: {}", stderr.trim());
     }
     Ok(dst_fdb)
 }
 
 fn prepare_queryable_fdb(paths: &FirebirdPaths, src: &Path) -> Result<(TempDir, PathBuf)> {
     let (work_dir, copy_path) = copy_readonly_to_temp(src)?;
+    if is_firebird_backup(src) {
+        let restored = restore_backup(paths, &copy_path, work_dir.path())?;
+        return Ok((work_dir, restored));
+    }
     let probe = run_isql_raw(
         paths,
         &copy_path,
@@ -626,6 +643,25 @@ fn parse_movement_row(row: &RawRow) -> Option<LegacyCashMovement> {
     })
 }
 
+fn product_inventory(row: &RawRow) -> Result<(bool, Option<i64>)> {
+    let qty = match row.get("DINVENTARIO") {
+        Some(None) => None,
+        _ => {
+            let value = row_f64(row, "DINVENTARIO")
+                .filter(|q| q.is_finite() && q.fract() == 0.0 && q.abs() < i64::MAX as f64)
+                .context("DINVENTARIO unreadable or fractional; review before import")?;
+            Some(value as i64)
+        }
+    };
+    // v2 has no USA_INVENTARIO. Zero and negative quantities are still recorded balances.
+    let tracked = if row.contains_key("USA_INVENTARIO") {
+        is_fb_true(row, "USA_INVENTARIO")
+    } else {
+        qty.is_some()
+    };
+    Ok((tracked, qty))
+}
+
 fn extract_firebird_fdb(
     src: &Path,
     store_code: &str,
@@ -636,8 +672,16 @@ fn extract_firebird_fdb(
     let (_work_dir, db_path) = prepare_queryable_fdb(&paths, src)?;
 
     // Pure v2 backups predate CLIENTESV2 and use CODIGO as the product PK.
-    let pure_v2 = query_rows(&paths, &db_path,
-        "SELECT RDB$RELATION_NAME AS REL FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'CLIENTESV2';")?.iter().all(|row| !row.contains_key("REL"));
+    let schema = query_rows(
+        &paths,
+        &db_path,
+        "SELECT RDB$FIELD_NAME AS FIELD_NAME FROM RDB$RELATION_FIELDS
+         WHERE RDB$RELATION_NAME = 'PRODUCTOS' AND RDB$FIELD_NAME = 'USA_INVENTARIO'
+         UNION ALL
+         SELECT RDB$RELATION_NAME FROM RDB$RELATIONS WHERE RDB$RELATION_NAME = 'CLIENTESV2';",
+    )?;
+    let has_field = |name: &str| schema.iter().any(|row| row_text(row, "FIELD_NAME").as_deref() == Some(name));
+    let pure_v2 = !has_field("CLIENTESV2");
     // 1. Epoch detection
     let epoch_rows = query_rows(
         &paths,
@@ -768,20 +812,18 @@ fn extract_firebird_fdb(
     }
 
     // 4. Products
+    let id = if pure_v2 { "" } else { "ID," };
+    let deleted = if pure_v2 { "" } else { ", ELIMINADO_EN" };
+    let tracking = if has_field("USA_INVENTARIO") { ", USA_INVENTARIO" } else { "" };
     let prod_rows = query_rows(
         &paths,
         &db_path,
-        if pure_v2 { "SELECT
+        &format!("SELECT {id}
                 REPLACE(REPLACE(COALESCE(CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS CODIGO,
                 REPLACE(REPLACE(COALESCE(DESCRIPCION, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS DESCRIPCION,
-                PCOSTO, PVENTA, MAYOREO, DEPT, DINVENTARIO, DINVMINIMO, CHECADO_EN, CASE WHEN DINVENTARIO IS NULL THEN 'f' ELSE 't' END AS USA_INVENTARIO
+                PCOSTO, PVENTA, MAYOREO, DEPT, DINVENTARIO, DINVMINIMO, CHECADO_EN{tracking}{deleted}
          FROM PRODUCTOS
-         WHERE CODIGO IS NOT NULL;" } else { "SELECT ID,
-                REPLACE(REPLACE(COALESCE(CODIGO, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS CODIGO,
-                REPLACE(REPLACE(COALESCE(DESCRIPCION, ''), ASCII_CHAR(13), ''), ASCII_CHAR(10), ' ') AS DESCRIPCION,
-                PCOSTO, PVENTA, MAYOREO, DEPT, DINVENTARIO, DINVMINIMO, CHECADO_EN, USA_INVENTARIO, ELIMINADO_EN
-         FROM PRODUCTOS
-         WHERE CODIGO IS NOT NULL;" },
+         WHERE CODIGO IS NOT NULL;"),
     )?;
     let mut products = Vec::with_capacity(prod_rows.len());
     for r in &prod_rows {
@@ -792,13 +834,8 @@ fn extract_firebird_fdb(
         let cost_cents = Money::from_f64(row_f64(r, "PCOSTO").unwrap_or(0.0));
         let price_cents = Money::from_f64(row_f64(r, "PVENTA").unwrap_or(0.0));
         let wholesale_cents = Money::from_f64(row_f64(r, "MAYOREO").unwrap_or(0.0));
-        let tracks_inventory = is_fb_true(r, "USA_INVENTARIO");
-        let stock_qty = match r.get("DINVENTARIO") {
-            Some(None) => None,
-            _ => Some(row_f64(r, "DINVENTARIO")
-                .filter(|q| q.is_finite() && q.fract() == 0.0 && q.abs() < i64::MAX as f64)
-                .with_context(|| format!("{store_code}/{barcode}: DINVENTARIO unreadable or fractional; review before import"))? as i64),
-        };
+        let (tracks_inventory, stock_qty) = product_inventory(r)
+            .with_context(|| format!("{store_code}/{barcode}: invalid inventory"))?;
         let min_stock = row_f64(r, "DINVMINIMO").unwrap_or(0.0).round() as i64;
         let is_active = r.get("ELIMINADO_EN").and_then(|o| o.as_ref()).is_none();
         let checked_at = row_ts(r, "CHECADO_EN");
@@ -1299,9 +1336,31 @@ mod tests {
     }
 
     #[test]
-    fn copy_readonly_to_temp_clears_readonly_flag() -> Result<()> {
+    fn inventory_preserves_v2_null_zero_and_negative_balances() -> Result<()> {
+        let mut row = RawRow::from([("DINVENTARIO".into(), None)]);
+        assert_eq!(product_inventory(&row)?, (false, None));
+        row.insert("DINVENTARIO".into(), Some(b"0.000".to_vec()));
+        assert_eq!(product_inventory(&row)?, (true, Some(0)));
+        row.insert("DINVENTARIO".into(), Some(b"-9.00".to_vec()));
+        assert_eq!(product_inventory(&row)?, (true, Some(-9)));
+        row.insert("USA_INVENTARIO".into(), Some(b"f".to_vec()));
+        assert_eq!(product_inventory(&row)?, (false, Some(-9)));
+        row.insert("DINVENTARIO".into(), Some(b"1.25".to_vec()));
+        assert!(product_inventory(&row).is_err());
+        row.remove("DINVENTARIO");
+        assert!(product_inventory(&row).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_source_copies_are_writable_and_private() -> Result<()> {
+        check_source_copy("readonly.fdb", "fdb")?;
+        check_source_copy("readonly.FbK", "fbk")
+    }
+
+    fn check_source_copy(filename: &str, extension: &str) -> Result<()> {
         let src_dir = TempDir::new()?;
-        let src = src_dir.path().join("readonly.fdb");
+        let src = src_dir.path().join(filename);
         fs::write(&src, b"dummy firebird payload")?;
 
         let mut src_perms = fs::metadata(&src)?.permissions();
@@ -1310,6 +1369,7 @@ mod tests {
         assert!(fs::metadata(&src)?.permissions().readonly());
 
         let (_dst_dir, dst) = copy_readonly_to_temp(&src)?;
+        assert_eq!(dst.extension().unwrap(), extension);
         assert!(!fs::metadata(&dst)?.permissions().readonly());
         std::fs::OpenOptions::new()
             .read(true)

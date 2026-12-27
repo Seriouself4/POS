@@ -235,6 +235,17 @@ pub async fn record_baseline(
     s: &StoreExtract,
     source: &str,
 ) -> Result<()> {
+    record_baseline_with_mappings(tx, id, s, source, &BTreeMap::new(), &BTreeMap::new()).await
+}
+
+pub async fn record_baseline_with_mappings(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    s: &StoreExtract,
+    source: &str,
+    product_map: &BTreeMap<&str, Uuid>,
+    scan_aliases: &BTreeMap<&str, Uuid>,
+) -> Result<()> {
     let snapshot = Snapshot::new(s, source)?;
     sqlx::query(
         "INSERT INTO legacy_cutover (store_id,revision,status,evidence)
@@ -242,7 +253,7 @@ pub async fn record_baseline(
         FROM stores WHERE id=$1",
     )
     .bind(id)
-    .bind(json!({"baseline":snapshot}))
+    .bind(json!({"baseline":snapshot, "product_map":product_map, "scan_aliases":scan_aliases}))
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -328,7 +339,12 @@ pub async fn prepare(
         report.archive_revision = revision;
         report.resumed = true;
     } else {
-        report.approval = fingerprint(&(report.store_id, revision, &previous, source, s))?;
+        let review = (report.store_id, revision, &previous, source, s);
+        report.approval = if evidence.get("product_map").is_some() {
+            fingerprint(&(review, &evidence["product_map"], &evidence["scan_aliases"]))?
+        } else {
+            fingerprint(&review)?
+        };
     }
     if !report.dry_run {
         ensure!(

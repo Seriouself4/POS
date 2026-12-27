@@ -58,6 +58,10 @@ pub struct BranchInventoryCellDto {
     pub store_id: String,
     pub store_code: String,
     pub store_name: String,
+    #[serde(default)]
+    pub stock_missing: bool,
+    #[serde(default)]
+    pub stock_partial: bool,
     pub stock_qty: i64,
     pub apartados_qty: i64,
     pub available_qty: i64,
@@ -77,6 +81,10 @@ pub struct InventoryItem {
     pub color: String,
     pub color_tela: String,
     pub size: String,
+    #[serde(default)]
+    pub stock_missing: bool,
+    #[serde(default)]
+    pub stock_partial: bool,
     pub stock_qty: i64,
     pub apartados_qty: i64,
     pub reserved_un_deducted_qty: i64,
@@ -102,6 +110,10 @@ pub struct InventoryItem {
 #[serde(rename_all = "camelCase")]
 pub struct InventoryTotals {
     pub sku_count: usize,
+    #[serde(default)]
+    pub stock_missing: bool,
+    #[serde(default)]
+    pub stock_partial: bool,
     pub stock_qty: i64,
     pub apartados_qty: i64,
     pub reserved_un_deducted_qty: i64,
@@ -110,6 +122,11 @@ pub struct InventoryTotals {
 impl InventoryTotals {
     fn add(&mut self, item: &InventoryItem) {
         self.sku_count += 1;
+        if self.sku_count == 1 {
+            self.stock_missing = item.stock_missing;
+        }
+        self.stock_partial |= item.stock_partial || self.stock_missing != item.stock_missing;
+        self.stock_missing &= item.stock_missing;
         self.stock_qty += item.stock_qty;
         self.apartados_qty += item.apartados_qty;
         self.reserved_un_deducted_qty += item.reserved_un_deducted_qty;
@@ -157,9 +174,9 @@ fn compute_transfer_gap(cells: &[BranchInventoryCellDto]) -> bool {
     if cells.len() < 2 {
         return false;
     }
-    let min_avail = cells.iter().map(|c| c.available_qty).min().unwrap_or(0);
-    let max_avail = cells.iter().map(|c| c.available_qty).max().unwrap_or(0);
-    min_avail == 0 && max_avail >= 4
+    let known = cells.iter().filter(|cell| !cell.stock_missing && !cell.stock_partial);
+    known.clone().any(|cell| cell.available_qty == 0)
+        && known.into_iter().any(|cell| cell.available_qty >= 4)
 }
 
 fn origin_label(origin: OriginType) -> &'static str {
@@ -239,6 +256,8 @@ pub fn aggregate_inventory(
                                 store_id: sid.clone(),
                                 store_code: scode.clone(),
                                 store_name: sname.clone(),
+                                stock_missing: true,
+                                stock_partial: false,
                                 stock_qty: 0,
                                 apartados_qty: 0,
                                 available_qty: 0,
@@ -268,6 +287,7 @@ pub fn aggregate_inventory(
                 );
             }
             if let Some(cell) = cells.get_mut(&item.store_id) {
+                cell.stock_missing = item.stock_missing;
                 cell.stock_qty += item.stock_qty;
                 cell.apartados_qty += item.apartados_qty;
                 cell.available_qty += item.available_qty;
@@ -280,6 +300,9 @@ pub fn aggregate_inventory(
                     .iter()
                     .filter_map(|(sid, _, _)| cells.get(sid).cloned())
                     .collect();
+                base.stock_missing = base.branch_stocks.iter().all(|c| c.stock_missing);
+                base.stock_partial = !base.stock_missing
+                    && base.branch_stocks.iter().any(|c| c.stock_missing);
                 base.has_transfer_gap = compute_transfer_gap(&base.branch_stocks);
                 base
             })
@@ -319,8 +342,8 @@ pub fn aggregate_inventory(
         let stock_matches = match query.stock_filter {
             StockFilter::All => true,
             StockFilter::InStock => item.stock_qty > 0,
-            StockFilter::ZeroStock => item.stock_qty <= 0,
-            StockFilter::LowStock => item.stock_qty <= item.min_stock,
+            StockFilter::ZeroStock => !item.stock_missing && !item.stock_partial && item.stock_qty <= 0,
+            StockFilter::LowStock => !item.stock_missing && !item.stock_partial && item.stock_qty <= item.min_stock,
             StockFilter::WithLayaways => item.apartados_qty > 0,
             StockFilter::NoSales60Days => item.days_since_last_sale.is_none_or(|d| d >= 60),
         };
@@ -402,6 +425,8 @@ pub fn aggregate_inventory(
                         if let Some(existing) =
                             agg_cells.iter_mut().find(|c| c.store_id == cell.store_id)
                         {
+                            existing.stock_partial |= existing.stock_missing != cell.stock_missing;
+                            existing.stock_missing &= cell.stock_missing;
                             existing.stock_qty += cell.stock_qty;
                             existing.apartados_qty += cell.apartados_qty;
                             existing.available_qty += cell.available_qty;
@@ -490,11 +515,18 @@ pub fn inventory_summary_to_csv(report: &InventorySummaryResponse) -> String {
                         .branch_stocks
                         .iter()
                         .find(|c| &c.store_id == sid)
-                        .map(|c| c.available_qty)
-                        .unwrap_or(0);
-                    fields.push(avail.to_string());
+                        .filter(|c| !c.stock_missing)
+                        .map(|c| c.available_qty.to_string())
+                        .unwrap_or_default();
+                    fields.push(avail);
                 }
-                fields.push(item.available_qty.to_string());
+                fields.push(if item.stock_missing {
+                    String::new()
+                } else if item.stock_partial {
+                    format!("{} (parcial)", item.available_qty)
+                } else {
+                    item.available_qty.to_string()
+                });
                 fields.push(item.apartados_qty.to_string());
                 fields.push(origin_label(item.origin_type).to_string());
                 fields.push(if item.has_transfer_gap { "Sí" } else { "No" }.to_string());
@@ -525,10 +557,10 @@ pub fn inventory_summary_to_csv(report: &InventorySummaryResponse) -> String {
                 item.color.clone(),
                 item.color_tela.clone(),
                 item.size.clone(),
-                item.stock_qty.to_string(),
+                if item.stock_missing { String::new() } else { item.stock_qty.to_string() },
                 item.apartados_qty.to_string(),
                 item.reserved_un_deducted_qty.to_string(),
-                item.available_qty.to_string(),
+                if item.stock_missing { String::new() } else { item.available_qty.to_string() },
                 item.min_stock.to_string(),
             ];
             csv.push_str(
@@ -573,6 +605,32 @@ mod tests {
         assert_eq!(report.totals.stock_qty, 1803);
         assert_eq!(report.totals.available_qty, 1202);
         assert_eq!(inventory_summary_to_csv(&report).lines().count(), 602);
+    }
+
+    #[test]
+    fn missing_stock_is_distinct_from_negative_and_zero() {
+        let items = vec![
+            InventoryItem { store_id: "local".into(), product_id: "a".into(), stock_qty: -5, ..Default::default() },
+            InventoryItem { store_id: "local".into(), product_id: "b".into(), stock_missing: true, ..Default::default() },
+            InventoryItem { store_id: "local".into(), product_id: "c".into(), ..Default::default() },
+        ];
+        let report = aggregate_inventory(
+            items,
+            &InventorySummaryQuery {
+                stock_filter: StockFilter::ZeroStock,
+                ..Default::default()
+            },
+            "local".into(),
+            "Local".into(),
+            false,
+        );
+        assert_eq!(report.totals.sku_count, 2);
+        assert_eq!(report.totals.stock_qty, -5);
+        assert_eq!(report.totals.available_qty, 0);
+        assert!(!compute_transfer_gap(&[
+            BranchInventoryCellDto { stock_missing: true, ..Default::default() },
+            BranchInventoryCellDto { available_qty: 8, ..Default::default() },
+        ]));
     }
 
     #[test]

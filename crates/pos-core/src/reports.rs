@@ -160,6 +160,11 @@ pub struct ExecutiveSummaryDto {
     pub weekly_buckets: Vec<FixedWeekBucketDto>,
 }
 
+// Older servers supplied only a numeric quantity and coalesced absent rows to zero.
+fn legacy_stock_known() -> bool {
+    true
+}
+
 /// Compact per-branch available stock entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -555,6 +560,8 @@ pub struct RestockQueueItemDto {
     pub master_restocked_qty: i64,
     pub pending_qty: i64,
     pub current_stock_qty: i64,
+    #[serde(default = "legacy_stock_known")]
+    pub stock_known: bool,
 }
 
 /// Response payload for a store's live restock ("Por surtir") queue.

@@ -513,6 +513,8 @@ export interface ProgramacionRowDto {
 }
 
 export interface BranchInventoryCellDto {
+  stockMissing?: boolean;
+  stockPartial?: boolean;
   storeId: string;
   storeCode: string;
   storeName: string;
@@ -602,6 +604,8 @@ export interface InventorySummaryQuery {
 }
 
 export interface InventorySummaryTotals {
+  stockMissing?: boolean;
+  stockPartial?: boolean;
   skuCount: number;
   stockQty: number;
   apartadosQty: number;

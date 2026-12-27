@@ -351,12 +351,17 @@ describe('Reports, Restock Queue, and Checkout Ergonomics', () => {
       expect.objectContaining({ storeId: 'suc-sat-1' }),
     );
     const initialCalls = mockedIpc.getRestockQueue.mock.calls.length;
+    mockedIpc.getRestockQueue.mockResolvedValueOnce({
+      ...SAMPLE_QUEUE,
+      items: SAMPLE_QUEUE.items.map((item) => ({ ...item, currentStockQty: 0, stockKnown: false })),
+    });
 
     // 10s polling tick
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10_000);
     });
     expect(mockedIpc.getRestockQueue).toHaveBeenCalledTimes(initialCalls + 1);
+    expect(screen.getByText('Sin dato')).toBeInTheDocument();
 
     vi.useRealTimers();
 

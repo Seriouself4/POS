@@ -12,7 +12,7 @@ type Receipt = {
 };
 
 export function InitialSetup({ stage, refresh, logout }: {
-  stage: string; refresh: () => void; logout: () => void;
+  stage: string; refresh: () => void; logout?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -83,7 +83,7 @@ export function InitialSetup({ stage, refresh, logout }: {
       </>}
       {busy && <p role="status">Verificando la instalación…</p>}
       {error && <div role="alert">{error}</div>}
-      <button disabled={busy} onClick={logout}>Cerrar sesión</button>
+      {logout && <button disabled={busy} onClick={logout}>Cerrar sesión</button>}
     </section>
   </div>;
 }
@@ -93,7 +93,7 @@ export function RecoverConnection({ refresh }: {refresh: () => void}) {
   const [busy, setBusy] = useState(false);
   return <details>
     <summary>Recuperar conexión como administrador</summary>
-    <p>Usa las credenciales del servidor verificado y una cuenta administradora. Antes del primer acceso en línea, usa el administrador inicial de este equipo.</p>
+    <p>Usa las credenciales del servidor verificado y una cuenta administradora.</p>
     <form onSubmit={async e => {
       e.preventDefault();
       const form = e.currentTarget;

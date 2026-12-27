@@ -61,7 +61,8 @@ export function SessionGate({ children }: { children: (props: SignedIn) => React
     };
   }, [session?.account, refresh]);
 
-  const isSignedOut = Boolean(session && !session.account);
+  const enrollmentPending = ['fresh', 'staged'].includes(session?.setupStage ?? '');
+  const isSignedOut = Boolean(session && !session.account && !enrollmentPending);
   useEffect(() => {
     if (!isSignedOut) {
       setUpdaterStatus(null);
@@ -110,9 +111,14 @@ export function SessionGate({ children }: { children: (props: SignedIn) => React
     ? <div role="alert">{error} <button onClick={refresh}>Reintentar</button></div>
     : 'Verificando sesión…'}</div>;
 
+  if (session.setupStage && enrollmentPending && (session.anonymousEnrollment || session.account)) {
+    const logout = session.account ? () => void run('cashier_logout') : undefined;
+    return <InitialSetup stage={session.setupStage} refresh={refresh} logout={logout}/>;
+  }
+
   if (session.account) {
     const logout = () => void run('cashier_logout');
-    if (session.setupStage && ['fresh', 'staged', 'hardware'].includes(session.setupStage)) {
+    if (session.setupStage === 'hardware') {
       return <InitialSetup stage={session.setupStage} refresh={refresh} logout={logout}/>;
     }
     const offline: Grant[] = ['checkout', 'layaways', 'clients', 'products_read', 'stock_local'];

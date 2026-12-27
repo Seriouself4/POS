@@ -146,14 +146,24 @@ function mergeOptions(
   return merged.sort((a, b) => a.localeCompare(b, 'es', { numeric: true }));
 }
 
-const TOTALS: { key: keyof InventorySummaryTotals; label: string }[] = [
+type QuantityKey = Exclude<keyof InventorySummaryTotals, 'stockMissing' | 'stockPartial'>;
+
+function quantityLabel(stock: Partial<InventorySummaryTotals>, key: QuantityKey) {
+  if (key === 'stockQty' || key === 'availableQty') {
+    if (stock.stockMissing) return 'Sin dato';
+    if (stock.stockPartial) return `${stock[key]} (parcial)`;
+  }
+  return stock[key];
+}
+
+const TOTALS: { key: QuantityKey; label: string }[] = [
   { key: 'skuCount', label: 'SKUs' },
   { key: 'stockQty', label: 'Existencia física' },
   { key: 'apartadosQty', label: 'En apartados' },
   { key: 'availableQty', label: 'Disponible para venta' },
 ];
 
-type SortKey = 'label' | keyof InventorySummaryTotals;
+type SortKey = 'label' | QuantityKey;
 
 export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
   storeStatus,
@@ -463,7 +473,7 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
             {TOTALS.map(({ key, label }) => (
               <div className="kpi-card" key={key}>
                 <div className="kpi-label">{label}</div>
-                <div className="kpi-value">{report.totals[key]}</div>
+                <div className="kpi-value">{quantityLabel(report.totals, key)}</div>
               </div>
             ))}
           </div>
@@ -494,7 +504,7 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
                           )}
                         </td>
                         {TOTALS.filter(({ key }) => !showBranchColumns || key !== 'availableQty').map(({ key }) => (
-                          <td className="num" key={key}>{row.totals[key]}</td>
+                          <td className="num" key={key}>{quantityLabel(row.totals, key)}</td>
                         ))}
                         {showBranchColumns && branchColumns.map((col) => {
                           const cell = findBranchCell(row.branchStocks, col);
@@ -502,13 +512,13 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
                             <td
                               key={col.storeId}
                               className="num"
-                              title={cell ? `Física: ${cell.stockQty} · Apartados: ${cell.apartadosQty}` : undefined}
+                              title={cell && !cell.stockMissing ? `Física: ${quantityLabel(cell, 'stockQty')} · Apartados: ${cell.apartadosQty}` : undefined}
                             >
-                              {cell ? cell.availableQty : 0}
+                              {cell ? quantityLabel(cell, 'availableQty') : 'Sin dato'}
                             </td>
                           );
                         })}
-                        {showBranchColumns && <td className="num">{row.totals.availableQty}</td>}
+                        {showBranchColumns && <td className="num">{quantityLabel(row.totals, 'availableQty')}</td>}
                       </tr>
                       {expanded === row && (
                         <tr><td colSpan={totalColSpan}>
@@ -548,7 +558,7 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
                                   <td>{item.category}</td>
                                   <td>{item.color}<br />{item.colorTela}</td>
                                   <td>{item.size}</td>
-                                  <td className="num">{item.stockQty}</td>
+                                  <td className="num">{quantityLabel(item, 'stockQty')}</td>
                                   <td className="num">{item.apartadosQty}</td>
                                   <td className="num">{item.reservedUnDeductedQty}</td>
                                   {showBranchColumns && branchColumns.map((col) => {
@@ -557,13 +567,13 @@ export const InventorySummaryPanel: React.FC<InventorySummaryPanelProps> = ({
                                       <td
                                         key={col.storeId}
                                         className="num"
-                                        title={cell ? `Física: ${cell.stockQty} · Apartados: ${cell.apartadosQty}` : undefined}
+                                        title={cell && !cell.stockMissing ? `Física: ${quantityLabel(cell, 'stockQty')} · Apartados: ${cell.apartadosQty}` : undefined}
                                       >
-                                        {cell ? cell.availableQty : 0}
+                                        {cell ? quantityLabel(cell, 'availableQty') : 'Sin dato'}
                                       </td>
                                     );
                                   })}
-                                  <td className="num">{item.availableQty}</td>
+                                  <td className="num">{quantityLabel(item, 'availableQty')}</td>
                                   <td className="num">{item.minStock}</td>
                                 </tr>
                               ))}</tbody>

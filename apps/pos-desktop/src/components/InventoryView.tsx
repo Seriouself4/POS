@@ -96,6 +96,7 @@ const InventoryTable = React.memo(function InventoryTable({
                   <StockReadout
                     stockKnown={item.stockKnown} stockQty={item.stockQty}
                     apartadosQty={item.apartadosQty}
+                    availableQty={item.availableQty}
                   />
                 </td>
                 {canAdjust && (

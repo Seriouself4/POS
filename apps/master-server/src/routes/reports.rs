@@ -1004,7 +1004,7 @@ pub async fn get_restock_queue(
              d.name AS category,
              p.color,
              p.size,
-             COALESCE(si.quantity, 0)::BIGINT AS current_stock_qty
+             si.quantity::BIGINT AS current_stock_qty
          FROM products p
          LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
          LEFT JOIN store_inventory si ON si.store_id = $1 AND si.product_id = p.id
@@ -1051,7 +1051,7 @@ pub async fn get_restock_queue(
         let sku: String = row
             .try_get("sku")
             .map_err(|e| internal_error("read sku", e))?;
-        let current_stock_qty: i64 = row
+        let current_stock_qty: Option<i64> = row
             .try_get("current_stock_qty")
             .map_err(|e| internal_error("read current_stock_qty", e))?;
 
@@ -1066,7 +1066,8 @@ pub async fn get_restock_queue(
             net_sold_qty,
             master_restocked_qty,
             pending_qty,
-            current_stock_qty,
+            stock_known: current_stock_qty.is_some(),
+            current_stock_qty: current_stock_qty.unwrap_or_default(),
         });
     }
 

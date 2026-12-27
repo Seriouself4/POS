@@ -1091,6 +1091,8 @@ pub fn propose_at(
         if p.is_active
             && !protected.contains(code)
             && !conflict
+            // A known alias must not turn a missing count into a partial shop total.
+            && group.iter().all(|source| source.stock_qty.is_some())
             && p.department_name.is_some()
             && (p.size.is_some()
                 || n.split_whitespace().count() > 1
@@ -1145,6 +1147,7 @@ pub fn propose_at(
                     p.price_updated_at = other.price_updated_at;
                     p.winner_store_code = other.winner_store_code.clone();
                 }
+                p.tracks_inventory |= other.tracks_inventory;
                 p.sources.extend(other.sources.clone());
                 p.merged_barcodes.extend(other.sources);
                 for (store, q) in other.stock_by_store {

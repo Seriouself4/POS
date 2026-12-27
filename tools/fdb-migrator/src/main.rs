@@ -17,7 +17,7 @@ use fdb_migrator::reconcile_store::{run_reconcile_store, ReconcileStoreOptions};
 #[derive(Debug, Parser)]
 #[command(
     name = "fdb-migrator",
-    about = "Migrate legacy Firebird .FDB stores into multi-store PostgreSQL and SQLite POS databases"
+    about = "Migrate legacy Firebird .FDB databases and .FBK backups into multi-store PostgreSQL and SQLite POS databases"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -26,7 +26,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Read-only inspection of one or more stores (.FDB or .json), writing review CSVs and plan JSONs.
+    /// Read-only inspection of one or more stores (.FDB, .FBK or .json), writing review CSVs and plan JSONs.
     Inspect {
         /// Store spec in `<store_code>:<path>` form (first store is treated as master).
         #[arg(long = "store", required = true)]
@@ -133,12 +133,12 @@ enum Commands {
         #[arg(long = "overwrite-existing", default_value_t = false)]
         overwrite_existing: bool,
     },
-    /// Reconcile a staggered-cutover store's `.FDB` catch-up extract into PostgreSQL and optionally re-export SQLite.
+    /// Reconcile a staggered-cutover store's `.FDB` or `.FBK` catch-up extract into PostgreSQL and optionally re-export SQLite.
     ReconcileStore {
         /// Store code in PostgreSQL `stores.code`.
         #[arg(long = "store-code")]
         store_code: String,
-        /// Path to the store's legacy Firebird `.FDB` file.
+        /// Path to the store's legacy Firebird `.FDB` database or `.FBK` backup.
         #[arg(long = "fdb")]
         fdb: PathBuf,
         /// Final delivery, before FBK restoration or ZIP extraction.

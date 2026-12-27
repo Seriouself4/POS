@@ -362,32 +362,48 @@ async fn confirm_with(state: &AppState, env: &EnrollEnv, receipt: Receipt) -> Re
     Ok(())
 }
 
+async fn authorize_enrollment<'a>(
+    state: &'a AppState,
+    cashier_nonce: Option<&str>,
+) -> Result<tokio::sync::MutexGuard<'a, ()>> {
+    let lock = state.gate.lock().await;
+    let unbootstrapped_enrollment = {
+        let c = state.conn()?;
+        cashier::Device::load(&c)?.can_enroll_anonymously(&c, &stage(&c)?)?
+    };
+    if unbootstrapped_enrollment {
+        return Ok(lock);
+    }
+    drop(lock);
+    cashier::authorize(state, cashier_nonce.unwrap_or(""), "admin").await
+}
+
 #[tauri::command]
 pub async fn enrollment_session(
     state: tauri::State<'_, AppState>,
-    cashier_nonce: String,
+    cashier_nonce: Option<String>,
 ) -> Result<SessionInfo> {
-    let _guard = cashier::authorize(&state, &cashier_nonce, "admin").await?;
+    let _guard = authorize_enrollment(&state, cashier_nonce.as_deref()).await?;
     session_info_with(&state, &EnrollEnv::production()).await
 }
 
 #[tauri::command]
 pub async fn preview_enrollment(
     state: tauri::State<'_, AppState>,
-    cashier_nonce: String,
+    cashier_nonce: Option<String>,
     code: Option<String>,
 ) -> Result<Receipt> {
-    let _guard = cashier::authorize(&state, &cashier_nonce, "admin").await?;
+    let _guard = authorize_enrollment(&state, cashier_nonce.as_deref()).await?;
     preview_with(&state, &EnrollEnv::production(), code).await
 }
 
 #[tauri::command]
 pub async fn confirm_enrollment(
     state: tauri::State<'_, AppState>,
-    cashier_nonce: String,
+    cashier_nonce: Option<String>,
     receipt: Receipt,
 ) -> Result<()> {
-    let _guard = cashier::authorize(&state, &cashier_nonce, "admin").await?;
+    let _guard = authorize_enrollment(&state, cashier_nonce.as_deref()).await?;
     confirm_with(&state, &EnrollEnv::production(), receipt).await
 }
 
@@ -812,5 +828,59 @@ mod tests {
             assert_eq!(activate_calls[0]["revision"], 12);
             assert_eq!(activate_calls[1]["digest"], receipt.digest);
         }
+    }
+
+    #[tokio::test]
+    async fn enrollment_authorization_allows_unbootstrapped_fresh_and_guards_after_account_or_install()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("app").join("pos-desktop.sqlite3");
+        let state = AppState::open(db_path.clone()).unwrap();
+        assert_eq!(stage(&*state.conn().unwrap()).unwrap(), "fresh");
+
+        // Unbootstrapped fresh production DB allows enrollment without a throwaway local admin.
+        let initial = cashier::status(&state.conn().unwrap()).unwrap();
+        assert!(initial.anonymous_enrollment);
+        drop(authorize_enrollment(&state, None).await.unwrap());
+
+        // Once a local account exists, enrollment requires a valid admin nonce.
+        {
+            let c = state.conn().unwrap();
+            c.execute(
+                "INSERT INTO cashier_accounts VALUES(?1,'admin','hash',?2,1,1)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    serde_json::to_string(pos_core::accounts::GRANTS).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        drop(state);
+        for phase in ["fresh", "staged"] {
+            journal(&db_path)
+                .unwrap()
+                .execute("UPDATE installation SET phase=?1", [phase])
+                .unwrap();
+            let restarted = AppState::open(db_path.clone()).unwrap();
+            let status = cashier::status(&restarted.conn().unwrap()).unwrap();
+            assert_eq!(status.setup_stage, phase);
+            assert!(!status.bootstrap && !status.anonymous_enrollment);
+            assert!(status.account.is_none());
+            assert!(authorize_enrollment(&restarted, None).await.is_err());
+            assert!(authorize_enrollment(&restarted, Some("forged"))
+                .await
+                .is_err());
+        }
+
+        // Installed / complete DBs with zero local accounts also require authorization.
+        let state = AppState::open(db_path.clone()).unwrap();
+        {
+            let c = state.conn().unwrap();
+            c.execute("DELETE FROM cashier_accounts", []).unwrap();
+            let j = journal(&db_path).unwrap();
+            j.execute("UPDATE installation SET phase='installed'", [])
+                .unwrap();
+        }
+        assert!(authorize_enrollment(&state, None).await.is_err());
     }
 }

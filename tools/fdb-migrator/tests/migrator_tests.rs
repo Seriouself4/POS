@@ -951,6 +951,47 @@ fn price_decrease_stays_active_and_black_vs_negro_and_sizes_stay_separate() {
 }
 
 #[test]
+fn cleanup_inventory_keeps_unknown_counts_separate_and_tracks_signed_aliases() {
+    use fdb_migrator::loader::PlanSnapshot;
+    let now = ts(2026, 12, 24, 12);
+    let record = |code, qty, at| {
+        prod_rec("store3", 2, code, "Bleach 36", Some("CABALLERO BERMUDA"), 52000, qty, Some(at))
+    };
+    let mut winner = record("710001", 5, now);
+    winner.tracks_inventory = false;
+    let alias = record("710002", -2, now - Duration::days(1));
+    let mut unknown = record("710003", 0, now - Duration::days(2));
+    unknown.stock_qty = None;
+    let snapshot = PlanSnapshot {
+        generated_at: now,
+        cleanup_mode: "catalog_cleanup".into(),
+        cutoff_at: None,
+        stores: vec![StoreExtract {
+            store_code: "store3".into(),
+            store_rank: 2,
+            store_name: "Carranza".into(),
+            epoch: SchemaEpoch::V2xActive,
+            epoch_signals: EpochSignals::default(),
+            departments: vec![],
+            products: vec![winner, alias, unknown],
+            layaway_accounts: vec![],
+            sales_tickets: vec![],
+            cortes: vec![],
+            cash_movements: vec![],
+            returned_abonos: vec![],
+        }],
+    };
+    let (plan, _) = fdb_migrator::cleanup::propose(&snapshot).unwrap();
+    assert_eq!(plan.canonical_products.len(), 2);
+    let product = |barcode: &str| {
+        plan.canonical_products.iter().find(|p| p.barcode == barcode).unwrap()
+    };
+    assert!(product("710001").tracks_inventory);
+    assert_eq!(product("710001").stock_by_store["store3"], 3);
+    assert!(product("710003").stock_by_store.is_empty());
+}
+
+#[test]
 fn dinventario_null_zero_and_negative_persist_accurately() {
     let tmp = TempDir::new().unwrap();
     let fixture = tmp.path().join("shop.json");

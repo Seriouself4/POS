@@ -987,14 +987,14 @@ async fn recover(state: &AppState, username: String, password: String, json: Str
         .await
         .map_err(err)?;
     match phase.as_str() {
-        "installed" => {
+        "installed" if owner.is_some() || verifier.is_some() => {
             if !owner.is_some_and(|name| name.eq_ignore_ascii_case(&username))
                 || !verifier.is_some_and(|hash| verify_password(&password, &hash))
             {
                 return Err("Usa el administrador inicial de este equipo.".into());
             }
         }
-        "complete" => {
+        "installed" | "complete" => {
             let session: Session = client
                 .post(format!("{trusted}/api/v1/accounts/login"))
                 .header("x-account-policy", "2")
@@ -1339,5 +1339,171 @@ mod tests {
         let err =
             install_verified_package_headless(&state, &pkg_dir.to_string_lossy(), None).unwrap_err();
         assert_eq!(err, CLOSED);
+    }
+
+    #[test]
+    fn fresh_and_staged_status_skip_bootstrap_while_hardware_and_complete_keep_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = open_fresh_state(&tmp.path().join("prod"));
+        let st = cashier::status(&*state.conn().unwrap()).unwrap();
+        assert_eq!(st.setup_stage, "fresh");
+        assert!(!st.bootstrap);
+        assert!(st.account.is_none());
+
+        let (_, profile_json) =
+            signed_profile_json("blanco", "Sucursal Blanco", StoreRole::Satellite);
+        stage_profile(&state, profile_json, None, false).unwrap();
+        let st = cashier::status(&*state.conn().unwrap()).unwrap();
+        assert_eq!(st.setup_stage, "staged");
+        assert!(!st.bootstrap);
+        assert!(st.account.is_none());
+
+        // Hardware phase still requires local admin bootstrap.
+        {
+            let j = journal(&state.db_path).unwrap();
+            j.execute("UPDATE installation SET phase='hardware'", [])
+                .unwrap();
+        }
+        let st = cashier::status(&*state.conn().unwrap()).unwrap();
+        assert_eq!(st.setup_stage, "hardware");
+        assert!(st.bootstrap);
+        assert!(st.account.is_none());
+
+        // Complete local DB with 0 accounts also keeps local admin bootstrap.
+        {
+            let j = journal(&state.db_path).unwrap();
+            j.execute("UPDATE installation SET phase='complete'", [])
+                .unwrap();
+        }
+        let st = cashier::status(&*state.conn().unwrap()).unwrap();
+        assert_eq!(st.setup_stage, "complete");
+        assert!(st.bootstrap);
+        assert!(st.account.is_none());
+    }
+
+    #[tokio::test]
+    async fn recover_in_installed_phase_without_local_owner_verifies_master_admin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let trusted_url = format!("http://{addr}");
+        let store_id = Uuid::new_v4();
+
+        let admin_grants: Vec<String> = pos_core::accounts::GRANTS
+            .iter()
+            .map(|g| (*g).to_string())
+            .collect();
+        let admin_session = Session {
+            token: "tok-admin".into(),
+            event_token: "evt-admin".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+            account: pos_core::accounts::Account {
+                id: Uuid::new_v4(),
+                username: "admin".into(),
+                grants: admin_grants,
+                enabled: true,
+                version: 1,
+            },
+        };
+        let cashier_session = Session {
+            token: "tok-cashier".into(),
+            event_token: "evt-cashier".into(),
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+            account: pos_core::accounts::Account {
+                id: Uuid::new_v4(),
+                username: "cajera".into(),
+                grants: vec!["checkout".into()],
+                enabled: true,
+                version: 1,
+            },
+        };
+        let pull_body = serde_json::to_vec(&serde_json::json!({
+            "events": [],
+            "latest_seq": 0,
+            "has_more": false
+        }))
+        .unwrap();
+        let admin_body = serde_json::to_vec(&admin_session).unwrap();
+        let cashier_body = serde_json::to_vec(&cashier_session).unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.starts_with("GET /api/v1/sync/pull") {
+                    ("200 OK", pull_body.as_slice())
+                } else if req.starts_with("POST /api/v1/accounts/login") {
+                    if req.contains("\"cajera\"") {
+                        ("200 OK", cashier_body.as_slice())
+                    } else {
+                        ("200 OK", admin_body.as_slice())
+                    }
+                } else {
+                    ("204 No Content", &[][..])
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = open_fresh_state(&tmp.path().join("app"));
+        {
+            let c = state.conn().unwrap();
+            let now = Utc::now().to_rfc3339();
+            c.execute(
+                "INSERT OR REPLACE INTO stores (id, code, name, role, is_active, created_at, updated_at)
+                 VALUES (?1, 'BLANCO', 'Blanco', 'master', 1, ?2, ?2)",
+                params![store_id.to_string(), now],
+            )
+            .unwrap();
+            set_setting(&c, "active_store_id", &store_id.to_string()).unwrap();
+            set_setting(&c, "server_url", &trusted_url).unwrap();
+            set_setting(&c, "sync_token", "old-token").unwrap();
+            set_setting(&c, "production_enrollment", "true").unwrap();
+            let j = journal(&state.db_path).unwrap();
+            j.execute("UPDATE installation SET phase='installed'", [])
+                .unwrap();
+            j.execute(
+                "INSERT OR REPLACE INTO recovery VALUES(1,?1,NULL,NULL)",
+                [&trusted_url],
+            )
+            .unwrap();
+        }
+
+        let creds_json = serde_json::json!({
+            "store_id": store_id,
+            "master_api_url": trusted_url,
+            "bearer_token": "new-token-456"
+        })
+        .to_string();
+
+        // Non-admin account is rejected.
+        let err = recover(&state, "cajera".into(), "secret".into(), creds_json.clone())
+            .await
+            .unwrap_err();
+        assert!(err.contains("no autorizado"), "got: {err}");
+
+        // Master admin succeeds and updates sync_token.
+        recover(&state, "admin".into(), "secret".into(), creds_json)
+            .await
+            .unwrap();
+        assert_eq!(
+            get_setting(&*state.conn().unwrap(), "sync_token")
+                .unwrap()
+                .as_deref(),
+            Some("new-token-456")
+        );
+        server.abort();
     }
 }

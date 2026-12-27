@@ -408,6 +408,58 @@ describe('POS Desktop App', () => {
     expect(fireEvent.keyDown(window,{key:'p',ctrlKey:true})).toBe(false);
   });
 
+  it('enrolls a fresh production install directly without asking to create a throwaway local admin', async () => {
+    const receipt = {
+      store_id: '11111111-1111-4111-8111-111111111111',
+      store_code: 'BLANCO',
+      store_name: 'Blanco',
+      revision: 1,
+      digest: 'b'.repeat(64),
+    };
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ account: null, nonce: null, setupStage: 'fresh', anonymousEnrollment: true, bootstrap: false, offline: false, expiresAt: null, conflicts: 0 })
+      .mockResolvedValueOnce({ session_id: 'blanco-sess', blanco: true })
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce({ account: null, nonce: null, setupStage: 'installed', bootstrap: false, offline: false, expiresAt: null, conflicts: 0 });
+    render(<App />);
+    await screen.findByRole('button', { name: 'Verificar base de Blanco' });
+    expect(screen.queryByText('Crear administrador inicial')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Cerrar sesión' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar base de Blanco' }));
+    await screen.findByText('Blanco (BLANCO)');
+    fireEvent.click(screen.getByRole('button', { name: 'Confirmar e instalar' }));
+    await screen.findByText('Iniciar sesión');
+    expect(invoke).toHaveBeenCalledWith('enrollment_session', { cashierNonce: null });
+    expect(invoke).toHaveBeenCalledWith('preview_enrollment', { code: null, cashierNonce: null });
+    expect(invoke).toHaveBeenCalledWith('confirm_enrollment', { receipt, cashierNonce: null });
+  });
+
+  it.each(['fresh', 'staged'])('requires the existing admin to sign in after a %s setup restart', async setupStage => {
+    vi.mocked(invoke)
+      .mockResolvedValueOnce({ setupStage, anonymousEnrollment: false, account: null, nonce: null, bootstrap: false })
+      .mockResolvedValueOnce({ ...signedIn(), setupStage, anonymousEnrollment: false })
+      .mockResolvedValueOnce({ session_id: 'resume-session', blanco: false });
+    render(<App />);
+    fireEvent.change(await screen.findByLabelText('Usuario'), { target: { value: 'admin' } });
+    expect(screen.queryByText('Crear administrador inicial')).toBeNull();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    fireEvent.change(screen.getByLabelText('Contraseña'), { target: { value: 'clave' } });
+    fireEvent.click(screen.getByText('Entrar'));
+    await screen.findByText('resume-session');
+    expect(invoke).toHaveBeenCalledWith('cashier_login', { username: 'admin', password: 'clave' });
+    expect(invoke).toHaveBeenCalledWith('enrollment_session', { cashierNonce: 'session' });
+    expect(mockedIpc.getStoreStatus).not.toHaveBeenCalled();
+  });
+
+  it('keeps local admin bootstrap for hardware local-test setup', async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      account: null, nonce: null, setupStage: 'hardware', bootstrap: true, offline: false, expiresAt: null, conflicts: 0,
+    });
+    render(<App />);
+    expect(await screen.findByText('Crear administrador inicial')).toBeInTheDocument();
+  });
+
   it('requires login, blocks privileged shortcuts offline and clears the workspace on logout', async () => {
     const anonymous = { account:null, nonce:null, bootstrap:false };
     vi.mocked(invoke).mockResolvedValueOnce(anonymous)

@@ -56,6 +56,23 @@ beforeEach(() => {
 });
 
 describe('Inventory summary', () => {
+  it('keeps negative balances and unknown store quantities distinct in the stock list', async () => {
+    const product = {
+      id: '1', sku: 'P1', barcode: '75001', name: 'Camisa', category: 'Ropa',
+      size: 'M', color: 'Azul', priceCents: 100, costCents: 50, active: true,
+      stockQty: -6, apartadosQty: 2, availableQty: 0,
+    };
+    mocked.listInventory.mockResolvedValue([
+      product,
+      { ...product, id: '2', sku: 'P2', stockKnown: false, stockQty: 0 },
+      { ...product, id: '3', sku: 'P3', stockKnown: true, stockQty: 4, availableQty: 4 },
+    ]);
+    render(<Grants.Provider value={['stock_local']}><InventoryView storeStatus={storeStatus} onNotify={notify} /></Grants.Provider>);
+    expect(await screen.findByLabelText('Existencia -6, Apartados 2, Disponible 0')).toBeInTheDocument();
+    expect(screen.getByLabelText('Existencia sin dato, Apartados 2, Disponible sin dato')).toBeInTheDocument();
+    expect(screen.getByLabelText('Existencia 4, Apartados 2, Disponible 4')).toBeInTheDocument();
+  });
+
   it('shows a local-only tab, group totals, sorted rows, and accessible SKU detail', async () => {
     render(<Grants.Provider value={['stock_local']}><InventoryView storeStatus={storeStatus} onNotify={notify} /></Grants.Provider>);
     fireEvent.click(screen.getByRole('tab', { name: 'Conteo / Resumen' }));
@@ -115,6 +132,26 @@ describe('Inventory summary', () => {
     mocked.getInventorySummary.mockResolvedValueOnce({ ...report, offlineFallback: true });
     fireEvent.click(screen.getByRole('button', { name: 'Actualizar' }));
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Mostrando datos locales'));
+  });
+
+  it('distinguishes missing counts from negative physical stock and zero availability', async () => {
+    mocked.getInventorySummary.mockResolvedValueOnce({
+      ...report,
+      rows: [{
+        label: 'Bleach',
+        totals: { ...totals, stockPartial: true, stockQty: -3, availableQty: 0 },
+        items: [
+          { ...item, stockQty: -3, availableQty: 0 },
+          { ...item, productId: '2', stockMissing: true, stockQty: 0, availableQty: 0 },
+        ],
+      }],
+    });
+    render(panel(['stock_local']));
+    fireEvent.click(await screen.findByRole('button', { name: 'Bleach' }));
+    const detail = within(screen.getByRole('table', { name: 'Detalle SKU: Bleach' }));
+    expect(screen.getByText('-3 (parcial)')).toBeInTheDocument();
+    expect(detail.getByText('-3')).toBeInTheDocument();
+    expect(detail.getAllByText('Sin dato')).toHaveLength(2);
   });
 
   it('renders more than 500 SKU rows without truncation', async () => {

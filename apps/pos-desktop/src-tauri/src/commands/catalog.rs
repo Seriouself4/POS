@@ -826,7 +826,7 @@ fn product_store_inventories_for(
                 s.code,
                 s.name,
                 s.role,
-                COALESCE(si.quantity, 0) AS stock_qty,
+                si.quantity AS stock_qty,
                 COALESCE((
                     SELECT SUM(li.quantity)
                     FROM layaway_items li
@@ -853,7 +853,8 @@ fn product_store_inventories_for(
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![product_id, scope], |r| {
-            let stock_qty: i64 = r.get(4)?;
+            let physical: Option<i64> = r.get(4)?;
+            let stock_qty = physical.unwrap_or_default();
             let apartados_qty: i64 = r.get(5)?;
             let reserved_un_deducted_qty: i64 = r.get(6)?;
             let available_qty = stock_qty.saturating_sub(reserved_un_deducted_qty).max(0);
@@ -862,6 +863,7 @@ fn product_store_inventories_for(
                 store_code: r.get(1)?,
                 store_name: r.get(2)?,
                 role: r.get(3)?,
+                stock_known: physical.is_some(),
                 stock_qty,
                 apartados_qty,
                 reserved_un_deducted_qty,

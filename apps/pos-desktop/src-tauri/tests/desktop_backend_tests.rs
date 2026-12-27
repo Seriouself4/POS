@@ -1092,6 +1092,24 @@ fn test_layaway_cancel_restores_stock_and_payoff_saves_ref_and_deletes_client() 
 }
 
 #[test]
+fn inventory_negative_stock_accepts_partial_recovery_only() {
+    let state = AppState::open_in_memory().unwrap();
+    let product = seed_product(&state, "NEG", "Ajuste", 100, 1);
+    state.conn().unwrap().execute(
+        "UPDATE store_inventory SET quantity = -5 WHERE product_id = ?1",
+        params![product],
+    ).unwrap();
+    let adjust = |qty| adjust_inventory_headless(&state, product.clone(), qty, "Manual".into(), None);
+    assert!(adjust(-1).is_err());
+    let partial = adjust(2).unwrap();
+    assert_eq!(partial.stock_qty, -3);
+    assert_eq!(partial.available_qty, 0);
+    assert!(partial.stock_known);
+    assert_eq!(adjust(3).unwrap().stock_qty, 0);
+    assert!(adjust(-1).is_err());
+}
+
+#[test]
 fn test_quick_add_zero_stock_on_satellite() {
     let state = AppState::open_in_memory().unwrap();
     let prod_id = seed_product(&state, "SKU-ZERO", "Gorra Negra", 15_000, 0);
@@ -2222,6 +2240,16 @@ async fn test_reports_pinned_store_and_offline_restock_queue() {
     assert_eq!(queue.items[0].net_sold_qty, 4);
     assert_eq!(queue.items[0].master_restocked_qty, 1);
     assert_eq!(queue.items[0].pending_qty, 3);
+    assert!(queue.items[0].stock_known);
+    state.conn().unwrap().execute(
+        "DELETE FROM store_inventory WHERE product_id = ?1",
+        params![prod_id],
+    ).unwrap();
+    let missing = get_restock_queue_headless(&state, DEFAULT_STORE_ID.to_string(), today_start.clone())
+        .await
+        .unwrap();
+    assert!(!missing.items[0].stock_known);
+    assert_eq!(missing.total_pending_qty, 3);
 
     // Reset queue cutoff past the sale & restock timestamps -> queue becomes empty
     let reset = reset_restock_queue_headless(

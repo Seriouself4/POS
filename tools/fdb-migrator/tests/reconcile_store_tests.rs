@@ -17,6 +17,7 @@ use fdb_migrator::layaway_reconcile::{
 };
 use fdb_migrator::reconcile_store::{
     export_reconciled_seed, export_sqlite_from_pg, reconcile_store_extract, record_baseline,
+    record_baseline_with_mappings,
 };
 
 fn ts(y: i32, m: u32, d: u32, h: u32) -> DateTime<Utc> {
@@ -185,9 +186,9 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
     .unwrap();
 
     // Build store2 catch-up extract:
-    // - Conflicting name/price on EXIST-1 (must NOT overwrite Master!) + stock delta 5 -> 3
+    // - Reviewed aliases merge with EXIST-1, with signed counts 3 + 2 - 7 = -2.
     // - Brand-new barcode NEW-1 in new dept CALZADO
-    // - Gap sales ticket S2-100 referencing EXIST-1
+    // - Gap sales ticket and layaway referencing those source aliases
     // - Gap corte + cash movement
     // - Open layaway account with abono
     let extract = StoreExtract {
@@ -210,6 +211,8 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
                 15000,
                 3,
             ),
+            prod_rec("store2", "OLD-A", "Variante A", None, 15000, 2),
+            prod_rec("store2", "OLD-B", "Variante B", None, 15000, -7),
             prod_rec("store2", "NEW-1", "Tenis Nuevo", Some("CALZADO"), 35000, 4),
         ],
         layaway_accounts: vec![LegacyLayawayAccount {
@@ -226,7 +229,7 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
                 sold_at: ts(2026, 12, 19, 11),
                 credit_amount_cents: Money::from_cents(20000),
                 items: vec![LegacyCreditTicketItem {
-                    barcode: "EXIST-1".into(),
+                    barcode: "OLD-A".into(),
                     product_name: "Nombre Viejo Store2".into(),
                     quantity: 1,
                     unit_price_cents: Money::from_cents(20000),
@@ -249,7 +252,7 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
             status: "completed".into(),
             sold_at: ts(2026, 12, 20, 12),
             items: vec![LegacySalesTicketItem {
-                barcode: "EXIST-1".into(),
+                barcode: "OLD-B".into(),
                 product_name: "Nombre Viejo Store2".into(),
                 quantity: 1,
                 unit_price_cents: Money::from_cents(20000),
@@ -307,9 +310,15 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
     baseline.cortes.clear();
     baseline.cash_movements.clear();
     let mut tx = pg.begin().await.unwrap();
-    record_baseline(&mut tx, store2_id, &baseline, "initial")
-        .await
-        .unwrap();
+    let mappings = std::collections::BTreeMap::from([
+        ("OLD-A", existing_prod_id),
+        ("OLD-B", existing_prod_id),
+    ]);
+    record_baseline_with_mappings(
+        &mut tx, store2_id, &baseline, "initial", &mappings, &mappings,
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     // Dry-run must roll back all writes.
     let dry = reconcile_store_extract(&pg, &extract, true, "final", None)
@@ -318,6 +327,16 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
     assert!(dry.dry_run);
     assert_eq!(dry.products_inserted, 1);
     assert_eq!(dry.sales_tickets_inserted, 1);
+    let mut partial = extract.clone();
+    partial.products[1].stock_qty = None;
+    partial.products[1].tracks_inventory = false;
+    assert!(
+        reconcile_store_extract(&pg, &partial, true, "partial", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("missing baseline stock")
+    );
     let new_prod_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM products WHERE barcode = 'NEW-1'")
             .fetch_one(&pg)
@@ -415,27 +434,27 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
             .contains("non-positive amount or refund/unknown type")
     );
     let mut refund_type_movement = extract.clone();
-    refund_type_movement.cash_movements.push(LegacyCashMovement {
-        legacy_movement_id: 22,
-        legacy_corte_id: Some(10),
-        movement_type: "unknown:d".into(),
-        amount_cents: Money::from_cents(500),
-        reason: "Devolucion".into(),
-        created_at: ts(2026, 12, 20, 12),
-    });
-    assert!(
-        reconcile_store_extract(
-            &pg,
-            &refund_type_movement,
-            true,
-            "gap-refund-type-movement",
-            None
-        )
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("non-positive amount or refund/unknown type")
-    );
+    refund_type_movement
+        .cash_movements
+        .push(LegacyCashMovement {
+            legacy_movement_id: 22,
+            legacy_corte_id: Some(10),
+            movement_type: "unknown:d".into(),
+            amount_cents: Money::from_cents(500),
+            reason: "Devolucion".into(),
+            created_at: ts(2026, 12, 20, 12),
+        });
+    assert!(reconcile_store_extract(
+        &pg,
+        &refund_type_movement,
+        true,
+        "gap-refund-type-movement",
+        None
+    )
+    .await
+    .unwrap_err()
+    .to_string()
+    .contains("non-positive amount or refund/unknown type"));
 
     // First real run.
     let run1 = reconcile_store_extract(&pg, &extract, false, "final", Some(&dry.approval))
@@ -451,6 +470,25 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
     assert_eq!(run1.clients_replaced, 1);
     assert_eq!(run1.layaways_replaced, 1);
     assert_eq!(run1.archive_revision, 2);
+    assert_eq!(run1.stock_deltas["EXIST-1"], -7);
+    let stock: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM store_inventory WHERE store_id=$1 AND product_id=$2",
+    )
+    .bind(store2_id)
+    .bind(existing_prod_id)
+    .fetch_one(&pg)
+    .await
+    .unwrap();
+    assert_eq!(stock, -2);
+    for table in ["sales_ticket_items", "layaway_items"] {
+        let id: Uuid = sqlx::query_scalar(&format!(
+            "SELECT product_id FROM {table} WHERE barcode_snapshot IN ('OLD-A','OLD-B')"
+        ))
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+        assert_eq!(id, existing_prod_id);
+    }
 
     // Verify Master product name & price NOT overwritten.
     let row = sqlx::query("SELECT name, price_cents FROM products WHERE barcode = 'EXIST-1'")
@@ -542,17 +580,11 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
             used_wholesale: false,
         });
     assert!(
-        reconcile_store_extract(
-            &pg,
-            &retroactive_return,
-            true,
-            "retroactive-return",
-            None
-        )
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("removed or changed ticket")
+        reconcile_store_extract(&pg, &retroactive_return, true, "retroactive-return", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("removed or changed ticket")
     );
     let mut truncated = extract.clone();
     truncated.sales_tickets.clear();
@@ -562,6 +594,8 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
             .is_err()
     );
     let mut overlap = extract.clone();
+    // Cleanup and an older satellite can spell the same department differently.
+    overlap.departments[0].name = "Calzado".into();
     let mut same_day = extract.sales_tickets[0].clone();
     same_day.legacy_ticket_id += 1;
     let mut card = same_day.payments[0].clone();
@@ -574,6 +608,8 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
         .await
         .unwrap();
     assert_eq!(repeated.sales_tickets_inserted, 1);
+    assert_eq!(repeated.departments_inserted, 0);
+    assert_eq!(repeated.inventory_updated, 0);
     assert_eq!(
         serde_json::to_value(&repeated.gap).unwrap()["2026-12-20"]["cents"],
         20000
@@ -594,10 +630,37 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
     zero.cortes[0].layaway_payments_cents = Money::ZERO;
     zero.cortes[0].expected_cash_cents = zero.cortes[0].opening_cash_cents;
     zero.cortes[0].counted_cash_cents = zero.cortes[0].opening_cash_cents;
+    // Closing a corte after the baseline changes an archived record.
+    let mut open = zero.clone();
+    open.cortes[0].closed_at = None;
     let mut tx = pg.begin().await.unwrap();
-    record_baseline(&mut tx, store4_id, &zero, "zero")
+    record_baseline(&mut tx, store4_id, &open, "open")
         .await
         .unwrap();
+    tx.commit().await.unwrap();
+    assert!(reconcile_store_extract(&pg, &zero, true, "closed", None)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("removed or changed corte 10"));
+
+    // OLD-A was merged in store2. Store4 inherited its scan alias only.
+    let mut tx = pg.begin().await.unwrap();
+    sqlx::query("DELETE FROM legacy_cutover WHERE store_id=$1")
+        .bind(store4_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    record_baseline_with_mappings(
+        &mut tx,
+        store4_id,
+        &zero,
+        "zero",
+        &Default::default(),
+        &mappings,
+    )
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO cortes (id,store_id,opened_at,closed_at,opening_cash_cents,
         expected_cash_cents,counted_cash_cents,is_readonly_archive)
@@ -611,6 +674,26 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    let mut collision = zero.clone();
+    collision
+        .products
+        .push(prod_rec("store4", "OLD-A", "Nuevo", None, 100, 1));
+    assert!(
+        reconcile_store_extract(&pg, &collision, true, "collision", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("barcode OLD-A conflicts with a reviewed scan alias")
+    );
+
+    // Earlier receipts predate both reviewed mapping fields.
+    sqlx::query(
+        "UPDATE legacy_cutover SET evidence=evidence-'product_map'-'scan_aliases' WHERE store_id=$1",
+    )
+    .bind(store4_id)
+    .execute(&pg)
+    .await
+    .unwrap();
     assert!(reconcile_store_extract(&pg, &zero, true, "final", None)
         .await
         .is_err());
@@ -779,6 +862,14 @@ async fn staggered_catchup_reconcile_is_idempotent_and_preserves_master_and_stor
         })
         .unwrap();
     assert_eq!(fk_err, 0);
+    let alias_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM legacy_scan_aliases WHERE product_id=?1 AND barcode IN ('OLD-A','OLD-B')",
+            [existing_prod_id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(alias_count, 2);
 
     let preserved_tok: String = conn
         .query_row(

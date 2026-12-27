@@ -885,7 +885,7 @@ fn query_restock_queue_sqlite(
                  d.name AS category,
                  p.color,
                  p.size,
-                 COALESCE(si.quantity, 0) AS current_stock_qty
+                 si.quantity AS current_stock_qty
              FROM products p
              LEFT JOIN departments d ON d.id = p.department_id AND d.deleted_at IS NULL
              LEFT JOIN store_inventory si ON si.store_id = ?1 AND si.product_id = p.id
@@ -910,7 +910,7 @@ fn query_restock_queue_sqlite(
                     r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
-                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<i64>>(6)?,
                 ))
             })
             .optional()
@@ -935,7 +935,8 @@ fn query_restock_queue_sqlite(
             net_sold_qty,
             master_restocked_qty,
             pending_qty,
-            current_stock_qty,
+            stock_known: current_stock_qty.is_some(),
+            current_stock_qty: current_stock_qty.unwrap_or_default(),
         });
     }
 
