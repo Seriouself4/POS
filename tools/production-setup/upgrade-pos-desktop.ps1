@@ -48,17 +48,24 @@ function Find-CurrentUserPosInstall {
     foreach ($root in $regRoots) {
         $items = Get-ItemProperty -Path $root -ErrorAction SilentlyContinue
         foreach ($item in $items) {
-            $displayName = if ($item.PSObject.Properties["DisplayName"]) { [string]$item.DisplayName } else { "" }
-            if ($displayName -notmatch '(?i)POS Boutique') { continue }
-            if ($item.PSObject.Properties["InstallLocation"] -and -not [string]::IsNullOrWhiteSpace([string]$item.InstallLocation)) {
-                $exe = Join-Path ([string]$item.InstallLocation).Trim() "pos-desktop.exe"
-                if (Test-Path -LiteralPath $exe -PathType Leaf) {
-                    return [ordered]@{
-                        exe_path        = (Resolve-Path -LiteralPath $exe).Path
-                        display_version = if ($item.PSObject.Properties["DisplayVersion"]) { [string]$item.DisplayVersion } else { "" }
-                        source          = "hkcu_uninstall"
+            if ($null -eq $item) { continue }
+            try {
+                $displayName = if ($item.PSObject.Properties["DisplayName"]) { [string]$item.DisplayName } else { "" }
+                if ($displayName -notmatch '(?i)POS Boutique') { continue }
+                if ($item.PSObject.Properties["InstallLocation"] -and -not [string]::IsNullOrWhiteSpace([string]$item.InstallLocation)) {
+                    $cleanLoc = ([string]$item.InstallLocation).Trim().Trim('"').Trim()
+                    if ([string]::IsNullOrWhiteSpace($cleanLoc)) { continue }
+                    $exe = Join-Path $cleanLoc "pos-desktop.exe"
+                    if (Test-Path -LiteralPath $exe -PathType Leaf) {
+                        return [ordered]@{
+                            exe_path        = (Resolve-Path -LiteralPath $exe).Path
+                            display_version = if ($item.PSObject.Properties["DisplayVersion"]) { ([string]$item.DisplayVersion).Trim() } else { "" }
+                            source          = "hkcu_uninstall"
+                        }
                     }
                 }
+            } catch {
+                continue
             }
         }
     }
@@ -83,23 +90,31 @@ function Find-CurrentUserPosInstall {
 function Find-OtherProfilePosInstalls {
     $found = New-Object System.Collections.Generic.List[string]
     $usersRoot = Split-Path -Parent $env:USERPROFILE
-    if ([string]::IsNullOrWhiteSpace($usersRoot) -or -not (Test-Path -LiteralPath $usersRoot -PathType Container)) {
+    if ([string]::IsNullOrWhiteSpace($usersRoot) -or -not (Test-Path -LiteralPath $usersRoot -PathType Container -ErrorAction SilentlyContinue)) {
         return @()
     }
     $currentProfile = $env:USERPROFILE.TrimEnd("\")
-    $profiles = Get-ChildItem -LiteralPath $usersRoot -Directory -ErrorAction SilentlyContinue
+    $profiles = @(Get-ChildItem -LiteralPath $usersRoot -Directory -ErrorAction SilentlyContinue)
     foreach ($profile in $profiles) {
-        if ($profile.FullName.TrimEnd("\") -ieq $currentProfile) { continue }
-        $relPaths = @(
-            "AppData\Local\POS Boutique\pos-desktop.exe",
-            "AppData\Local\Programs\POS Boutique\pos-desktop.exe"
-        )
-        foreach ($rel in $relPaths) {
-            $candidate = Join-Path $profile.FullName $rel
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                $found.Add($profile.Name)
-                break
+        try {
+            if ($profile.FullName.TrimEnd("\") -ieq $currentProfile) { continue }
+            $relPaths = @(
+                "AppData\Local\POS Boutique\pos-desktop.exe",
+                "AppData\Local\Programs\POS Boutique\pos-desktop.exe"
+            )
+            foreach ($rel in $relPaths) {
+                try {
+                    $candidate = Join-Path $profile.FullName $rel
+                    if (Test-Path -LiteralPath $candidate -PathType Leaf -ErrorAction SilentlyContinue) {
+                        $found.Add($profile.Name)
+                        break
+                    }
+                } catch {
+                    continue
+                }
             }
+        } catch {
+            continue
         }
     }
     return $found.ToArray()

@@ -316,6 +316,132 @@ try {
         $brkRes = Invoke-PsJson -ScriptPath $upgradeMasterScript -Arguments @("-KitPath", $kitBreakingDir, "-BackupStatusPath", $receiptPath, "-DryRun", "-NonInteractive", "-StatusJson")
         Assert-True ($brkRes.exit_code -eq 6 -and $brkRes.json.status -eq "incompatible_schema") "Expected incompatible_schema exit 6, got: $($brkRes.raw)"
     }
+
+    Invoke-TestCase "upgrade-master-server recognizes canonical last-backup-status.json (fresh pass and stale exit 3)" {
+        $runId = [Guid]::NewGuid().ToString("N")
+        $kitDir = Join-Path -Path $tempRoot -ChildPath ("kit-canonical-backup-" + $runId)
+        $backupDir = Join-Path -Path $tempRoot -ChildPath ("backups-canonical-" + $runId)
+        New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+        $null = New-FakeSignedKit -KitDir $kitDir -Version "1.2.4" -BreakingSchema $false
+
+        $canonicalReceipt = Join-Path -Path $backupDir -ChildPath "last-backup-status.json"
+        $freshObj = [ordered]@{
+            schema_version = 1
+            status         = "ok"
+            verified       = $true
+            created_at     = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+        }
+        Write-PlainUtf8 -Path $canonicalReceipt -Content ($freshObj | ConvertTo-Json)
+        $freshRes = Invoke-PsJson -ScriptPath $upgradeMasterScript -Arguments @("-KitPath", $kitDir, "-BackupDir", $backupDir, "-MaxBackupAgeHours", "24", "-DryRun", "-NonInteractive", "-StatusJson")
+        Assert-True ($freshRes.exit_code -eq 0 -and $freshRes.json.status -eq "dry_run") "Expected fresh last-backup-status.json dry_run exit 0, got: $($freshRes.raw)"
+
+        $staleUtc = [DateTime]::UtcNow.AddHours(-48)
+        $staleObj = [ordered]@{
+            schema_version = 1
+            status         = "ok"
+            verified       = $true
+            created_at     = $staleUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
+        }
+        Write-PlainUtf8 -Path $canonicalReceipt -Content ($staleObj | ConvertTo-Json)
+        (Get-Item -LiteralPath $canonicalReceipt).LastWriteTimeUtc = $staleUtc
+        $staleRes = Invoke-PsJson -ScriptPath $upgradeMasterScript -Arguments @("-KitPath", $kitDir, "-BackupDir", $backupDir, "-MaxBackupAgeHours", "24", "-DryRun", "-NonInteractive", "-StatusJson")
+        Assert-True ($staleRes.exit_code -eq 3 -and $staleRes.json.status -eq "backup_gate_failed") "Expected stale last-backup-status.json exit 3 backup_gate_failed, got: $($staleRes.raw)"
+    }
+
+    Invoke-TestCase "upgrade-pos-desktop handles missing current-user install (not_installed exit 2 or wrong_user exit 3) and inaccessible sibling profiles" {
+        $runId = [Guid]::NewGuid().ToString("N")
+        $fakeUsersRoot = Join-Path -Path $tempRoot -ChildPath ("fake-users-" + $runId)
+        $fakeSelf = Join-Path -Path $fakeUsersRoot -ChildPath "cashier"
+        $fakeSibling = Join-Path -Path $fakeUsersRoot -ChildPath "otheradmin"
+        $fakeLocalAppData = Join-Path -Path $fakeSelf -ChildPath "AppData\Local"
+        $fakeSetup = Join-Path -Path $tempRoot -ChildPath ("POS-Boutique_1.2.4_x64-setup-" + $runId + ".exe")
+        New-Item -ItemType Directory -Force -Path $fakeLocalAppData | Out-Null
+        New-Item -ItemType Directory -Force -Path $fakeSibling | Out-Null
+        Write-PlainUtf8 -Path $fakeSetup -Content "fake-setup"
+
+        $origUserProfile = $env:USERPROFILE
+        $origLocalAppData = $env:LOCALAPPDATA
+        $origReg = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue | Where-Object {
+            try { $_.PSObject.Properties["DisplayName"] -and ([string]$_.DisplayName -match '(?i)POS Boutique') } catch { $false }
+        }
+        try {
+            $env:USERPROFILE = $fakeSelf
+            $env:LOCALAPPDATA = $fakeLocalAppData
+            if (-not $origReg) {
+                $notInstalledRes = Invoke-PsJson -ScriptPath $upgradeDesktopScript -Arguments @("-InstallerPath", $fakeSetup, "-DryRun", "-NonInteractive", "-StatusJson")
+                Assert-True ($notInstalledRes.exit_code -eq 2 -and $notInstalledRes.json.status -eq "not_installed") "Expected exit 2 not_installed, got: $($notInstalledRes.raw)"
+
+                $otherExe = Join-Path -Path $fakeSibling -ChildPath "AppData\Local\POS Boutique\pos-desktop.exe"
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $otherExe) | Out-Null
+                Write-PlainUtf8 -Path $otherExe -Content "fake-pos"
+                $wrongUserRes = Invoke-PsJson -ScriptPath $upgradeDesktopScript -Arguments @("-InstallerPath", $fakeSetup, "-DryRun", "-NonInteractive", "-StatusJson")
+                Assert-True ($wrongUserRes.exit_code -eq 3 -and $wrongUserRes.json.status -eq "wrong_user") "Expected exit 3 wrong_user, got: $($wrongUserRes.raw)"
+            }
+        } finally {
+            $env:USERPROFILE = $origUserProfile
+            $env:LOCALAPPDATA = $origLocalAppData
+        }
+
+        $astErrors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile($upgradeDesktopScript, [ref]$null, [ref]$astErrors)
+        Assert-True ($astErrors.Count -eq 0) "Expected zero parse errors in upgrade-pos-desktop.ps1"
+        $src = [System.IO.File]::ReadAllText($upgradeDesktopScript)
+        Assert-True ($src -match 'function Find-OtherProfilePosInstalls[\s\S]*?catch\s*\{\s*continue\s*\}') "Expected try/catch continue inside Find-OtherProfilePosInstalls"
+    }
+
+    Invoke-TestCase "upgrade-pos-desktop tolerates malformed and quoted HKCU InstallLocation entries" {
+        $runId = [Guid]::NewGuid().ToString("N")
+        $regBase = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall"
+        $badKey = Join-Path -Path $regBase -ChildPath ("0000-POS-Boutique-Test-Bad-" + $runId)
+        $quotedKey = Join-Path -Path $regBase -ChildPath ("ZZZZ-POS-Boutique-Test-Quoted-" + $runId)
+        $fakeAppDir = Join-Path -Path $tempRoot -ChildPath ("fake-pos-app-" + $runId)
+        $fakeExe = Join-Path -Path $fakeAppDir -ChildPath "pos-desktop.exe"
+        $fakeSetup = Join-Path -Path $tempRoot -ChildPath "POS-Boutique_1.2.3_x64-setup.exe"
+        New-Item -ItemType Directory -Force -Path $fakeAppDir | Out-Null
+        Write-PlainUtf8 -Path $fakeExe -Content "fake-pos-desktop"
+        Write-PlainUtf8 -Path $fakeSetup -Content "fake-setup"
+
+        $hadExisting = $false
+        $existingItems = Get-ItemProperty -Path ($regBase + "\*") -ErrorAction SilentlyContinue
+        foreach ($item in $existingItems) {
+            try {
+                if ($item.PSObject.Properties["DisplayName"] -and ([string]$item.DisplayName -match '(?i)POS Boutique')) {
+                    $hadExisting = $true
+                    break
+                }
+            } catch {}
+        }
+
+        try {
+            New-Item -Path $badKey -Force | Out-Null
+            New-ItemProperty -Path $badKey -Name "DisplayName" -Value "POS Boutique Test Bad" -PropertyType String -Force | Out-Null
+            New-ItemProperty -Path $badKey -Name "InstallLocation" -Value '"C:\invalid|path<>?"' -PropertyType String -Force | Out-Null
+            New-ItemProperty -Path $badKey -Name "DisplayVersion" -Value "0.0.1" -PropertyType String -Force | Out-Null
+
+            New-Item -Path $quotedKey -Force | Out-Null
+            New-ItemProperty -Path $quotedKey -Name "DisplayName" -Value "POS Boutique Test Quoted" -PropertyType String -Force | Out-Null
+            New-ItemProperty -Path $quotedKey -Name "InstallLocation" -Value ('"' + $fakeAppDir + '"') -PropertyType String -Force | Out-Null
+            New-ItemProperty -Path $quotedKey -Name "DisplayVersion" -Value "0.1.0" -PropertyType String -Force | Out-Null
+
+            $res = Invoke-PsJson -ScriptPath $upgradeDesktopScript -Arguments @(
+                "-InstallerPath", $fakeSetup,
+                "-DryRun",
+                "-NonInteractive",
+                "-StatusJson"
+            )
+            Assert-True ($res.exit_code -eq 0) "Expected exit 0 despite malformed HKCU entry, got $($res.exit_code): $($res.raw)"
+            Assert-True ($null -ne $res.json -and $res.json.status -eq "dry_run") "Expected status dry_run, got: $($res.raw)"
+            if (-not $hadExisting) {
+                Assert-True ($res.json.install_path -ieq $fakeExe) "Expected quoted InstallLocation to resolve to '$fakeExe', got '$($res.json.install_path)'"
+            }
+        } finally {
+            foreach ($k in @($badKey, $quotedKey)) {
+                if (Test-Path -LiteralPath $k) {
+                    Remove-Item -LiteralPath $k -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+    }
 } finally {
     if (Test-Path -LiteralPath $tempRoot -PathType Container) {
         Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

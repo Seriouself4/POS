@@ -189,7 +189,7 @@ function Test-VerifiedBackupReceipt {
     if (-not [string]::IsNullOrWhiteSpace($ReceiptPath)) {
         $candidates.Add($ReceiptPath)
     } elseif (-not [string]::IsNullOrWhiteSpace($SearchDir) -and (Test-Path -LiteralPath $SearchDir -PathType Container)) {
-        foreach ($name in @("backup-status.json", "status.json", "last-backup.json")) {
+        foreach ($name in @("last-backup-status.json", "backup-status.json", "status.json", "last-backup.json")) {
             $p = Join-Path -Path $SearchDir -ChildPath $name
             if (Test-Path -LiteralPath $p -PathType Leaf) {
                 $candidates.Add($p)
