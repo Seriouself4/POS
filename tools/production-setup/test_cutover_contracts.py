@@ -681,10 +681,14 @@ class CutoverContractTests(unittest.TestCase):
         self.assertIn("reconcile-labels", sqlite_only_snippet)
         snippet = no_comments[pg_branch_start:]
         skip_export_pos = snippet.index("--skip-export")
+        apply_export_dir_pos = snippet.index("--export-sqlite-dir")
         reconcile_pos = snippet.index("reconcile-labels")
-        export_pos = snippet.index("export-sqlite")
+        export_match = re.search(r"(?<!-)export-sqlite(?!-)", snippet)
+        self.assertIsNotNone(export_match)
+        export_pos = export_match.start()
         evidence_pos = snippet.index("Get-ImportEvidence")
-        self.assertLess(skip_export_pos, reconcile_pos)
+        self.assertLess(skip_export_pos, apply_export_dir_pos)
+        self.assertLess(apply_export_dir_pos, reconcile_pos)
         self.assertLess(reconcile_pos, export_pos)
         self.assertLess(export_pos, evidence_pos)
 

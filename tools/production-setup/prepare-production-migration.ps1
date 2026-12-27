@@ -1209,6 +1209,7 @@ $effectiveServerUrl = "http://"+$address+":8080"
                 $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
                 $pgUrlPlain | & $migratorExe apply `
                     --skip-export `
+                    --export-sqlite-dir "$sqliteDir" `
                     --catalog-cleanup `
                     --plan "$planDir" `
                     --approval-manifest "$resolvedApprovalPath" `
