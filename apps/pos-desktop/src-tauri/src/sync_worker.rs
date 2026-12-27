@@ -663,6 +663,7 @@ pub async fn sync_once_with_app(
                 set_setting(&tx, "last_sync_at", &now)?;
                 set_setting(&tx, "last_sync_error", push_error.as_deref().unwrap_or(""))?;
                 tx.commit().map_err(|e| e.to_string())?;
+                state.updater.notify_reconnect();
             }
             if catalog_updated {
                 if let Some(handle) = app_handle {
@@ -1503,12 +1504,28 @@ fn apply_archive_layaways(
 }
 
 pub fn spawn_sync_worker(state: AppState, app_handle: Option<tauri::AppHandle>) {
+    let (mut shutdown_rx, _done_guard) = state.updater.register_sync_worker();
     tauri::async_runtime::spawn(async move {
+        let _done_guard = _done_guard;
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
-            interval.tick().await;
-            crate::commands::setup::pairing::flush_pending_activation(&state.db_path).await;
-            let _ = sync_once_with_app(&state, app_handle.as_ref()).await;
+            tokio::select! {
+                _ = interval.tick() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    crate::commands::setup::pairing::flush_pending_activation(&state.db_path).await;
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let _ = sync_once_with_app(&state, app_handle.as_ref()).await;
+                }
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
         }
     });
 }

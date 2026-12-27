@@ -2,15 +2,19 @@ import { actions } from '../lib/actions';
 import { numericErrorMessage, parseSint, parseUint } from '../lib/numeric';
 import { getTextScale, setTextScale, textScales } from '../lib/textScale';
 import { NumericInput } from './NumericInput';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  checkForUpdates,
+  getUpdaterStatus,
   importStoreCredentials,
   printLabelCalibrationTest,
+  runRepairInstall,
   triggerSync,
   updateLabelPrinterConfig,
   updatePrinterConfig,
   updateSupervisorPin,
   updateSyncConfig,
+  type UpdaterStatusDto,
 } from '../lib/ipc';
 import { protectedInvoke, useCan } from '../lib/session';
 import type { LabelPrinterConfigDto, StoreStatusDto } from '../types/pos';
@@ -32,6 +36,50 @@ async function readFileText(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error('Error leyendo archivo'));
     reader.readAsText(file);
   });
+}
+
+function formatUpdaterTimestamp(iso: string | null): string {
+  if (!iso) return 'Sin verificar';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString('es-MX', {
+    dateStyle: 'short',
+    timeStyle: 'short',
+  });
+}
+
+function isOfflineUpdaterError(code: string | null, message: string | null): boolean {
+  if (code && /offline|network|timeout|connect/i.test(code)) return true;
+  if (message && /sin conexión|offline|network|timed?\s*out|econn|unreachable|connect/i.test(message)) {
+    return true;
+  }
+  return false;
+}
+
+function formatUpdaterStatusText(status: UpdaterStatusDto | null): string {
+  if (!status) return 'Estado de actualización no disponible.';
+  switch (status.state) {
+    case 'disabled_unsigned':
+      return 'Instalación sin firma verificada';
+    case 'checking':
+      return 'Buscando actualización…';
+    case 'downloading':
+      return 'Descargando actualización…';
+    case 'applying':
+      return 'Aplicando actualización…';
+    case 'ready':
+      return status.available_version
+        ? `Actualización lista (v${status.available_version}). Cierra sesión para instalar.`
+        : 'Actualización lista. Cierra sesión para instalar.';
+    case 'up_to_date':
+      return 'Al día.';
+    case 'error':
+      return isOfflineUpdaterError(status.error_code, status.error_message)
+        ? 'Sin conexión. Puedes seguir vendiendo.'
+        : status.error_message || 'No se pudo verificar la actualización.';
+    default:
+      return 'Listo para verificar.';
+  }
 }
 
 export const ConfigView: React.FC<ConfigViewProps> = ({
@@ -90,6 +138,83 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
   const [testingLabelPrinter, setTestingLabelPrinter] = useState(false);
 
   const [syncing, setSyncing] = useState(false);
+
+  const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatusDto | null>(null);
+  const [updaterBusy, setUpdaterBusy] = useState<'checking' | 'repairing' | null>(null);
+  const [updaterNotice, setUpdaterNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [confirmRepair, setConfirmRepair] = useState(false);
+  const updaterBusyRef = useRef<'checking' | 'repairing' | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve(getUpdaterStatus())
+      .then((next) => {
+        if (!cancelled && next) setUpdaterStatus(next);
+      })
+      .catch(() => {
+        // Ignore unavailable updater status in config panel
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function handleCheckForUpdates() {
+    if (updaterBusyRef.current) return;
+    updaterBusyRef.current = 'checking';
+    setUpdaterBusy('checking');
+    setUpdaterNotice(null);
+    try {
+      const next = await checkForUpdates();
+      setUpdaterStatus(next);
+      if (next.state === 'error') {
+        const text = formatUpdaterStatusText(next);
+        setUpdaterNotice({ text, isError: true });
+      } else if (next.state === 'ready' && next.available_version) {
+        setUpdaterNotice({
+          text: `Actualización lista (v${next.available_version}). Cierra sesión para instalar.`,
+          isError: false,
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const text = isOfflineUpdaterError(null, msg)
+        ? 'Sin conexión. Puedes seguir vendiendo.'
+        : msg;
+      setUpdaterNotice({ text, isError: true });
+    } finally {
+      updaterBusyRef.current = null;
+      setUpdaterBusy(null);
+    }
+  }
+
+  async function handleConfirmRepair() {
+    if (updaterBusyRef.current) return;
+    updaterBusyRef.current = 'repairing';
+    setUpdaterBusy('repairing');
+    setUpdaterNotice(null);
+    try {
+      const next = await runRepairInstall();
+      setUpdaterStatus(next);
+      setConfirmRepair(false);
+      if (next.state === 'error') {
+        const text = next.error_message || 'No se pudo iniciar la reparación.';
+        setUpdaterNotice({ text, isError: true });
+        onNotify(text, true);
+      } else {
+        const text = 'Reparación iniciada. El POS se reiniciará al terminar.';
+        setUpdaterNotice({ text, isError: false });
+        onNotify(text);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setUpdaterNotice({ text: msg, isError: true });
+      onNotify(msg, true);
+    } finally {
+      updaterBusyRef.current = null;
+      setUpdaterBusy(null);
+    }
+  }
 
   useEffect(() => {
     setPrinterName(storeStatus.printerName ?? '');
@@ -416,6 +541,121 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               </button>
             </div>
           </div>
+        </div>
+
+        <div className="panel" aria-label="Actualizaciones del POS">
+          <div className="panel-header">
+            <h2>Actualizaciones del POS</h2>
+          </div>
+
+          <div className="config-fields-grid">
+            <div className="kpi-card">
+              <div className="kpi-label">Versión instalada</div>
+              <div className="kpi-value" style={{ fontSize: 'calc(14px * var(--pos-text-scale, 1))' }}>
+                {updaterStatus ? `v${updaterStatus.current_version}` : '—'}
+              </div>
+            </div>
+            <div className="kpi-card">
+              <div className="kpi-label">Versión disponible</div>
+              <div className="kpi-value" style={{ fontSize: 'calc(14px * var(--pos-text-scale, 1))' }}>
+                {updaterStatus?.available_version
+                  ? `v${updaterStatus.available_version}`
+                  : updaterStatus?.state === 'up_to_date'
+                    ? 'Al día'
+                    : '—'}
+              </div>
+            </div>
+            <div className="kpi-card">
+              <div className="kpi-label">Última verificación</div>
+              <div className="kpi-value" style={{ fontSize: 'calc(13px * var(--pos-text-scale, 1))' }}>
+                {formatUpdaterTimestamp(updaterStatus?.last_checked_at ?? null)}
+              </div>
+            </div>
+          </div>
+
+          <div style={{ marginTop: 8, fontSize: 'calc(12px * var(--pos-text-scale, 1))' }}>
+            {updaterNotice ? (
+              <div
+                role={updaterNotice.isError ? 'alert' : 'status'}
+                className={updaterNotice.isError ? 'notice-error' : 'notice-success'}
+              >
+                {updaterNotice.text}
+              </div>
+            ) : updaterStatus?.state === 'error' ? (
+              <div role="alert" className="notice-error">
+                {formatUpdaterStatusText(updaterStatus)}
+              </div>
+            ) : updaterStatus?.state === 'disabled_unsigned' ? (
+              <div className="notice-readonly">
+                {formatUpdaterStatusText(updaterStatus)}
+              </div>
+            ) : (
+              <span style={{ color: 'var(--text-muted)' }}>
+                {formatUpdaterStatusText(updaterStatus)}
+              </span>
+            )}
+          </div>
+
+          <div className="row" style={{ marginTop: 10 }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={
+                updaterBusy !== null ||
+                updaterStatus?.state === 'checking' ||
+                updaterStatus?.state === 'downloading' ||
+                updaterStatus?.state === 'applying'
+              }
+              onClick={() => void handleCheckForUpdates()}
+            >
+              {updaterBusy === 'checking' || updaterStatus?.state === 'checking'
+                ? 'Buscando…'
+                : 'Buscar actualización'}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={
+                !updaterStatus?.repair_available ||
+                updaterBusy !== null ||
+                updaterStatus?.state === 'applying'
+              }
+              onClick={() => setConfirmRepair(true)}
+            >
+              Reparar instalación
+            </button>
+          </div>
+
+          {confirmRepair && (
+            <div
+              className="notice-readonly"
+              role="region"
+              aria-label="Confirmar reparación"
+              style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}
+            >
+              <div>
+                La reparación se ejecuta de forma segura con caja cerrada y sesión cerrada. ¿Deseas continuar?
+              </div>
+              <div className="row">
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={updaterBusy !== null}
+                  onClick={() => void handleConfirmRepair()}
+                >
+                  {updaterBusy === 'repairing' ? 'Reparando…' : 'Confirmar reparación'}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={updaterBusy !== null}
+                  onClick={() => setConfirmRepair(false)}
+                >
+                  Cancelar
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

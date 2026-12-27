@@ -1,3 +1,4 @@
+import { invoke as rawInvoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { protectedInvoke as invoke } from './session';
 import type {
@@ -490,4 +491,51 @@ export async function onCatalogUpdated(cb: () => void): Promise<() => void> {
   } catch {
     return () => {};
   }
+}
+
+// 10. Updates & Repair (callable while signed out; raw invoke without cashierNonce)
+export type UpdaterState =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'ready'
+  | 'applying'
+  | 'error'
+  | 'disabled_unsigned'
+  | 'up_to_date';
+
+export interface UpdaterStatusDto {
+  state: UpdaterState;
+  current_version: string;
+  available_version: string | null;
+  notes: string | null;
+  last_checked_at: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  can_apply: boolean;
+  repair_available: boolean;
+  post_upgrade_verified: boolean;
+  pending_target_version: string | null;
+}
+
+function invokeUpdater(command: string): Promise<UpdaterStatusDto> {
+  return rawInvoke<UpdaterStatusDto>(command).catch((err) => {
+    throw err instanceof Error ? err : new Error(String(err));
+  });
+}
+
+export function getUpdaterStatus(): Promise<UpdaterStatusDto> {
+  return invokeUpdater('get_updater_status');
+}
+
+export function checkForUpdates(): Promise<UpdaterStatusDto> {
+  return invokeUpdater('check_for_updates');
+}
+
+export function applyPendingUpdate(): Promise<UpdaterStatusDto> {
+  return invokeUpdater('apply_pending_update');
+}
+
+export function runRepairInstall(): Promise<UpdaterStatusDto> {
+  return invokeUpdater('run_repair_install');
 }

@@ -126,8 +126,12 @@ pub fn build_router(state: AppState) -> Router {
             post(reports::reset_restock_queue),
         )
         .route(
-            "/api/v1/updates/{target}/{arch}/{current_version}",
-            get(updater::check_update),
+            "/api/v1/updates/status",
+            get(updater::status),
+        )
+        .route(
+            "/api/v1/updates/download/{filename}",
+            get(updater::download_file),
         )
         .route(
             "/api/v1/updates/files/{filename}",
@@ -136,6 +140,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/updates/downloads/{filename}",
             get(updater::download_file),
+        )
+        .route(
+            "/api/v1/updates/{target}/{arch}/{current_version}",
+            get(updater::check_update),
         )
         .with_state(state)
 }

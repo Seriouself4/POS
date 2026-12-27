@@ -84,12 +84,21 @@ PROD_SENTINELS = (
     "Opcional-Actualizar-Sucursal-Rezagada.bat",
     "2-Preparar-Migracion-3-Tiendas.bat",
     "3-Instalar-Servidor-Master.bat",
+    "Actualizar-POS-Existente.bat",
+    "Publicar-Actualizacion-POS.bat",
+    "Pausar-Distribucion-POS.bat",
+    "Actualizar-Servidor-Master.bat",
     "tools/production-setup/start-pos-cutover.ps1",
     "tools/production-setup/cutover-status.ps1",
     "tools/production-setup/cutover-common.ps1",
     "tools/production-setup/secret-store.ps1",
     "tools/production-setup/setup-master-production.ps1",
+    "tools/production-setup/upgrade-pos-desktop.ps1",
+    "tools/production-setup/publish-pos-update.ps1",
+    "tools/production-setup/pause-pos-update.ps1",
+    "tools/production-setup/upgrade-master-server.ps1",
     "scripts/install-windows-service.ps1",
+    "scripts/configure-tailscale-https.ps1",
     "fdb-migrator-win32/fdb-migrator.exe",
     "cutover-runbook.md",
     "agent-aided-cutover.md",
@@ -97,6 +106,10 @@ PROD_SENTINELS = (
     *tuple(f"fbembed/{rel}" for rel in FIREBIRD_WIN32_FILES),
     *tuple(f"fdb-migrator-win32/{rel}" for rel in FIREBIRD_WIN32_FILES),
 )
+
+UPDATER_MANIFEST_REL = "updater/updater-manifest.json"
+UPDATER_TARGET = "windows-x86_64"
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -476,6 +489,184 @@ def _validate_identifiers(*, repo: str, commit_sha: str, run_id: str, run_attemp
         raise PublishError(f"Invalid run_attempt: {run_attempt!r}")
 
 
+def _validate_updater_manifest_fields(
+    manifest: object,
+    *,
+    expected_version: str | None = None,
+) -> tuple[str, str, int, str]:
+    if not isinstance(manifest, dict):
+        raise PublishError("updater-manifest.json must be a JSON object")
+    if manifest.get("schema_version") != 1:
+        raise PublishError(
+            f"Unsupported updater-manifest.json schema_version: {manifest.get('schema_version')!r}"
+        )
+    target = manifest.get("target")
+    if target != UPDATER_TARGET:
+        raise PublishError(f"updater-manifest.json target mismatch: {target!r} != {UPDATER_TARGET!r}")
+    version = manifest.get("version")
+    if not isinstance(version, str) or not SEMVER_RE.fullmatch(version):
+        raise PublishError(f"Invalid updater-manifest.json version: {version!r}")
+    if expected_version and version != expected_version:
+        raise PublishError(
+            f"updater-manifest.json version mismatch: {version!r} != {expected_version!r}"
+        )
+    file_name = manifest.get("file")
+    if not isinstance(file_name, str) or not file_name or "/" in file_name or "\\" in file_name:
+        raise PublishError(f"Invalid updater-manifest.json file name: {file_name!r}")
+    if not file_name.lower().endswith(".exe"):
+        raise PublishError(f"updater-manifest.json file must be an .exe: {file_name!r}")
+    signature = manifest.get("signature")
+    if not isinstance(signature, str) or not signature.strip():
+        raise PublishError("updater-manifest.json signature must be a non-empty string")
+    sha256 = manifest.get("sha256")
+    if not isinstance(sha256, str) or not SHA256_RE.fullmatch(sha256):
+        raise PublishError(f"Invalid updater-manifest.json sha256: {sha256!r}")
+    size = manifest.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        raise PublishError(f"Invalid updater-manifest.json size: {size!r}")
+    master_sha = manifest.get("master_sha256", "")
+    if master_sha != "" and (not isinstance(master_sha, str) or not SHA256_RE.fullmatch(master_sha)):
+        raise PublishError(f"Invalid updater-manifest.json master_sha256: {master_sha!r}")
+    return file_name, sha256, size, signature.strip()
+
+
+def _extract_updater_metadata(
+    prod_files: dict[str, tuple[Path, str, int]],
+) -> tuple[str, bool, str]:
+    """Validate kit-metadata.json and updater/ artifacts in the staging directory."""
+    meta_path = prod_files["kit-metadata.json"][0]
+    try:
+        meta_raw = meta_path.read_text(encoding="utf-8-sig")
+        meta = json.loads(meta_raw)
+    except (OSError, json.JSONDecodeError):
+        if UPDATER_MANIFEST_REL in prod_files:
+            raise PublishError("updater/updater-manifest.json present without valid JSON kit-metadata.json")
+        return "", False, UPDATER_TARGET
+
+    if not isinstance(meta, dict):
+        raise PublishError("kit-metadata.json must be a JSON object")
+
+    version_raw = meta.get("version", "")
+    if version_raw is None:
+        version_raw = ""
+    if not isinstance(version_raw, str):
+        raise PublishError(f"kit-metadata.json version must be a string: {version_raw!r}")
+    if version_raw and not SEMVER_RE.fullmatch(version_raw):
+        raise PublishError(f"kit-metadata.json version must be SemVer X.Y.Z: {version_raw!r}")
+
+    updater_target = meta.get("updater_target", UPDATER_TARGET)
+    if not isinstance(updater_target, str) or not updater_target:
+        raise PublishError(f"kit-metadata.json updater_target must be a non-empty string: {updater_target!r}")
+
+    updater_signed = meta.get("updater_signed", False)
+    if not isinstance(updater_signed, bool):
+        raise PublishError(f"kit-metadata.json updater_signed must be a boolean: {updater_signed!r}")
+
+    has_manifest = UPDATER_MANIFEST_REL in prod_files
+    if not updater_signed:
+        if has_manifest:
+            raise PublishError("kit-metadata.json has updater_signed=false but updater-manifest.json is staged")
+        return version_raw, False, updater_target
+
+    if not has_manifest:
+        raise PublishError("kit-metadata.json claims updater_signed=true but updater/updater-manifest.json is missing")
+
+    manifest_path = prod_files[UPDATER_MANIFEST_REL][0]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise PublishError(f"Invalid updater/updater-manifest.json: {exc}") from exc
+
+    file_name, expected_sha, expected_size, expected_sig = _validate_updater_manifest_fields(
+        manifest,
+        expected_version=version_raw or None,
+    )
+    exe_rel = f"updater/{file_name}"
+    sig_rel = f"updater/{file_name}.sig"
+    if exe_rel not in prod_files:
+        raise PublishError(f"Missing signed updater installer in staging dir: {exe_rel}")
+    if sig_rel not in prod_files:
+        raise PublishError(f"Missing signed updater signature in staging dir: {sig_rel}")
+
+    _, actual_sha, actual_size = prod_files[exe_rel]
+    if actual_sha != expected_sha or actual_size != expected_size:
+        raise PublishError(
+            f"Signed updater digest/size mismatch for {exe_rel}: "
+            f"manifest={expected_sha}/{expected_size}, actual={actual_sha}/{actual_size}"
+        )
+
+    actual_sig = prod_files[sig_rel][0].read_text(encoding="utf-8-sig").strip()
+    if not actual_sig or actual_sig != expected_sig:
+        raise PublishError(f"Signed updater signature mismatch for {sig_rel}")
+
+    master_sha = manifest.get("master_sha256", "")
+    if master_sha and "master-server.exe" in prod_files and prod_files["master-server.exe"][1] != master_sha:
+        raise PublishError("updater-manifest.json master_sha256 does not match staged master-server.exe")
+
+    return str(manifest["version"]), True, updater_target
+
+
+def validate_production_zip_updater(prod_zip_path: Path, build_info: dict[str, object]) -> None:
+    """Validate updater consistency inside POS-Production-Kit.zip against build-info.json."""
+    updater_signed = build_info.get("updater_signed")
+    if updater_signed is not None and not isinstance(updater_signed, bool):
+        raise PublishError(f"build-info.json updater_signed must be a boolean: {updater_signed!r}")
+
+    if updater_signed is not True and not zipfile.is_zipfile(prod_zip_path):
+        return
+
+    try:
+        zf = zipfile.ZipFile(prod_zip_path, mode="r")
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise PublishError(f"Invalid production kit ZIP: {exc}") from exc
+
+    with zf:
+        names = set(zf.namelist())
+        has_manifest = UPDATER_MANIFEST_REL in names
+        if updater_signed is not True:
+            if updater_signed is False and has_manifest:
+                raise PublishError(
+                    "build-info.json has updater_signed=false but POS-Production-Kit.zip contains updater-manifest.json"
+                )
+            return
+
+        if not has_manifest:
+            raise PublishError(
+                "build-info.json claims updater_signed=true but updater/updater-manifest.json is missing from ZIP"
+            )
+        try:
+            manifest = json.loads(zf.read(UPDATER_MANIFEST_REL).decode("utf-8-sig"))
+        except (KeyError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PublishError(f"Invalid updater/updater-manifest.json inside ZIP: {exc}") from exc
+
+        expected_ver = build_info.get("version")
+        file_name, expected_sha, expected_size, expected_sig = _validate_updater_manifest_fields(
+            manifest,
+            expected_version=expected_ver if isinstance(expected_ver, str) and expected_ver else None,
+        )
+        exe_rel = f"updater/{file_name}"
+        sig_rel = f"updater/{file_name}.sig"
+        if exe_rel not in names:
+            raise PublishError(f"Missing {exe_rel} in POS-Production-Kit.zip")
+        if sig_rel not in names:
+            raise PublishError(f"Missing {sig_rel} in POS-Production-Kit.zip")
+
+        exe_bytes = zf.read(exe_rel)
+        actual_size = len(exe_bytes)
+        actual_sha = hashlib.sha256(exe_bytes).hexdigest()
+        if actual_size != expected_size or actual_sha != expected_sha:
+            raise PublishError(
+                f"Updater installer hash/size mismatch inside ZIP for {exe_rel}: "
+                f"manifest={expected_sha}/{expected_size}, actual={actual_sha}/{actual_size}"
+            )
+        try:
+            actual_sig = zf.read(sig_rel).decode("utf-8-sig").strip()
+        except UnicodeDecodeError as exc:
+            raise PublishError(f"Invalid UTF-8 signature file {sig_rel} in ZIP: {exc}") from exc
+        if not actual_sig or actual_sig != expected_sig:
+            raise PublishError(f"Updater signature mismatch inside ZIP for {sig_rel}")
+
+
 def validate_local_assets(
     assets_dir: Path,
     *,
@@ -550,6 +741,8 @@ def validate_local_assets(
         if entry.get("size_bytes") != actual_size:
             raise PublishError(f"build-info.json size_bytes mismatch for {zip_name}")
 
+    validate_production_zip_updater(assets_dir / PROD_ZIP, build_info)
+
     return sums, build_info
 
 
@@ -573,6 +766,7 @@ def package_assets(
 
     local_files = _scan_staging_dir(local_dir, LOCAL_SENTINELS, "POS-LocalTest", max_file_bytes)
     prod_files = _scan_staging_dir(prod_dir, PROD_SENTINELS, "POS-Production-Kit", max_file_bytes)
+    kit_version, updater_signed, updater_target = _extract_updater_metadata(prod_files)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     local_zip_path = out_dir / LOCAL_ZIP
@@ -591,6 +785,9 @@ def package_assets(
         "run_attempt": str(run_attempt),
         "run_url": f"https://github.com/{repo}/actions/runs/{run_id}",
         "built_at_utc": utc_now_iso(),
+        "version": kit_version,
+        "updater_signed": updater_signed,
+        "updater_target": updater_target,
         "assets": {
             LOCAL_ZIP: {"sha256": local_sha, "size_bytes": local_size},
             PROD_ZIP: {"sha256": prod_sha, "size_bytes": prod_size},

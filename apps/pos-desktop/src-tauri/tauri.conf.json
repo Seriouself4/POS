@@ -25,6 +25,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": false,
     "icon": [
       "icons/icon.ico",
       "icons/icon.png"
@@ -35,7 +36,7 @@
           "Spanish",
           "English"
         ],
-        "displayLanguageSelector": true,
+        "displayLanguageSelector": false,
         "installMode": "currentUser",
         "compression": "lzma"
       }
@@ -44,8 +45,9 @@
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://100.64.0.1:8443/api/v1/updates/{{target}}-{{arch}}/{{current_version}}"
-      ]
+        "https://pos-master.ts.net/api/v1/updates/{{target}}/{{arch}}/{{current_version}}"
+      ],
+      "pubkey": ""
     }
   }
 }

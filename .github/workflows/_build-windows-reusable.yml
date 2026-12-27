@@ -12,6 +12,8 @@ on:
         required: false
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
         required: false
+      TAURI_UPDATER_PUBKEY:
+        required: false
 
 jobs:
   build-windows:
@@ -32,6 +34,8 @@ jobs:
           if ($PSVersionTable.PSVersion.Major -ne 5) { throw "Windows PowerShell required" }
           python tools/production-setup/test_cutover_contracts.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest tools/ci/test_updater_contracts.py -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $work = Join-Path $env:TEMP ("pos-status-" + [guid]::NewGuid().ToString("N"))
           $json = & ./tools/production-setup/Empezar-POS.bat -StatusJson -WorkDir $work
           if ($LASTEXITCODE -or (Test-Path -LiteralPath $work)) { throw "Status launcher failed or wrote state" }
@@ -41,6 +45,9 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $global:LASTEXITCODE = 0
           & ./tools/production-setup/test-cutover-fixtures.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $global:LASTEXITCODE = 0
+          & ./tools/production-setup/test-updater-scripts.ps1
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
       - name: Set up Rust toolchain with Windows x64 and Win32 targets
@@ -67,10 +74,38 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
         run: |
           if (Test-Path "apps/pos-desktop/package.json") {
             pnpm --dir apps/pos-desktop install --frozen-lockfile
-            pnpm --dir apps/pos-desktop tauri build --target x86_64-pc-windows-msvc
+            $overridePath = Join-Path $env:RUNNER_TEMP "tauri-updater-override.json"
+            $hasSigningKey = -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)
+            if ($hasSigningKey) {
+              $overrideObj = [ordered]@{
+                bundle = [ordered]@{ createUpdaterArtifacts = $true }
+              }
+              if (-not [string]::IsNullOrWhiteSpace($env:TAURI_UPDATER_PUBKEY)) {
+                $overrideObj["plugins"] = [ordered]@{
+                  updater = [ordered]@{ pubkey = $env:TAURI_UPDATER_PUBKEY.Trim() }
+                }
+              }
+              Write-Host "TAURI_SIGNING_PRIVATE_KEY configured: enabling signed updater artifacts."
+            } else {
+              $overrideObj = [ordered]@{
+                bundle  = [ordered]@{ createUpdaterArtifacts = $false }
+                plugins = [ordered]@{
+                  updater = [ordered]@{ pubkey = "" }
+                }
+              }
+              Write-Host "TAURI_SIGNING_PRIVATE_KEY not set: building unsigned desktop artifacts."
+            }
+            $overrideJson = $overrideObj | ConvertTo-Json -Depth 6
+            [System.IO.File]::WriteAllText($overridePath, $overrideJson, [System.Text.UTF8Encoding]::new($false))
+            try {
+              pnpm --dir apps/pos-desktop tauri build --target x86_64-pc-windows-msvc --config $overridePath
+            } finally {
+              if (Test-Path -LiteralPath $overridePath) { Remove-Item -Force $overridePath }
+            }
           } else {
             cargo build --release -p pos-desktop --target x86_64-pc-windows-msvc
           }
@@ -173,6 +208,9 @@ jobs:
 
       - name: Stage Windows artifacts, POS-LocalTest, and POS-Production-Kit
         shell: pwsh
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           New-Item -ItemType Directory -Force -Path dist-windows/pos-desktop | Out-Null
           New-Item -ItemType Directory -Force -Path dist-windows/pos-desktop-portable | Out-Null
@@ -276,6 +314,63 @@ jobs:
           Copy-Item -Force dist-windows/fdb-migrator-win32/README-fbembed.txt "$localKit/fdb-migrator-win32/README-fbembed.txt"
           Copy-Item -Force dist-windows/fdb-migrator-win32/README-fbembed.txt "$prodKit/fdb-migrator-win32/README-fbembed.txt"
 
+          $tauriConf = Get-Content -Raw -Encoding UTF8 "apps/pos-desktop/src-tauri/tauri.conf.json" | ConvertFrom-Json
+          $appVersion = [string]$tauriConf.version
+          $hasSigningKey = -not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)
+          if ($hasSigningKey) {
+            if (-not $bundleDir) {
+              throw "TAURI_SIGNING_PRIVATE_KEY is set, but Tauri bundle directory was not found."
+            }
+            $expectedExeName = "POS-Boutique_${appVersion}_x64-setup.exe"
+            $setupExe = Get-ChildItem -Path $bundleDir -Recurse -Filter $expectedExeName -File | Select-Object -First 1
+            if (-not $setupExe) {
+              $setupExe = Get-ChildItem -Path $bundleDir -Recurse -Filter "*-setup.exe" -File | Select-Object -First 1
+            }
+            if (-not $setupExe) {
+              throw "TAURI_SIGNING_PRIVATE_KEY is set, but NSIS setup executable was not found in $bundleDir."
+            }
+            $sigFile = Get-Item -LiteralPath ($setupExe.FullName + ".sig") -ErrorAction SilentlyContinue
+            if (-not $sigFile -or $sigFile.Length -eq 0) {
+              throw "TAURI_SIGNING_PRIVATE_KEY is set, but updater signature file is missing or empty: $($setupExe.FullName).sig"
+            }
+            $updaterDir = Join-Path $prodKit "updater"
+            New-Item -ItemType Directory -Force -Path $updaterDir | Out-Null
+            $stagedExe = Join-Path $updaterDir $expectedExeName
+            $stagedSig = Join-Path $updaterDir ($expectedExeName + ".sig")
+            Copy-Item -Force $setupExe.FullName $stagedExe
+            Copy-Item -Force $sigFile.FullName $stagedSig
+
+            $exeHash = (Get-FileHash -LiteralPath $stagedExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            $exeSize = (Get-Item -LiteralPath $stagedExe).Length
+            $sigText = (Get-Content -Raw -Encoding UTF8 $stagedSig).Trim()
+            if ([string]::IsNullOrWhiteSpace($sigText)) {
+              throw "Updater signature text is empty: $stagedSig"
+            }
+            $masterExe = Join-Path $prodKit "master-server.exe"
+            $masterHash = ""
+            if (Test-Path -LiteralPath $masterExe -PathType Leaf) {
+              $masterHash = (Get-FileHash -LiteralPath $masterExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            $manifest = [ordered]@{
+              schema_version = 1
+              version        = $appVersion
+              target         = "windows-x86_64"
+              file           = $expectedExeName
+              signature      = $sigText
+              sha256         = $exeHash
+              size           = $exeSize
+              commit         = $env:GITHUB_SHA
+              pub_date       = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              notes          = ""
+              master_sha256  = $masterHash
+            }
+            $manifestJson = ($manifest | ConvertTo-Json -Depth 4) + "`n"
+            [System.IO.File]::WriteAllText((Join-Path $updaterDir "updater-manifest.json"), $manifestJson, [System.Text.UTF8Encoding]::new($false))
+            Write-Host "Staged signed updater artifacts for version $appVersion."
+          } else {
+            Write-Host "Skipping signed updater staging (unsigned build)."
+          }
+
       - name: Verify static CRT and Firebird 2.5.9 Win32 bundle
         shell: pwsh
         run: |
@@ -364,12 +459,19 @@ jobs:
           if (-not $pythonCmd) {
             throw "Python 3 is required to package release assets"
           }
+          $tauriConf = Get-Content -Raw -Encoding UTF8 "apps/pos-desktop/src-tauri/tauri.conf.json" | ConvertFrom-Json
+          $appVersion = [string]$tauriConf.version
+          $updaterSigned = Test-Path -LiteralPath "dist-windows/POS-Production-Kit/updater/updater-manifest.json" -PathType Leaf
           $kitMetadata = [ordered]@{
             schema_version = 1
             commit_sha     = $env:GITHUB_SHA
             built_at_utc   = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            version        = $appVersion
+            updater_signed = $updaterSigned
+            updater_target = "windows-x86_64"
           }
-          $kitMetadata | ConvertTo-Json | Set-Content -Encoding UTF8 "dist-windows/POS-Production-Kit/kit-metadata.json"
+          $kitMetadataJson = ($kitMetadata | ConvertTo-Json -Depth 4) + "`n"
+          [System.IO.File]::WriteAllText("dist-windows/POS-Production-Kit/kit-metadata.json", $kitMetadataJson, [System.Text.UTF8Encoding]::new($false))
           & $pythonCmd.Source tools/ci/publish_rolling_prerelease.py package `
             --local-dir dist-windows/POS-LocalTest `
             --prod-dir dist-windows/POS-Production-Kit `

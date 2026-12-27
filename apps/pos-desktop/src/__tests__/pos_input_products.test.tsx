@@ -65,6 +65,10 @@ vi.mock('../lib/ipc', () => ({
   getCatalogParseVocab: vi.fn(),
   completeClients: vi.fn(),
   onCatalogUpdated: vi.fn(),
+  getUpdaterStatus: vi.fn(),
+  checkForUpdates: vi.fn(),
+  applyPendingUpdate: vi.fn(),
+  runRepairInstall: vi.fn(),
 }));
 
 const mockedIpc = vi.mocked(ipc);

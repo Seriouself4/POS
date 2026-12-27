@@ -436,6 +436,9 @@ pub async fn cashier_bootstrap(
     password: String,
 ) -> Result<Status> {
     let _lock = state.gate.lock().await;
+    if state.updater.is_applying() {
+        return Err("Actualización en curso. Espera un momento.".into());
+    }
     *state.last_receipt.lock().map_err(err)? = None;
     let mut c = state.conn()?;
     let d = Device::load(&c)?;
@@ -463,6 +466,9 @@ pub async fn cashier_login(
     password: String,
 ) -> Result<Status> {
     let _lock = state.gate.lock().await;
+    if state.updater.is_applying() {
+        return Err("Actualización en curso. Espera un momento.".into());
+    }
     *state.last_receipt.lock().map_err(err)? = None;
     let d = {
         let c = state.conn()?;

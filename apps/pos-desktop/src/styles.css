@@ -881,6 +881,18 @@ tr.inventory-inline-adjust-row > td {
 }
 .pos-status-strip, .pos-topbar, .pos-nav { flex-wrap: wrap; }
 .account-card [role=alert] { color: var(--text-danger); }
+.updater-banner {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-surface);
+}
+.updater-banner-copy {
+  display: grid;
+  gap: 2px;
+}
 
 .nav-btn:disabled { opacity: .55; cursor: not-allowed; }
 

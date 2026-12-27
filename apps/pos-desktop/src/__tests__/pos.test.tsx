@@ -78,6 +78,10 @@ vi.mock('../lib/ipc', () => ({
   exportSalesReportCsv: vi.fn(),
   listPendingConflicts: vi.fn(),
   resolveConflict: vi.fn(),
+  getUpdaterStatus: vi.fn(),
+  checkForUpdates: vi.fn(),
+  applyPendingUpdate: vi.fn(),
+  runRepairInstall: vi.fn(),
 }));
 
 const mockedIpc = vi.mocked(ipc);

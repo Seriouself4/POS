@@ -1102,8 +1102,18 @@ async fn signed_tauri_updater_endpoints() {
     )
     .unwrap();
 
-    let server =
-        spawn_server(AppState::new(db.pool.clone()).with_updater_dir(updater_dir.path())).await;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr: SocketAddr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+    let state = AppState::new(db.pool.clone())
+        .with_updater_dir(updater_dir.path())
+        .with_public_base_url(&base_url);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(state)).await;
+    });
+    let server = TestServer { base_url, handle };
     let client = reqwest::Client::new();
 
     // Outdated client gets 200 + signed download URL
@@ -1118,6 +1128,10 @@ async fn signed_tauri_updater_endpoints() {
     assert_eq!(update_resp.status(), StatusCode::OK);
     let body: TauriUpdateResponse = update_resp.json().await.unwrap();
     assert_eq!(body.version, "0.2.0");
+    assert_eq!(
+        body.url,
+        format!("{}/api/v1/updates/download/{artifact_name}", server.base_url)
+    );
 
     let downloaded = client.get(&body.url).send().await.unwrap();
     assert_eq!(downloaded.status(), StatusCode::OK);

@@ -4,6 +4,7 @@ pub mod completion;
 pub mod db;
 pub mod hardware;
 pub mod sync_worker;
+pub mod updater;
 
 use std::path::PathBuf;
 
@@ -39,6 +40,8 @@ fn default_db_path(app: &tauri::AppHandle) -> PathBuf {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let db_path = default_db_path(app.handle());
             let state = AppState::open(db_path)
@@ -53,7 +56,18 @@ pub fn run() {
                     }
                 }
             }
+            if let Some(raw_updater) = app.config().plugins.0.get("updater") {
+                if let Ok(updater_cfg) =
+                    serde_json::from_value::<tauri_plugin_updater::Config>(raw_updater.clone())
+                {
+                    state
+                        .updater
+                        .configure_from_tauri(app.handle(), &updater_cfg);
+                }
+            }
+            state.updater.verify_pending_upgrade_on_startup(true);
             sync_worker::spawn_sync_worker(state.clone(), Some(app.handle().clone()));
+            updater::spawn_updater_loop(state.clone());
             app.manage(state);
             Ok(())
         })
@@ -133,7 +147,25 @@ pub fn run() {
             commands::reports::get_restock_preferences,
             commands::reports::set_restock_pinned_store,
             commands::reports::export_sales_report_csv,
+            updater::get_updater_status,
+            updater::check_for_updates,
+            updater::apply_pending_update,
+            updater::run_repair_install,
         ])
         .run(tauri::generate_context!())
         .expect("error while running pos-desktop tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn updater_plugin_config_deserializes_cleanly() {
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json");
+        let updater_value = raw["plugins"]["updater"].clone();
+        let config: tauri_plugin_updater::Config =
+            serde_json::from_value(updater_value).expect("plugins.updater must deserialize");
+        assert!(!config.endpoints.is_empty());
+        assert!(config.endpoints.iter().all(|u| u.scheme() == "https"));
+    }
 }

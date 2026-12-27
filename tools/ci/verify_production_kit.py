@@ -11,6 +11,7 @@ import re
 from publish_rolling_prerelease import (
     BUILD_INFO_NAME, CHECKSUMS_NAME, PAYLOAD_ASSETS, PROD_ZIP,
     PublishError, is_symlink_or_reparse, parse_checksums, sha256_file,
+    validate_production_zip_updater,
 )
 
 
@@ -39,6 +40,7 @@ def verify(directory: Path, commit: str, run_id: str, checksums_sha256: str) -> 
             and entry.get("size_bytes") == kit.stat().st_size > 0
             and sha256_file(kit) == sums[PROD_ZIP]):
         raise PublishError("Production kit size or digest mismatch")
+    validate_production_zip_updater(kit, info)
     return sums[PROD_ZIP]
 
 

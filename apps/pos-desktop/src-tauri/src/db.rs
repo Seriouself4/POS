@@ -23,7 +23,8 @@ pub struct AppState {
     /// Lock order invariant: always lock `state.db` (`state.conn()?`) BEFORE `state.search_cache`.
     pub(crate) search_cache: Arc<Mutex<Option<CatalogSearchCache>>>,
     pub db_path: PathBuf,
-    installation_lock: Option<Arc<std::fs::File>>,
+    installation_lock: Arc<Mutex<Option<std::fs::File>>>,
+    pub updater: Arc<crate::updater::UpdaterManager>,
     pub mock_printer: CapturingMockSink,
     pub mock_label_printer: CapturingMockSink,
     pub last_receipt: Arc<Mutex<Option<(String, Vec<u8>)>>>,
@@ -40,8 +41,11 @@ impl AppState {
         }
         let lock = crate::commands::setup::prepare(&path_buf)?;
         let conn = Connection::open(&path_buf).map_err(|e| e.to_string())?;
-        let mut state = Self::from_connection_with_path(conn, path_buf)?;
-        state.installation_lock = Some(Arc::new(lock));
+        let state = Self::from_connection_with_path(conn, path_buf)?;
+        *state
+            .installation_lock
+            .lock()
+            .map_err(|_| "Installation lock mutex poisoned".to_string())? = Some(lock);
         crate::commands::setup::resume(&state)?;
         Ok(state)
     }
@@ -69,18 +73,78 @@ impl AppState {
             .timeout(std::time::Duration::from_secs(8))
             .build()
             .map_err(|e| e.to_string())?;
+        let app_data_dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let updater = Arc::new(crate::updater::UpdaterManager::default_for_data_dir(
+            app_data_dir,
+        ));
 
         Ok(Self {
             db: Arc::new(Mutex::new(conn)),
             search_cache: Arc::new(Mutex::new(None)),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             db_path,
-            installation_lock: None,
+            installation_lock: Arc::new(Mutex::new(None)),
+            updater,
             mock_printer: CapturingMockSink::new(),
             mock_label_printer: CapturingMockSink::new(),
             last_receipt: Arc::new(Mutex::new(None)),
             http,
         })
+    }
+
+    pub fn release_for_update(&self) -> Result<(), String> {
+        if !self.db_path.as_os_str().is_empty() {
+            let mut guard = self.conn()?;
+            let (busy, _, _): (i64, i64, i64) = guard
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .map_err(|e| e.to_string())?;
+            if busy != 0 {
+                return Err("db_busy".to_string());
+            }
+            let placeholder = Connection::open_in_memory().map_err(|e| e.to_string())?;
+            *guard = placeholder;
+            drop(guard);
+        }
+        *self
+            .installation_lock
+            .lock()
+            .map_err(|_| "Installation lock mutex poisoned".to_string())? = None;
+        Ok(())
+    }
+
+    pub fn reopen_after_failed_update(&self) -> Result<(), String> {
+        if self.db_path.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let lock = crate::commands::setup::prepare(&self.db_path)?;
+        let conn = Connection::open(&self.db_path).map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL;\nPRAGMA foreign_keys=ON;\nPRAGMA busy_timeout=5000;",
+        )
+        .map_err(|e| e.to_string())?;
+        pos_core::db::sqlite::apply_migrations(&conn).map_err(|e| e.to_string())?;
+        seed_defaults(&conn)?;
+        crate::cashier::init(&conn)?;
+        {
+            let mut guard = self.conn()?;
+            *guard = conn;
+        }
+        *self
+            .search_cache
+            .lock()
+            .map_err(|_| "Search cache mutex poisoned".to_string())? = None;
+        *self
+            .installation_lock
+            .lock()
+            .map_err(|_| "Installation lock mutex poisoned".to_string())? = Some(lock);
+        crate::commands::setup::resume(self)?;
+        Ok(())
     }
 
     pub fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
