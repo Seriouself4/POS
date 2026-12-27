@@ -152,7 +152,7 @@ class UpdaterContractTests(unittest.TestCase):
             updater_dir = prod_dir / "updater"
             updater_dir.mkdir(parents=True, exist_ok=True)
             (updater_dir / exe_name).write_bytes(exe_bytes)
-            (updater_dir / f"{exe_name}.sig").write_text(sig_text + "\n", encoding="utf-8")
+            (updater_dir / f"{exe_name}.sig").write_text(sig_text + "\n", encoding="utf-8", newline="\n")
             master_sha = pub.sha256_file(prod_dir / "master-server.exe")
             manifest = {
                 "schema_version": 1,
@@ -228,7 +228,7 @@ class UpdaterContractTests(unittest.TestCase):
                 pub.PROD_ZIP: pub.sha256_file(prod_zip),
                 pub.BUILD_INFO_NAME: pub.sha256_file(out_dir / pub.BUILD_INFO_NAME),
             })
-            (out_dir / pub.CHECKSUMS_NAME).write_text(sums, encoding="utf-8")
+            (out_dir / pub.CHECKSUMS_NAME).write_text(sums, encoding="utf-8", newline="\n")
 
             with self.assertRaisesRegex(pub.PublishError, "hash/size mismatch"):
                 pub.validate_local_assets(
