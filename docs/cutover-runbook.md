@@ -300,3 +300,29 @@ Barra principal: `F1 Venta` · `F2 Clientes` · `F3 Productos` · `F4 Inventario
 
 - **Flujos sin hardware verificados en VM Windows 10 Enterprise LTSC 2021 (`clean-base`):** CRT estático `+crt-static` sin VC++ Redistributable, paquete Firebird 2.5.9 Win32 de 13 archivos (`fbclient.dll` + VC80 CRT), detección fuera de `PATH` de PostgreSQL 18 y `C:\POS\tools\bin`, credenciales DPAPI (`master-db.dpapi`), elevación UAC única (`-ElevatedSetup -DesktopSid` / salida `42`), servicio `PosMasterServer` (`New-Service` entrecomillado + `REG_MULTI_SZ` `Environment`), respaldos cifrados con `backup.ps1`/`verify-backup.ps1` y corte escalonado por Tailscale HTTPS.
 - **Hardware físico / Physical hardware:** Impresora térmica ESC/POS, cajón de dinero y escáner de códigos de barras permanecen **pendientes (UNKNOWN)** hasta probarse directamente en las PCs reales de cada sucursal después de la inscripción.
+
+---
+
+## 9. Guía de Actualizaciones en Producción (Bilingüe) / Production Update Operator Guide
+
+> **Aviso de candidato vs. producción / Candidate vs. Production Notice:** El prerelease **`rolling`** es **solo candidato de prueba** (`updater_signed: false` hasta aprovisionar llaves de firma en GitHub Secrets). La promoción permanente a un release versionado (`vX.Y.Z`) y el despliegue en **Blanco** en vivo requieren **autorización separada**.
+
+### 1. Primera instalación o actualización única de PCs existentes / First-install or One-Time Upgrade (`Actualizar-POS-Existente.bat`)
+- **Español:** En una PC que ya tiene `POS Boutique` instalado, cierre la ventana del POS, inicie sesión con la **misma cuenta de Windows** que usa el POS (estándar o administrador) y ejecute **`Actualizar-POS-Existente.bat`**. El script valida usuario, cierre del proceso y versión esperada, conserva base de datos SQLite, configuración, credenciales y accesos directos, y no ejecuta migración ni alta de tienda. Para instalaciones nuevas use **`Empezar-POS.bat`** (§3 / §5).
+- **English:** On a PC with `POS Boutique` already installed, close the POS window, sign in as the **same Windows account** running POS, and launch **`Actualizar-POS-Existente.bat`**. It enforces user, closed-process, and expected-version guards while preserving SQLite data, settings, credentials, and shortcuts (no migration/enrollment). For fresh installs use **`Empezar-POS.bat`** (§3 / §5).
+
+### 2. Publicación rutinaria de actualizaciones / Routine Update Publication (`Publicar-Actualizacion-POS.bat`)
+- **Español:** En **Blanco**, con un `POS-Production-Kit.zip` **firmado** (`updater_signed: true`) y verificado, ejecute **`Publicar-Actualizacion-POS.bat`**. El script valida firma Ed25519/minisign, rechaza downgrades y conflictos de versión, copia el instalador a `C:\POS\updater\`, actualiza `releases.json` y realiza una sonda TLS 1.2+ de disponibilidad (`probe_ok: true` confirma disponibilidad en el servidor, no instalación ya completada en cada caja). Si `master_upgrade_needed` es `true`, actualice primero el servidor Master (punto 4).
+- **English:** On **Blanco**, using a **signed** and verified `POS-Production-Kit.zip` (`updater_signed: true`), run **`Publicar-Actualizacion-POS.bat`**. It checks Ed25519/minisign signatures, blocks downgrades and version conflicts, stages installers in `C:\POS\updater\`, updates `releases.json`, and probes TLS 1.2+ availability (`probe_ok: true` confirms server availability, not installation on each till). If `master_upgrade_needed` is `true`, upgrade Master first (item 4).
+
+### 3. Pausar o reanudar la distribución / Pause or Resume Distribution (`Pausar-Distribucion-POS.bat`)
+- **Español:** Ejecute **`Pausar-Distribucion-POS.bat`** para detener temporalmente la entrega a las cajas (el endpoint de chequeo responde `204` y las descargas responden `503`) sin borrar instaladores ni afectar ventas locales; vuelva a ejecutarlo para reanudar cuando esté listo.
+- **English:** Run **`Pausar-Distribucion-POS.bat`** to temporarily halt rollout (update checks return `204` and downloads return `503`) without deleting staged installers or interrupting local sales; re-run it to resume when ready.
+
+### 4. Mantenimiento del servidor Master / Master Server Maintenance (`Actualizar-Servidor-Master.bat`)
+- **Español:** Cuando una actualización requiera nuevo `master-server.exe` o cambios de esquema, ejecute **`Actualizar-Servidor-Master.bat`** en **Blanco**. El script exige respaldo verificado reciente (`last-backup-status.json`), valida compatibilidad de esquema (bloquea esquemas incompatibles con salida `6`), preserva el servicio `PosMasterServer`, variables `REG_MULTI_SZ`, llaves DPAPI/`age` y la tarea programada diaria.
+- **English:** When a release requires a newer `master-server.exe` or schema change, run **`Actualizar-Servidor-Master.bat`** on **Blanco**. It enforces a recent verified backup (`last-backup-status.json`), validates schema compatibility (blocking breaking schemas with exit `6`), and preserves the `PosMasterServer` service, `REG_MULTI_SZ` environment, DPAPI/`age` keys, and daily backup task.
+
+### 5. Reparación ante instalación interrumpida / Interrupted-Install Repair (`Configuración -> Reparar instalación`)
+- **Español:** Si una actualización en caja se interrumpió o el archivo descargado quedó dañado, abra **`POS Boutique` -> `F6 Configuración` -> `Reparar instalación`** (o vuelva a ejecutar **`Actualizar-POS-Existente.bat`** / el instalador NSIS del kit verificado como respaldo offline) sin tocar la base de datos ni las credenciales existentes.
+- **English:** If a till update was interrupted or left a damaged download, open **`POS Boutique` -> `F6 Configuración` -> `Reparar instalación`** (or re-run **`Actualizar-POS-Existente.bat`** / the verified kit's NSIS installer as an offline fallback) without touching existing data or credentials.

@@ -53,3 +53,79 @@ Inspect totals: `canonical_products: 3905`, `active_layaways: 212`, `pruned_zero
 3. **SSH archive extraction note**: PowerShell `Expand-Archive` fails with `Write-Progress` console buffer error (`0x5`) in non-interactive OpenSSH sessions unless `$ProgressPreference = 'SilentlyContinue'` or `.NET ZipFile` is used.
 4. **Base disk state**: `win10-pos.qcow2` HEAD (not `clean-base`) contains leftover files from prior test runs (`C:\POS`, `C:\POS-test-96a128b`, stopped `PosMasterServer`). A future live-PG rehearsal should boot from `clean-base` or verify clean preconditions explicitly.
 5. **UTF-8 ZIP entry decoding**: `FerSal_Bases_de_Datos_3_Sucursales.zip` contains `Gómez Palacio/` without legacy mojibake when decoded as UTF-8.
+
+---
+
+# Phase 1 & Phase 3 Exact-Build Acceptance — Windows POS Updater
+
+Date (UTC): 2026-12-27
+Target Environment: Headless QEMU/KVM `Microsoft Windows 10 Enterprise LTSC Evaluation` (`10.0.19044`, Build `19044`, PowerShell `5.1.19041.1237`)
+Overlay: Disposable thin qcow2 overlay `/data/VMs/pos-win-test/disks/wpu-accept-overlay.qcow2` backed by `win10-pos.qcow2` (removed after run; boot ready in `15.6` s).
+Override Flag: `override_upgrade_ps1: null` (zero overrides — exact published `POS-Production-Kit.zip`).
+
+## Commits, CI & Rolling Release Assets
+
+- Commits: `fc1645e`, `8cb1cda`, `c75a375` (`c75a375ae6f9f0e723f7fab6d8897fa77a948628`)
+- CI Run: `52037557202` (`https://github.com/Seriouself4/POS/actions/runs/52037557202`, GREEN, `0` Actions artifacts)
+- `kit-metadata.json` (inside kit): `schema_version=1`, `commit_sha=c75a375ae6f9f0e723f7fab6d8897fa77a948628`, `built_at_utc=2026-12-27T01:33:48Z`, `version=0.1.0`, `updater_signed=false`, `updater_target=windows-x86_64`
+
+| Asset | Size (B) | SHA-256 | `createdAt` (UTC) | `updatedAt` (UTC) | Notes |
+| --- | ---: | --- | --- | --- | --- |
+| `POS-LocalTest.zip` | `38,000,486` | `f4b3d3a93f80fa5ddc478ee47bb5dba4509a7c2ab5c16a83c8bc4e75f3eaac17` | `2026-12-27T01:34:41Z` | `2026-12-27T01:34:53Z` | Local test bundle |
+| `POS-Production-Kit.zip` | `35,020,835` | `426218314cfd567e9a1b31a7abae8e94ef43de651f6f4391cc304a191db27396` | `2026-12-27T01:34:55Z` | `2026-12-27T01:35:10Z` | 65 files, `0` `test-*.ps1` |
+| `build-info.json` | `726` | `9baeb273fef14f69553a5091c4e4c8979bb5d758066df7e53946fec538435854` | `2026-12-27T01:35:11Z` | `2026-12-27T01:35:12Z` | `built_at_utc=2026-12-27T01:33:58Z`, `updater_signed=false` |
+| `SHA256SUMS.txt` | `255` | `ae8a61b72aed8060869f05e7e3f850c588aaa8c8742c1288b3752cabaeac01a1` | `2026-12-27T01:35:15Z` | `2026-12-27T01:35:15Z` | Uploaded last, LF-only |
+
+## Pre-Push Test Suite Results
+
+| Suite | Result | Breakdown |
+| --- | --- | --- |
+| Host Python | **53/53 PASS** | `tools/ci` 38/38, `tools/production-setup` 15/15 |
+| LTSC VM PS 5.1 | **32/32 PASS** | `test-updater-scripts.ps1` 13/13, `test-secret-store.ps1` 3/3, `test-cutover-fixtures.ps1` 16/16 |
+| Rust desktop (`pos-desktop`) | **36 passed / 0 failed** | Unit/updater checks |
+| Workspace (`tools/test-workspace.sh`) | **267 passed / 0 failed** | Full Rust workspace with disposable PostgreSQL |
+| UI (`apps/pos-desktop`) | **16/16 suites, 147/147 tests PASS** | Typecheck + Vitest |
+
+## Standard-User NSIS & 3-Run Upgrade Timings (`poscashier`)
+
+Account: `POS-WIN10-TEST\poscashier` (`in_administrators=false`, `in_users=true`, `is_admin=false`).
+Fresh NSIS `/S` install: `install_ms=5149` (task `7259` ms), exit `0`, Desktop shortcuts `1`, Start Menu shortcuts `1`.
+Sentinel hashes before & after all 3 runs (preserved identically):
+- `db_sha256`: `416e17317eabbc82479c3d3d4d421d8e6393b803fd821284bb97ac0cf88cb7d1`
+- `settings_sha256`: `3177617c7874950a9df770fce67ad40e285b462358e970215032c557428ac077`
+
+| Run | Method | Exit Code | Wall Time (ms) | Clicks | DB & Settings Preserved |
+| --- | --- | ---: | ---: | ---: | --- |
+| Run 1 | `upgrade-pos-desktop.ps1` | `0` | `4042` | `0` | YES |
+| Run 2 | `upgrade-pos-desktop.ps1` | `0` | `3942` | `0` | YES |
+| Run 3 | `Actualizar-POS-Existente.bat` | `0` | `4096` | `1` | YES |
+
+## S1–S4 Guard & Fault-Injection Matrix
+
+| Check | Result | Details |
+| --- | --- | --- |
+| S1 static CRT `--help` (`vcredist_found=[]`) | PASS | `fdb-migrator.exe` exit `0` (`58142e5b...`), `store-port-wizard.exe` exit `0` (`5bd27ff3...`), `master-server.exe` exit `0` (`83783ac7...`) |
+| S2 unsigned fail-closed | PASS | `status=unsigned_kit`, exit `3`, `C:\POS\updater` remained empty (`[]`) |
+| S3 `guard_pos_running` | PASS | Blocked exit `4` -> stopped -> exit `0` (`dummy_sleeper_named_pos_desktop_fallback`) |
+| S3 `guard_version_mismatch` | PASS | Exit `6` (`status=version_mismatch`), `89716` ms |
+| S3 `guard_wrong_user` | PASS | Exit `3` (`status=wrong_user`), `cleaned_admin_install=true` (quoted HKCU `InstallLocation` fix verified) |
+| S3 `guard_not_installed` | PASS | Exit `2` (`status=not_installed`), `uninstall_rc=0` |
+| S4 TLS 1.2+ route server | PASS | `/health` HTTP `200`; untrusted direct TLS rejected |
+| S4 `initial_status` / `initial_check` | PASS | HTTP `200` (`configured:false`) / HTTP `204` |
+| S4 `tampered_020` | PASS | Exit `1` (`status=error`, `probe_ok=false`) |
+| S4 `publish_020` | PASS | Exit `0` (`probe_ok=true`, availability note), `status_020` HTTP `200`, `check_010_gets_020` HTTP `200`, `check_020_uptodate` HTTP `204`, `download_020` HTTP `200` (`5,745,740` B, SHA-256 `01eb0c0a352ee019d17c3f4da58d9d4144e0dcdc78300df8b8337ba3ede0e172`) |
+| S4 `idempotent_020` | PASS | Exit `0` (`idempotent=true`, `probe_ok=true`) |
+| S4 `downgrade_015` | PASS | Exit `1` (`status=downgrade_rejected`) |
+| S4 `conflict_020` | PASS | Exit `1` (`status=version_conflict`) |
+| S4 `pause_cmd` / `resume_cmd` | PASS | Pause exit `0` (`paused=true`, check `204`, download `503`); resume exit `0` (`paused=false`, check `200`, download `200`) |
+| S4 `publish_030` | PASS | Exit `0` (`master_upgrade_needed=true`, `probe_ok=true`, `check_010_gets_030` HTTP `200`; both `0.2.0` & `0.3.0` retained in `C:\POS\updater\`) |
+| S4 `fault_untrusted_tls` | PASS | Exit `0` (`probe_ok=false`, releases intact) |
+| S4 `fault_offline_vpn` | PASS | Exit `0` (`probe_ok=false`, releases intact) |
+| S4 `minisign_host_verify` | PASS (3/3) | `valid_key_and_bytes`: `ok`; `wrong_key`: `key_id_mismatch`; `tampered_1byte`: `bad_signature` |
+| S4 `upgrade-master-server.ps1 -TestMode` | PASS (4/4) | `compatible_dryrun` exit `0` (`dry_run`), `incompatible_schema` exit `6` (`blocked_breaking_schema`), `missing_backup` exit `3`, `stale_backup` exit `3` |
+
+## Honest Caveats
+
+1. **Windows 11 not locally available**: Acceptance ran on headless Windows 10 Enterprise LTSC 2021 Evaluation (`10.0.19044`), not Windows 11.
+2. **Offline PostgreSQL / Tailscale installers absent in LTSC VM**: Master updater routes were verified via a trusted TLS 1.2+ route server (`csharp_tls_master_route_server_no_pg_in_vm`) and `upgrade-master-server.ps1 -TestMode` (`4/4` PASS), while live PostgreSQL service upgrade remains unexecuted in the VM.
+3. **Production GitHub signing secrets not yet provisioned**: `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_UPDATER_PUBKEY` are not yet configured in repository secrets, so `rolling` ships `updater_signed: false` (fail-closed, verified above). Real Ed25519/minisign verification was proven using ephemeral `/tmp` keys deleted after the run.
