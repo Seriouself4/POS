@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use pos_core::domain::inventory::StoreRole;
+use pos_core::epl::{render_calibration_label, render_label_epl, LabelData, LabelPrinterConfig};
 use pos_core::escpos::{
     build_receipt_bytes, drawer_kick_bytes, DrawerKickConfig, EscPosEncoding, EscPosError,
     MockPrinterSink, PaperWidth, PrinterSink, ReceiptConfig, ReceiptDocument, ReceiptLineItem,
@@ -146,6 +147,14 @@ pub fn build_spanish_test_receipt(
     // Keep drawer kick separate so step 2 tests the drawer pulse explicitly.
     cfg.open_drawer = false;
 
+    let cols = cfg.columns();
+    let ruler_ticks: String = (1..=cols)
+        .map(|i| if i % 10 == 0 { '|' } else { '.' })
+        .collect();
+    let ruler_ones: String = (1..=cols)
+        .map(|i| char::from_digit((i % 10) as u32, 10).unwrap_or('0'))
+        .collect();
+
     let doc = ReceiptDocument {
         store_name: store_name.to_string(),
         ticket_number: "PRUEBA-001".to_string(),
@@ -170,10 +179,34 @@ pub fn build_spanish_test_receipt(
         total: Money::from_cents(134_000),
         payments: vec![("Efectivo".to_string(), Money::from_cents(150_000))],
         change: Money::from_cents(16_000),
-        extra_notes: vec!["Prueba UTF-8->CP850: áéíóú Ññ ¡Precio? ¿OK!".to_string()],
+        extra_notes: vec![
+            format!("Regla ancho ({cols} col):"),
+            ruler_ticks,
+            ruler_ones,
+            "Prueba UTF-8->CP850: áéíóú Ññ ¡Precio? ¿OK!".to_string(),
+        ],
     };
 
     build_receipt_bytes(&doc, &cfg)
+}
+
+pub fn validate_columns_override(cols: usize) -> Result<usize> {
+    anyhow::ensure!(
+        (24..=64).contains(&cols),
+        "columns_override inválido ({cols}): debe estar entre 24 y 64"
+    );
+    Ok(cols)
+}
+
+fn parse_optional_columns(input: &str) -> Result<Option<usize>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: usize = trimmed
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Número de columnas inválido: '{trimmed}'"))?;
+    validate_columns_override(parsed).map(Some)
 }
 
 /// Resolves interactive Spanish configuration prompts (or defaults when `non_interactive` is true).
@@ -227,6 +260,10 @@ pub fn resolve_wizard_config(
         .paper_width
         .or(discovered.paper_width)
         .unwrap_or(PaperWidth::Mm80);
+    let columns_override = match overrides.columns_override {
+        Some(cols) => Some(validate_columns_override(cols)?),
+        None => None,
+    };
     let encoding = overrides
         .encoding
         .or(discovered.encoding)
@@ -265,7 +302,7 @@ pub fn resolve_wizard_config(
             printer_name_or_port: default_printer,
             receipt_config: ReceiptConfig {
                 paper_width,
-                columns_override: None,
+                columns_override,
                 encoding,
                 header_lines,
                 footer_lines,
@@ -371,6 +408,16 @@ pub fn resolve_wizard_config(
     } else {
         PaperWidth::Mm80
     };
+    let cols_default = columns_override
+        .map(|c| c.to_string())
+        .unwrap_or_default();
+    let cols_input = prompt_with_default(
+        reader,
+        writer,
+        "Columnas por línea (opcional, 24-64; Enter para automático)",
+        &cols_default,
+    )?;
+    let chosen_columns = parse_optional_columns(&cols_input)?;
 
     Ok(WizardTestConfig {
         store_name,
@@ -381,7 +428,150 @@ pub fn resolve_wizard_config(
         printer_name_or_port,
         receipt_config: ReceiptConfig {
             paper_width: chosen_width,
-            columns_override: None,
+            columns_override: chosen_columns,
+            encoding,
+            header_lines,
+            footer_lines,
+            include_unit_price: discovered.include_unit_price.unwrap_or(true),
+            full_description: discovered.full_description.unwrap_or(true),
+            cut_paper: true,
+            open_drawer: true,
+            drawer_kick,
+        },
+        scanner_mode: default_scanner_mode,
+        scanner_serial_port: overrides.serial_port,
+        scanner_baud_rate: Some(9600),
+        mock_barcode: overrides.mock_barcode,
+    })
+}
+
+/// Resolves hardware-only configuration without prompting for store identity, URL, or tokens.
+pub fn resolve_hardware_only_config(
+    discovered: &LegacyDiscoveryResult,
+    hardware: &HardwareProbeReport,
+    overrides: ConfigOverrides,
+    non_interactive: bool,
+    mut io: Option<(&mut dyn BufRead, &mut dyn Write)>,
+) -> Result<WizardTestConfig> {
+    let default_printer = overrides
+        .printer
+        .or_else(|| preferred_epson(hardware))
+        .or_else(|| discovered.printer_name.clone())
+        .or_else(|| {
+            hardware
+                .printers
+                .iter()
+                .find(|p| p.is_thermal_candidate)
+                .or_else(|| hardware.printers.first())
+                .map(|p| p.name.clone())
+        })
+        .unwrap_or_else(|| "EPSON TM-T20III".to_string());
+
+    let paper_width = overrides
+        .paper_width
+        .or(discovered.paper_width)
+        .unwrap_or(PaperWidth::Mm80);
+    let columns_override = match overrides.columns_override {
+        Some(cols) => Some(validate_columns_override(cols)?),
+        None => None,
+    };
+    let encoding = overrides
+        .encoding
+        .or(discovered.encoding)
+        .unwrap_or(EscPosEncoding::Cp850);
+    let drawer_kick = discovered.drawer_kick.clone().unwrap_or_default();
+    let header_lines = discovered.header_lines.clone();
+    let footer_lines = if discovered.footer_lines.is_empty() {
+        vec!["¡Gracias por su compra!".to_string()]
+    } else {
+        discovered.footer_lines.clone()
+    };
+    let default_scanner_mode = overrides.scanner_mode.unwrap_or_else(|| {
+        if overrides.serial_port.is_some() {
+            ScannerMode::SerialCom
+        } else {
+            ScannerMode::HidKeyboard
+        }
+    });
+
+    if non_interactive || io.is_none() {
+        return Ok(WizardTestConfig {
+            store_name: "Prueba Hardware POS".to_string(),
+            store_code: String::new(),
+            store_role: StoreRole::Satellite,
+            master_api_url: String::new(),
+            bearer_token: None,
+            printer_name_or_port: default_printer,
+            receipt_config: ReceiptConfig {
+                paper_width,
+                columns_override,
+                encoding,
+                header_lines,
+                footer_lines,
+                include_unit_price: discovered.include_unit_price.unwrap_or(true),
+                full_description: discovered.full_description.unwrap_or(true),
+                cut_paper: true,
+                open_drawer: true,
+                drawer_kick,
+            },
+            scanner_mode: default_scanner_mode,
+            scanner_serial_port: overrides.serial_port,
+            scanner_baud_rate: Some(9600),
+            mock_barcode: overrides.mock_barcode,
+        });
+    }
+
+    let (reader, writer) = io.take().expect("checked is_some");
+    writeln!(writer, "\n=== Configuración de Hardware POS (Solo Hardware) ===")?;
+    if !hardware.printers.is_empty() {
+        writeln!(writer, "Impresoras detectadas:")?;
+        for (idx, p) in hardware.printers.iter().enumerate() {
+            writeln!(writer, "  [{}] {} ({})", idx + 1, p.name, p.port_name)?;
+        }
+    }
+
+    let printer_input = prompt_with_default(
+        reader,
+        writer,
+        "Tickets ESC/POS (número, nombre o COM4)",
+        &default_printer,
+    )?;
+    let printer_name_or_port = resolve_queue(hardware, &printer_input)?;
+    let width_input = prompt_with_default(
+        reader,
+        writer,
+        "Ancho de papel (58 / 80)",
+        match paper_width {
+            PaperWidth::Mm58 => "58",
+            PaperWidth::Mm80 => "80",
+        },
+    )?;
+    let chosen_width = if width_input.trim().contains("58") {
+        PaperWidth::Mm58
+    } else {
+        PaperWidth::Mm80
+    };
+    let cols_default = columns_override
+        .map(|c| c.to_string())
+        .unwrap_or_default();
+    let cols_input = prompt_with_default(
+        reader,
+        writer,
+        "Columnas por línea (opcional, 24-64; Enter para automático)",
+        &cols_default,
+    )?;
+    let chosen_columns = parse_optional_columns(&cols_input)?;
+
+    Ok(WizardTestConfig {
+        store_name: "Prueba Hardware POS".to_string(),
+        store_code: String::new(),
+        store_role: StoreRole::Satellite,
+        master_api_url: String::new(),
+        bearer_token: None,
+        printer_name_or_port,
+        receipt_config: ReceiptConfig {
+            paper_width: chosen_width,
+            columns_override: chosen_columns,
             encoding,
             header_lines,
             footer_lines,
@@ -408,6 +598,7 @@ pub struct ConfigOverrides {
     pub bearer_token: Option<String>,
     pub printer: Option<String>,
     pub paper_width: Option<PaperWidth>,
+    pub columns_override: Option<usize>,
     pub encoding: Option<EscPosEncoding>,
     pub scanner_mode: Option<ScannerMode>,
     pub serial_port: Option<String>,
@@ -597,7 +788,6 @@ pub fn select_label_queue(
 }
 
 pub fn send_test_label(sink: &mut impl PrinterSink) -> Result<()> {
-    use pos_core::epl::{render_label_epl, LabelData, LabelPrinterConfig};
     let data = LabelData {
         barcode: "00230360".into(),
         label_text: None,
@@ -607,6 +797,98 @@ pub fn send_test_label(sink: &mut impl PrinterSink) -> Result<()> {
     };
     sink.send(&render_label_epl(&data, &LabelPrinterConfig::default(), 1)?)?;
     Ok(())
+}
+
+/// Sends a calibration border label plus a sample UPC-E `00230360` label using `cfg`.
+pub fn send_calibration_and_test_label(
+    sink: &mut impl PrinterSink,
+    cfg: &LabelPrinterConfig,
+) -> Result<()> {
+    sink.send(&render_calibration_label(cfg))?;
+    let data = LabelData {
+        barcode: "00230360".into(),
+        label_text: None,
+        product_name: "PRUEBA EPL2".into(),
+        size: Some("36".into()),
+        price_cents: 43900,
+    };
+    sink.send(&render_label_epl(&data, cfg, 1)?)?;
+    Ok(())
+}
+
+/// Sends calibration + sample UPC-E label and optionally loops interactive offset/darkness/rotation tuning.
+pub fn run_label_calibration<S: PrinterSink>(
+    sink: &mut S,
+    mut cfg: LabelPrinterConfig,
+    non_interactive: bool,
+    mut io: Option<(&mut dyn BufRead, &mut dyn Write)>,
+) -> Result<LabelPrinterConfig> {
+    send_calibration_and_test_label(sink, &cfg)?;
+    if non_interactive {
+        return Ok(cfg);
+    }
+    if let Some((reader, writer)) = io.take() {
+        loop {
+            writeln!(
+                writer,
+                "Etiqueta calibración + UPC-E 00230360 enviada (x={}, y={}, densidad={}, rotación={}).",
+                cfg.x_offset_dots, cfg.y_offset_dots, cfg.darkness, cfg.rotation
+            )?;
+            let ok = prompt_with_default(
+                reader,
+                writer,
+                "¿La etiqueta se ve alineada y legible? (s/n)",
+                "s",
+            )?;
+            if ok.trim().eq_ignore_ascii_case("s") || ok.trim().eq_ignore_ascii_case("si") {
+                break;
+            }
+            let x_str = prompt_with_default(
+                reader,
+                writer,
+                "Ajuste horizontal x_offset_dots",
+                &cfg.x_offset_dots.to_string(),
+            )?;
+            let y_str = prompt_with_default(
+                reader,
+                writer,
+                "Ajuste vertical y_offset_dots",
+                &cfg.y_offset_dots.to_string(),
+            )?;
+            let d_str = prompt_with_default(
+                reader,
+                writer,
+                "Densidad darkness (0-15)",
+                &cfg.darkness.to_string(),
+            )?;
+            let r_str = prompt_with_default(
+                reader,
+                writer,
+                "Rotación rotation (0-3)",
+                &cfg.rotation.to_string(),
+            )?;
+
+            cfg.x_offset_dots = x_str
+                .parse()
+                .map_err(|_| anyhow::anyhow!("x_offset_dots inválido: '{x_str}'"))?;
+            cfg.y_offset_dots = y_str
+                .parse()
+                .map_err(|_| anyhow::anyhow!("y_offset_dots inválido: '{y_str}'"))?;
+            let darkness: u8 = d_str
+                .parse()
+                .map_err(|_| anyhow::anyhow!("darkness inválido: '{d_str}'"))?;
+            anyhow::ensure!(darkness <= 15, "darkness debe estar entre 0 y 15");
+            cfg.darkness = darkness;
+            let rotation: u8 = r_str
+                .parse()
+                .map_err(|_| anyhow::anyhow!("rotation inválido: '{r_str}'"))?;
+            anyhow::ensure!(rotation <= 3, "rotation debe estar entre 0 y 3");
+            cfg.rotation = rotation;
+
+            send_calibration_and_test_label(sink, &cfg)?;
+        }
+    }
+    Ok(cfg)
 }
 
 fn prompt_with_default(
@@ -684,7 +966,7 @@ mod tests {
         send_test_label(&mut sink).unwrap();
         assert_eq!(sink.sent_jobs.len(), 1);
         let job = String::from_utf8_lossy(&sink.sent_jobs[0]);
-        assert!(job.contains("B364,156,2,UE0,4,4,116,N,\"0023036\""));
+        assert!(job.contains("B368,146,2,UE0,4,4,104,N,\"0023036\""));
         assert!(job.contains("$439"));
         assert!(job.ends_with("P1\n"));
     }
@@ -794,5 +1076,44 @@ mod tests {
         let text_empty = String::from_utf8(output).unwrap();
         assert!(!text_empty.contains("URL Tailscale del servidor Master"));
         assert!(!text_empty.contains("Token Bearer"));
+    }
+
+    #[test]
+    fn width_ruler_receipt_matches_columns_override() {
+        let mut cfg = ReceiptConfig::default();
+        cfg.paper_width = PaperWidth::Mm58;
+        cfg.columns_override = Some(30);
+        let bytes = build_spanish_test_receipt("Tienda", &cfg).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("Regla ancho (30 col):"));
+        assert!(text.contains(".........|.........|.........|"));
+        assert!(text.contains("123456789012345678901234567890"));
+    }
+
+    #[test]
+    fn label_calibration_emits_border_and_upce_and_applies_adjustments() {
+        let mut sink = MockPrinterSink::new();
+        let input = b"n\n12\n-6\n13\n0\ns\n";
+        let mut reader = Cursor::new(&input[..]);
+        let mut out = Vec::new();
+        let final_cfg = run_label_calibration(
+            &mut sink,
+            LabelPrinterConfig::default(),
+            false,
+            Some((&mut reader, &mut out)),
+        )
+        .unwrap();
+        assert_eq!(final_cfg.x_offset_dots, 12);
+        assert_eq!(final_cfg.y_offset_dots, -6);
+        assert_eq!(final_cfg.darkness, 13);
+        assert_eq!(final_cfg.rotation, 0);
+        assert_eq!(sink.sent_jobs.len(), 4);
+        let initial_upce = String::from_utf8_lossy(&sink.sent_jobs[1]);
+        assert!(initial_upce.contains("B368,146,2,UE0,4,4,104,N,\"0023036\""));
+        let tuned_cal = String::from_utf8_lossy(&sink.sent_jobs[2]);
+        assert!(tuned_cal.contains("D13\n"));
+        let tuned_upce = String::from_utf8_lossy(&sink.sent_jobs[3]);
+        assert!(tuned_upce.contains("D13\n"));
+        assert!(tuned_upce.contains("0023036"));
     }
 }

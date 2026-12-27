@@ -22,6 +22,7 @@ import type {
   LayawayDetailDto,
   LayawayDto,
   ListLayawaysFilter,
+  LocalPrinterInfoDto,
   OpenLayawayInput,
   PaymentMethod,
   PendingConflictDto,
@@ -129,10 +130,22 @@ export function triggerSync(): Promise<SyncResultDto> {
   return invoke<SyncResultDto>('trigger_sync');
 }
 
+export function localPrinters(): Promise<LocalPrinterInfoDto[]> {
+  return invoke<LocalPrinterInfoDto[]>('local_printers');
+}
+
+export function importHardwareProfile(args: {
+  profileJson: string;
+}): Promise<StoreStatusDto> {
+  return invoke<StoreStatusDto>('import_hardware_profile', args);
+}
+
 export function updatePrinterConfig(args: {
   printerName: string;
   serialPort?: string | null;
   cashDrawerEnabled: boolean;
+  paperWidth?: string | null;
+  columnsOverride?: number | null;
 }): Promise<StoreStatusDto> {
   return invoke<StoreStatusDto>('update_printer_config', args);
 }

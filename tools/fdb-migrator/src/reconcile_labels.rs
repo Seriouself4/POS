@@ -1613,6 +1613,39 @@ fn write_csv(path: &Path, rows: &[&ReconcileRow]) -> Result<()> {
     Ok(())
 }
 
+fn is_size_like_token(tok: &str, product_size: &str) -> bool {
+    let t = tok.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if !product_size.trim().is_empty() && t.eq_ignore_ascii_case(product_size.trim()) {
+        return true;
+    }
+    if t.len() <= 4 && t.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    matches!(
+        t.to_ascii_uppercase().as_str(),
+        "XXS" | "XS" | "S" | "CH" | "M" | "MD" | "L" | "G" | "GD" | "LG" | "XL" | "XG" | "EG"
+            | "XXL" | "2XL" | "3XL" | "4XL" | "UNITALLA" | "UNI"
+    )
+}
+
+fn sanitize_proposed_label_text(raw: &str, product_size: &str) -> String {
+    let normalized = normalize_and_clamp_label_text(raw);
+    let mut tokens: Vec<&str> = normalized.split_whitespace().collect();
+    while tokens.len() >= 2 {
+        let last = tokens[tokens.len() - 1];
+        let prev = tokens[tokens.len() - 2];
+        if last.eq_ignore_ascii_case(prev) && is_size_like_token(last, product_size) {
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+    tokens.join(" ")
+}
+
 async fn apply_updates(
     index: &ProductIndex,
     args: &ReconcileArgs,
@@ -1642,7 +1675,7 @@ async fn apply_updates(
         {
             restores.insert(&row.product_id, (&row.db_barcode, code));
         }
-        let proposed = normalize_and_clamp_label_text(&row.proposed_label_text);
+        let proposed = sanitize_proposed_label_text(&row.proposed_label_text, &row.product_size);
         if proposed.is_empty() {
             summary.skipped_empty_label += 1;
             continue;
@@ -1689,19 +1722,33 @@ async fn apply_updates(
                 .await
                 .context("connecting to PostgreSQL")?;
             let mut tx = pool.begin().await?;
+            let has_cutover: bool =
+                sqlx::query_scalar("SELECT to_regclass('legacy_cutover') IS NOT NULL")
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let restore_sql = if has_cutover {
+                "UPDATE products SET barcode = $1, updated_at = $2 WHERE id = $3::uuid AND barcode = $4
+                 AND NOT EXISTS (SELECT 1 FROM products WHERE barcode = $1)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM legacy_cutover lc
+                     WHERE jsonb_typeof(lc.evidence->'scan_aliases') = 'object'
+                       AND lc.evidence->'scan_aliases'->>$1 IS NOT NULL
+                       AND lower(lc.evidence->'scan_aliases'->>$1) <> lower($3)
+                 )"
+            } else {
+                "UPDATE products SET barcode = $1, updated_at = $2 WHERE id = $3::uuid AND barcode = $4
+                 AND NOT EXISTS (SELECT 1 FROM products WHERE barcode = $1)"
+            };
             let now = Utc::now();
             for (id, (old, code)) in &restores {
-                summary.restored_upce += sqlx::query(
-                    "UPDATE products SET barcode = $1, updated_at = $2 WHERE id = $3::uuid AND barcode = $4
-                     AND NOT EXISTS (SELECT 1 FROM products WHERE barcode = $1)",
-                )
-                .bind(*code)
-                .bind(now)
-                .bind(id.as_str())
-                .bind(old.as_str())
-                .execute(&mut *tx)
-                .await?
-                .rows_affected() as usize;
+                summary.restored_upce += sqlx::query(restore_sql)
+                    .bind(*code)
+                    .bind(now)
+                    .bind(id.as_str())
+                    .bind(old.as_str())
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected() as usize;
             }
             for (product_id, (_existing, proposed)) in &pending {
                 let res = sqlx::query(
@@ -2163,6 +2210,141 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn apply_updates_strips_duplicate_trailing_size_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("pos.db");
+        create_test_sqlite(
+            &db,
+            &[
+                ("p1", "230360", "BLEACH VAQUERO 36", Some("36"), None, 1),
+                ("p2", "02884200", "BLUSA M", Some("M"), None, 1),
+            ],
+        );
+        let csv = dir.path().join("dup_size.csv");
+        std::fs::write(
+            &csv,
+            "product_id,decoded_barcode,symbology,proposed_label_text\n\
+             p1,00230360,UPC_E,BLEACH VAQUERO 36 36\n\
+             p2,02884200,UPC_E,BLUSA M M\n",
+        )
+        .unwrap();
+        let summary = run(&ReconcileArgs {
+            zip_path: None,
+            postgres_url: None,
+            sqlite_path: Some(db.clone()),
+            out_dir: dir.path().join("out"),
+            from_csv: Some(csv),
+            apply: true,
+            overwrite_existing: false,
+            no_ocr: true,
+            ocr_cmd: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(summary.restored_upce, 1);
+        assert_eq!(summary.updated_rows, 2);
+        let conn = Connection::open(db).unwrap();
+        let p1: (String, String) = conn
+            .query_row("SELECT barcode, label_text FROM products WHERE id='p1'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let p2: String = conn
+            .query_row("SELECT label_text FROM products WHERE id='p2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(p1, ("00230360".to_string(), "BLEACH VAQUERO 36".to_string()));
+        assert_eq!(p2, "BLUSA M");
+    }
+
+    #[tokio::test]
+    async fn reconciled_codigos_products_have_valid_upce_and_render_standard_epl2() {
+        use pos_core::epl::barcode::{classify_symbology, LabelSymbology};
+        use pos_core::epl::{render_label_epl, LabelData, LabelPrinterConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("pos.db");
+        create_test_sqlite(
+            &db,
+            &[("p1", "230360", "Bleach Vaquero 36", Some("36"), None, 1)],
+        );
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute("UPDATE products SET price_cents = 43900 WHERE id = 'p1'", [])
+                .unwrap();
+        }
+        let csv = dir.path().join("codigos.csv");
+        std::fs::write(
+            &csv,
+            "product_id,decoded_barcode,symbology,proposed_label_text\n\
+             p1,00230360,UPC_E,BLEACH VAQUERO 36 36\n",
+        )
+        .unwrap();
+
+        let summary = run(&ReconcileArgs {
+            zip_path: None,
+            postgres_url: None,
+            sqlite_path: Some(db.clone()),
+            out_dir: dir.path().join("out"),
+            from_csv: Some(csv),
+            apply: true,
+            overwrite_existing: false,
+            no_ocr: true,
+            ocr_cmd: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(summary.restored_upce, 1);
+        assert_eq!(summary.updated_rows, 1);
+
+        let conn = Connection::open(&db).unwrap();
+        let (barcode, name, size, label_text, price_cents): (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT barcode, name, size, label_text, price_cents FROM products WHERE id = 'p1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+
+        assert_eq!(barcode, "00230360");
+        assert_eq!(barcode.len(), 8);
+        assert!(barcode.starts_with('0'));
+        assert!(barcode.bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(classify_symbology(&barcode).unwrap(), LabelSymbology::UpcE);
+        assert_eq!(label_text.as_deref(), Some("BLEACH VAQUERO 36"));
+        assert!(!label_text.as_deref().unwrap().contains("36 36"));
+
+        let cfg = LabelPrinterConfig::default();
+        assert_eq!((cfg.rotation, cfg.darkness), (2, 10));
+        let epl_bytes = render_label_epl(
+            &LabelData {
+                barcode,
+                label_text,
+                product_name: name,
+                size,
+                price_cents,
+            },
+            &cfg,
+            1,
+        )
+        .unwrap();
+        let epl = String::from_utf8(epl_bytes).unwrap();
+        assert!(epl.contains("B368,146,2,UE0,4,4,104,N,\"0023036\"\n"), "{epl}");
+        assert!(epl.contains("\"0 023036 0\"\n"), "{epl}");
+        assert!(epl.contains("\"BLEACH VAQUERO 36\"\n"), "{epl}");
+        assert!(epl.contains("LO28,149,356,2\n"), "{epl}");
+        assert!(epl.contains("\"$439\"\n"), "{epl}");
+        assert!(!epl.contains("36 36"), "{epl}");
+        assert!(epl.contains("D10\n"), "{epl}");
+        assert!(epl.ends_with("P1\n"), "{epl}");
+    }
+
     #[test]
     fn isolates_upper_description_roi_and_filters_price_and_hri_tokens() {
         // Build a synthetic 200x100 image: dark text block at y=10..26, barcode band at y=36..80.
@@ -2272,5 +2454,135 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
             .unwrap();
         assert_eq!(p1_label, None);
         assert_eq!(p2_label.as_deref(), Some("IGUAL TEXTO"));
+    }
+
+    #[tokio::test]
+    async fn pg_apply_updates_skips_upce_restore_on_scan_alias_collision() -> Result<()> {
+        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let admin = PgPoolOptions::new().connect(&admin_url).await?;
+        let db_name = format!("reconcile_upce_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {db_name}"))
+            .execute(&admin)
+            .await?;
+        let pg_url = format!("{}/{db_name}", admin_url.rsplit_once('/').unwrap().0);
+        let pool = PgPoolOptions::new().connect(&pg_url).await?;
+
+        sqlx::query(
+            "CREATE TABLE products (
+                id UUID PRIMARY KEY,
+                barcode TEXT NOT NULL,
+                name TEXT NOT NULL,
+                size TEXT,
+                label_text TEXT,
+                price_cents BIGINT NOT NULL DEFAULT 32000,
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                updated_at TIMESTAMPTZ NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE legacy_cutover (
+                store_id UUID PRIMARY KEY,
+                evidence JSONB NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await?;
+
+        let target_id = uuid::Uuid::new_v4();
+        let other_id = uuid::Uuid::new_v4();
+        let store_id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO products (id, barcode, name, size, label_text, is_active, updated_at)
+             VALUES ($1, '230360', 'BLEACH VAQUERO 36', '36', NULL, TRUE, now()),
+                    ($2, '999999', 'OTRO PRODUCTO', NULL, NULL, TRUE, now())",
+        )
+        .bind(target_id)
+        .bind(other_id)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO legacy_cutover (store_id, evidence)
+             VALUES ($1, jsonb_build_object('scan_aliases', jsonb_build_object('00230360', $2::text)))",
+        )
+        .bind(store_id)
+        .bind(other_id.to_string())
+        .execute(&pool)
+        .await?;
+
+        let dir = tempfile::tempdir()?;
+        let csv_path = dir.path().join("upce.csv");
+        std::fs::write(
+            &csv_path,
+            format!(
+                "product_id,decoded_barcode,symbology,proposed_label_text\n\
+                 {target_id},00230360,UPC_E,BLEACH VAQUERO 36 36\n"
+            ),
+        )?;
+
+        let collision_summary = run(&ReconcileArgs {
+            zip_path: None,
+            postgres_url: Some(pg_url.clone()),
+            sqlite_path: None,
+            out_dir: dir.path().join("out-collision"),
+            from_csv: Some(csv_path.clone()),
+            apply: true,
+            overwrite_existing: false,
+            no_ocr: true,
+            ocr_cmd: None,
+        })
+        .await?;
+        assert_eq!(collision_summary.restored_upce, 0);
+        assert_eq!(collision_summary.updated_rows, 1);
+
+        let after_collision: (String, Option<String>) =
+            sqlx::query_as("SELECT barcode, label_text FROM products WHERE id = $1")
+                .bind(target_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(after_collision.0, "230360");
+        assert_eq!(after_collision.1.as_deref(), Some("BLEACH VAQUERO 36"));
+
+        // Clear the colliding scan alias and reset label_text to verify non-colliding restore.
+        sqlx::query("DELETE FROM legacy_cutover WHERE store_id = $1")
+            .bind(store_id)
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE products SET label_text = NULL WHERE id = $1")
+            .bind(target_id)
+            .execute(&pool)
+            .await?;
+
+        let restore_summary = run(&ReconcileArgs {
+            zip_path: None,
+            postgres_url: Some(pg_url),
+            sqlite_path: None,
+            out_dir: dir.path().join("out-restore"),
+            from_csv: Some(csv_path),
+            apply: true,
+            overwrite_existing: false,
+            no_ocr: true,
+            ocr_cmd: None,
+        })
+        .await?;
+        assert_eq!(restore_summary.restored_upce, 1);
+        assert_eq!(restore_summary.updated_rows, 1);
+
+        let after_restore: (String, Option<String>) =
+            sqlx::query_as("SELECT barcode, label_text FROM products WHERE id = $1")
+                .bind(target_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(after_restore.0, "00230360");
+        assert_eq!(after_restore.1.as_deref(), Some("BLEACH VAQUERO 36"));
+
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {db_name} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        Ok(())
     }
 }

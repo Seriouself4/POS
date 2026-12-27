@@ -1285,6 +1285,21 @@ async fn load_postgres(
     server_url: &str,
 ) -> Result<HashMap<Uuid, String>> {
     let now = snapshot.generated_at;
+    let has_receipt_table: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.initial_import_receipt') IS NOT NULL")
+            .fetch_one(pool)
+            .await?;
+    if has_receipt_table {
+        let existing: Option<Uuid> =
+            sqlx::query_scalar("SELECT migration_id FROM initial_import_receipt LIMIT 1")
+                .fetch_optional(pool)
+                .await?;
+        if let Some(id) = existing {
+            anyhow::bail!(
+                "PostgreSQL already has an initial import receipt ({id}); refusing to re-apply"
+            );
+        }
+    }
     pos_core::db::postgres::apply_migrations(pool)
         .await
         .context("applying PostgreSQL migrations")?;
@@ -2332,6 +2347,27 @@ pub async fn apply_plan_with_options(
     catalog_cleanup: bool,
     approval_manifest_path: Option<&Path>,
 ) -> Result<ApplyReport> {
+    apply_plan_with_export_option(
+        plan_dir,
+        postgres_url,
+        export_sqlite_dir,
+        server_url,
+        catalog_cleanup,
+        approval_manifest_path,
+        false,
+    )
+    .await
+}
+
+pub async fn apply_plan_with_export_option(
+    plan_dir: &Path,
+    postgres_url: &str,
+    export_sqlite_dir: &Path,
+    server_url: &str,
+    catalog_cleanup: bool,
+    approval_manifest_path: Option<&Path>,
+    skip_export: bool,
+) -> Result<ApplyReport> {
     let binding = recovery::Binding::read(
         plan_dir,
         approval_manifest_path,
@@ -2367,6 +2403,23 @@ pub async fn apply_plan_with_options(
         server_url,
     )
     .await?;
+
+    if skip_export {
+        crate::outcomes::write(export_sqlite_dir, &bundle.outcomes)?;
+        return Ok(ApplyReport {
+            stores_loaded: bundle.stores.len(),
+            departments_loaded: bundle.departments.len(),
+            products_loaded: bundle.products.len(),
+            stub_products_created: bundle.stub_products_created,
+            inventory_rows_loaded: bundle.inventory.len(),
+            layaways_imported: bundle.layaways.len(),
+            layaways_written_off: bundle.layaways_written_off,
+            sales_tickets_loaded: bundle.sales_tickets.len(),
+            cortes_loaded: bundle.cortes.len(),
+            cash_movements_loaded: bundle.cash_movements.len(),
+            sqlite_files: Vec::new(),
+        });
+    }
 
     let report = export_bundle_sqlite_dir(
         &bundle,
@@ -3412,5 +3465,133 @@ mod tests {
             .unwrap();
         let active_name: String = serde_json::from_str(&active_name_json).unwrap();
         assert_eq!(active_name, "Sucursal 2");
+    }
+
+    #[tokio::test]
+    async fn pg_reconcile_before_export_verify_and_recover_preserves_upce_and_label_text(
+    ) -> Result<()> {
+        let Ok(admin_url) = std::env::var("TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+        let dir = TempDir::new()?;
+        let cutoff: DateTime<Utc> = "2026-06-01T00:00:00Z".parse()?;
+        let plan = dir.path().join("plan");
+        let out = dir.path().join("sqlite");
+        let json = write_sample_store_json(dir.path(), cutoff);
+        let base_template = fs::read_to_string(&json)?;
+        let mut master_fixture: serde_json::Value = serde_json::from_str(&base_template)?;
+        master_fixture["products"][0]["barcode"] = "230360".into();
+        master_fixture["products"][0]["name"] = "BLEACH VAQUERO 36".into();
+        fs::write(&json, serde_json::to_vec(&master_fixture)?)?;
+        let template = fs::read_to_string(&json)?;
+        let mut sources = vec![("master".into(), json)];
+        for (rank, code) in [(1, "store2"), (2, "store3")] {
+            let file = dir.path().join(format!("{code}.json"));
+            let mut fixture: serde_json::Value =
+                serde_json::from_str(&template.replace("master", code))?;
+            fixture["store_rank"] = rank.into();
+            fixture["products"][0]["store_rank"] = rank.into();
+            fixture["store_name"] = code.into();
+            fs::write(&file, serde_json::to_vec(&fixture)?)?;
+            sources.push((code.into(), file));
+        }
+        inspect_stores_with_options(
+            &sources,
+            &plan,
+            &InspectOptions {
+                catalog_cleanup: true,
+                cutoff_at: Some(cutoff),
+                build_commit: Some("abc1234".into()),
+            },
+        )?;
+        let approval = plan.join("approval-manifest.json");
+        fs::write(
+            &approval,
+            serde_json::to_vec(&approval_from_manifest(&read_manifest(&plan), None))?,
+        )?;
+        let admin = PgPoolOptions::new().connect(&admin_url).await?;
+        let db_name = format!("reconcile_export_{}", Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE {db_name}"))
+            .execute(&admin)
+            .await?;
+        let pg = format!("{}/{db_name}", admin_url.rsplit_once('/').unwrap().0);
+        let url = "https://master.test";
+
+        let report =
+            apply_plan_with_export_option(&plan, &pg, &out, url, true, Some(&approval), true)
+                .await?;
+        assert!(report.sqlite_files.is_empty());
+        assert!(!out.join("pos-master.db").exists());
+
+        let pool = PgPoolOptions::new().connect(&pg).await?;
+        let product_id: String = sqlx::query_scalar(
+            "SELECT id::text FROM products WHERE barcode = '230360' AND is_active = TRUE",
+        )
+        .fetch_one(&pool)
+        .await?;
+
+        let csv_path = dir.path().join("reconcile.csv");
+        fs::write(
+            &csv_path,
+            format!(
+                "product_id,decoded_barcode,symbology,proposed_label_text\n\
+                 {product_id},00230360,UPC_E,BLEACH VAQUERO 36 36\n"
+            ),
+        )?;
+        let summary = crate::reconcile_labels::run(&crate::reconcile_labels::ReconcileArgs {
+            zip_path: None,
+            postgres_url: Some(pg.clone()),
+            sqlite_path: None,
+            out_dir: dir.path().join("reconcile-out"),
+            from_csv: Some(csv_path),
+            apply: true,
+            overwrite_existing: false,
+            no_ocr: true,
+            ocr_cmd: None,
+        })
+        .await?;
+        assert_eq!(summary.restored_upce, 1);
+        assert_eq!(summary.updated_rows, 1);
+
+        let exported =
+            recovery::export_all_from_pg(&plan, &pg, &out, Some(url), true, Some(&approval))
+                .await?;
+        assert_eq!(exported.len(), 3);
+
+        let verified = serde_json::to_value(
+            recovery::inspect_import(&plan, &pg, &out, url, true, Some(&approval), false).await?,
+        )?;
+        assert_eq!(verified["exports_complete"], true);
+
+        let store2_db = out.join("pos-store2.db");
+        fs::remove_file(&store2_db)?;
+        let missing = serde_json::to_value(
+            recovery::inspect_import(&plan, &pg, &out, url, true, Some(&approval), false).await?,
+        )?;
+        assert_eq!(missing["exports_complete"], false);
+        assert!(!store2_db.exists());
+
+        let recovered = serde_json::to_value(
+            recovery::inspect_import(&plan, &pg, &out, url, true, Some(&approval), true).await?,
+        )?;
+        assert_eq!(recovered["exports_complete"], true);
+        assert!(store2_db.exists());
+
+        for db_path in [out.join("pos-master.db"), store2_db] {
+            let conn = Connection::open(&db_path)?;
+            let row: (String, String) = conn.query_row(
+                "SELECT barcode, label_text FROM products WHERE id = ?1",
+                [&product_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(row.0, "00230360");
+            assert_eq!(row.1, "BLEACH VAQUERO 36");
+        }
+
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {db_name} WITH (FORCE)"))
+            .execute(&admin)
+            .await?;
+        Ok(())
     }
 }

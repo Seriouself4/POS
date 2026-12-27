@@ -6,7 +6,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   checkForUpdates,
   getUpdaterStatus,
+  importHardwareProfile,
   importStoreCredentials,
+  localPrinters,
   printLabelCalibrationTest,
   runRepairInstall,
   triggerSync,
@@ -17,7 +19,25 @@ import {
   type UpdaterStatusDto,
 } from '../lib/ipc';
 import { protectedInvoke, useCan } from '../lib/session';
-import type { LabelPrinterConfigDto, StoreStatusDto } from '../types/pos';
+import type {
+  LabelPrinterConfigDto,
+  LocalPrinterInfoDto,
+  StoreStatusDto,
+} from '../types/pos';
+
+const MANUAL_PRINTER_VALUE = '__MANUAL__';
+
+function formatQueueOption(queue: LocalPrinterInfoDto): string {
+  const roleLabel =
+    queue.suggestedRole === 'receipt'
+      ? 'Ticket'
+      : queue.suggestedRole === 'label'
+        ? 'Etiquetas'
+        : null;
+  const details = [queue.portName, roleLabel].filter(Boolean).join(' · ');
+  const suffix = details ? ` (${details})` : '';
+  return `${queue.name}${suffix}${queue.isDefault ? ' ★' : ''}`;
+}
 
 interface ConfigViewProps {
   storeStatus: StoreStatusDto;
@@ -102,17 +122,36 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
   const [supervisorName, setSupervisorName] = useState('');
   const [savingPin, setSavingPin] = useState(false);
 
-  const [queues, setQueues] = useState<string[]>([]);
+  const [queues, setQueues] = useState<LocalPrinterInfoDto[]>([]);
+  const [queuesLoaded, setQueuesLoaded] = useState(false);
+  const [loadingQueues, setLoadingQueues] = useState(false);
+  const [queuesError, setQueuesError] = useState<string | null>(null);
   const [printerName, setPrinterName] = useState(storeStatus.printerName ?? '');
-  const [serialPort, setSerialPort] = useState('');
+  const [receiptManualMode, setReceiptManualMode] = useState(false);
+  const [serialPort, setSerialPort] = useState(storeStatus.serialPort ?? '');
+  const [paperWidth, setPaperWidth] = useState(
+    storeStatus.paperWidth === 'mm58' ? 'mm58' : 'mm80',
+  );
+  const [paperWidthHint, setPaperWidthHint] = useState<string | null>(null);
+  const [columnsOverride, setColumnsOverride] = useState(
+    storeStatus.columnsOverride != null
+      ? String(storeStatus.columnsOverride)
+      : '',
+  );
   const [cashDrawerEnabled, setCashDrawerEnabled] = useState(
     storeStatus.cashDrawerEnabled,
   );
   const [savingPrinter, setSavingPrinter] = useState(false);
+  const [importingHardware, setImportingHardware] = useState(false);
+  const [hardwareNotice, setHardwareNotice] = useState<{
+    text: string;
+    isError: boolean;
+  } | null>(null);
 
   const [labelPrinterName, setLabelPrinterName] = useState(
     storeStatus.labelPrinter?.labelPrinterName ?? '',
   );
+  const [labelManualMode, setLabelManualMode] = useState(false);
   const [labelWidthDots, setLabelWidthDots] = useState(
     String(storeStatus.labelPrinter?.widthDots ?? 400),
   );
@@ -132,7 +171,7 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
     String(storeStatus.labelPrinter?.rotation ?? 2),
   );
   const [labelDarkness, setLabelDarkness] = useState(
-    String(storeStatus.labelPrinter?.darkness ?? 8),
+    String(storeStatus.labelPrinter?.darkness ?? 10),
   );
   const [savingLabelPrinter, setSavingLabelPrinter] = useState(false);
   const [testingLabelPrinter, setTestingLabelPrinter] = useState(false);
@@ -216,8 +255,62 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
     }
   }
 
+  async function loadLocalPrinters(notifyOnError: boolean) {
+    setLoadingQueues(true);
+    setQueuesError(null);
+    try {
+      const detected = await localPrinters();
+      const list = Array.isArray(detected) ? detected : [];
+      setQueues(list);
+      setQueuesLoaded(true);
+      if (notifyOnError && !list.length) {
+        onNotify('No se detectaron impresoras locales.', true);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setQueuesError(msg);
+      if (notifyOnError) onNotify(msg, true);
+    } finally {
+      setLoadingQueues(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!canPrinter) return;
+    let cancelled = false;
+    setLoadingQueues(true);
+    setQueuesError(null);
+    Promise.resolve()
+      .then(() => localPrinters())
+      .then((detected) => {
+        if (cancelled) return;
+        const list = Array.isArray(detected) ? detected : [];
+        setQueues(list);
+        setQueuesLoaded(true);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setQueuesError(msg);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingQueues(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canPrinter]);
+
   useEffect(() => {
     setPrinterName(storeStatus.printerName ?? '');
+    setSerialPort(storeStatus.serialPort ?? '');
+    setPaperWidth(storeStatus.paperWidth === 'mm58' ? 'mm58' : 'mm80');
+    setPaperWidthHint(null);
+    setColumnsOverride(
+      storeStatus.columnsOverride != null
+        ? String(storeStatus.columnsOverride)
+        : '',
+    );
     setCashDrawerEnabled(storeStatus.cashDrawerEnabled);
     setServerUrl(storeStatus.serverUrl ?? '');
     if (storeStatus.labelPrinter) {
@@ -313,15 +406,58 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
     }
   }
 
+  async function handleHardwareProfileSelected(
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) {
+    if (!canPrinter) return;
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportingHardware(true);
+    setHardwareNotice(null);
+    try {
+      const profileJson = await readFileText(file);
+      const updated = await importHardwareProfile({ profileJson });
+      onStatusUpdated(updated);
+      const text = 'Perfil de hardware importado.';
+      setHardwareNotice({ text, isError: false });
+      onNotify(text);
+    } catch (err) {
+      const text =
+        err instanceof Error
+          ? err.message
+          : 'Error importando perfil de hardware';
+      setHardwareNotice({ text, isError: true });
+      onNotify(text, true);
+    } finally {
+      setImportingHardware(false);
+      e.target.value = '';
+    }
+  }
+
   async function handleSavePrinter(e: React.FormEvent) {
     e.preventDefault();
     if (!canPrinter) return;
+    let parsedColumns: number | null = null;
+    const trimmedCols = columnsOverride.trim();
+    if (trimmedCols !== '') {
+      const cols = parseUint(trimmedCols, { min: 24, max: 64 });
+      if (!cols.ok) {
+        onNotify(
+          numericErrorMessage(cols.reason, 'Columnas personalizadas', '24–64'),
+          true,
+        );
+        return;
+      }
+      parsedColumns = cols.value;
+    }
     setSavingPrinter(true);
     try {
       const updated = await updatePrinterConfig({
         printerName: printerName.trim(),
         serialPort: serialPort.trim() || null,
         cashDrawerEnabled,
+        paperWidth: paperWidth === 'mm58' ? 'mm58' : 'mm80',
+        columnsOverride: parsedColumns,
       });
       onStatusUpdated(updated);
       onNotify('Configuración de impresora y cajón guardada.');
@@ -778,6 +914,30 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
         <div className="panel">
           <div className="panel-header">
             <h2>Impresora Térmica y Cajón de Dinero</h2>
+            <button
+              type="button"
+              className="btn"
+              disabled={loadingQueues}
+              onClick={() => void loadLocalPrinters(true)}
+            >
+              {loadingQueues ? 'Buscando...' : 'Actualizar impresoras'}
+            </button>
+          </div>
+
+          <div
+            style={{
+              marginBottom: 8,
+              fontSize: 'calc(12px * var(--pos-text-scale, 1))',
+              color: queuesError ? 'var(--danger, #b91c1c)' : 'var(--text-muted)',
+            }}
+          >
+            {loadingQueues
+              ? 'Buscando impresoras locales...'
+              : queuesError
+                ? `No se pudieron listar impresoras: ${queuesError}`
+                : queuesLoaded
+                  ? `${queues.length} ${queues.length === 1 ? 'impresora detectada' : 'impresoras detectadas'}`
+                  : 'Listo para detectar impresoras.'}
           </div>
 
           <form
@@ -785,24 +945,105 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
             style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
           >
             <div className="field">
-              <button type="button" className="btn" onClick={async () => {
-                try {
-                  const printers = await protectedInvoke<string[]>('local_printers');
-                  setQueues(printers);
-                  if (!printers.length) onNotify('No se detectaron impresoras locales.', true);
-                } catch (e) { onNotify(String(e), true); }
-              }}>Buscar impresoras locales</button>
-              <datalist id="local-queues">
-                {queues.map(queue => <option key={queue} value={queue} />)}
-              </datalist>
               <label htmlFor="cfg-printer-name">Nombre de impresora</label>
-              <input
-                id="cfg-printer-name" list="local-queues"
-                type="text"
-                value={printerName}
-                onChange={(e) => setPrinterName(e.target.value)}
-                placeholder="Ej. EPSON-TM-T20"
-              />
+              <select
+                id="cfg-printer-name"
+                value={receiptManualMode ? MANUAL_PRINTER_VALUE : printerName}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (value === MANUAL_PRINTER_VALUE) {
+                    setReceiptManualMode(true);
+                    setPaperWidthHint(null);
+                    return;
+                  }
+                  setReceiptManualMode(false);
+                  setPrinterName(value);
+                  const matched = queues.find((q) => q.name === value);
+                  if (
+                    matched?.suggestedPaperWidth === 'mm58' ||
+                    matched?.suggestedPaperWidth === 'mm80'
+                  ) {
+                    setPaperWidth(matched.suggestedPaperWidth);
+                    setPaperWidthHint(
+                      matched.suggestedPaperWidth === 'mm58'
+                        ? 'Sugerido: 58 mm según el nombre de la impresora; puedes cambiarlo manualmente.'
+                        : 'Sugerido: 80 mm según el nombre de la impresora; puedes cambiarlo manualmente.',
+                    );
+                  } else {
+                    setPaperWidthHint(null);
+                  }
+                }}
+              >
+                <option value="">Seleccionar impresora...</option>
+                {queues.map((queue) => (
+                  <option key={queue.name} value={queue.name}>
+                    {formatQueueOption(queue)}
+                  </option>
+                ))}
+                {printerName &&
+                  printerName !== 'MOCK' &&
+                  !queues.some((q) => q.name === printerName) && (
+                    <option value={printerName}>
+                      {printerName} (guardada / sin conexión)
+                    </option>
+                  )}
+                <option value="MOCK">MOCK (simulada)</option>
+                <option value={MANUAL_PRINTER_VALUE}>
+                  Otro (escribir manualmente)...
+                </option>
+              </select>
+              {receiptManualMode && (
+                <input
+                  id="cfg-printer-name-manual"
+                  type="text"
+                  aria-label="Nombre manual de impresora de tickets"
+                  value={printerName}
+                  onChange={(e) => setPrinterName(e.target.value)}
+                  placeholder="Ej. EPSON-TM-T20"
+                  style={{ marginTop: 6 }}
+                />
+              )}
+            </div>
+
+            <div className="config-fields-grid">
+              <div className="field">
+                <label htmlFor="cfg-paper-width">Ancho de papel</label>
+                <select
+                  id="cfg-paper-width"
+                  value={paperWidth}
+                  onChange={(e) => {
+                    setPaperWidth(e.target.value === 'mm58' ? 'mm58' : 'mm80');
+                    setPaperWidthHint(null);
+                  }}
+                >
+                  <option value="mm80">80 mm — 48 columnas</option>
+                  <option value="mm58">58 mm — 32 columnas</option>
+                </select>
+                {paperWidthHint && (
+                  <div
+                    role="status"
+                    style={{
+                      marginTop: 4,
+                      fontSize: 'calc(11px * var(--pos-text-scale, 1))',
+                      color: 'var(--text-muted)',
+                    }}
+                  >
+                    {paperWidthHint}
+                  </div>
+                )}
+              </div>
+              <div className="field">
+                <label htmlFor="cfg-columns-override">
+                  Columnas personalizadas (24–64, opcional)
+                </label>
+                <NumericInput
+                  id="cfg-columns-override"
+                  kind="uint"
+                  value={columnsOverride}
+                  onValueChange={setColumnsOverride}
+                  placeholder="Automático"
+                />
+              </div>
             </div>
 
             <div className="field">
@@ -842,6 +1083,37 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                 }}>Probar impresora guardada</button>
             </div>
           </form>
+
+          <div
+            className="field"
+            style={{
+              marginTop: 12,
+              paddingTop: 10,
+              borderTop: '1px solid var(--border, #e5e7eb)',
+            }}
+          >
+            <label htmlFor="cfg-hardware-profile-file">
+              Importar perfil de hardware (.json)
+            </label>
+            <input
+              id="cfg-hardware-profile-file"
+              type="file"
+              accept=".json,application/json"
+              onChange={(e) => void handleHardwareProfileSelected(e)}
+              disabled={importingHardware}
+            />
+            {hardwareNotice && (
+              <div
+                role={hardwareNotice.isError ? 'alert' : 'status'}
+                className={
+                  hardwareNotice.isError ? 'notice-error' : 'notice-success'
+                }
+                style={{ marginTop: 6 }}
+              >
+                {hardwareNotice.text}
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="panel">
@@ -857,13 +1129,50 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
               <label htmlFor="cfg-label-printer-name">
                 Nombre de impresora de etiquetas
               </label>
-              <input
-                id="cfg-label-printer-name" list="local-queues"
-                type="text"
-                value={labelPrinterName}
-                onChange={(e) => setLabelPrinterName(e.target.value)}
-                placeholder="Ej. ZEBRA-LP2824"
-              />
+              <select
+                id="cfg-label-printer-name"
+                value={
+                  labelManualMode ? MANUAL_PRINTER_VALUE : labelPrinterName
+                }
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (value === MANUAL_PRINTER_VALUE) {
+                    setLabelManualMode(true);
+                    return;
+                  }
+                  setLabelManualMode(false);
+                  setLabelPrinterName(value);
+                }}
+              >
+                <option value="">Seleccionar impresora...</option>
+                {queues.map((queue) => (
+                  <option key={queue.name} value={queue.name}>
+                    {formatQueueOption(queue)}
+                  </option>
+                ))}
+                {labelPrinterName &&
+                  labelPrinterName !== 'MOCK' &&
+                  !queues.some((q) => q.name === labelPrinterName) && (
+                    <option value={labelPrinterName}>
+                      {labelPrinterName} (guardada / sin conexión)
+                    </option>
+                  )}
+                <option value="MOCK">MOCK (simulada)</option>
+                <option value={MANUAL_PRINTER_VALUE}>
+                  Otro (escribir manualmente)...
+                </option>
+              </select>
+              {labelManualMode && (
+                <input
+                  id="cfg-label-printer-name-manual"
+                  type="text"
+                  aria-label="Nombre manual de impresora de etiquetas"
+                  value={labelPrinterName}
+                  onChange={(e) => setLabelPrinterName(e.target.value)}
+                  placeholder="Ej. ZEBRA-LP2824"
+                  style={{ marginTop: 6 }}
+                />
+              )}
             </div>
 
             <div className="config-fields-grid">
@@ -919,6 +1228,14 @@ export const ConfigView: React.FC<ConfigViewProps> = ({
                   onValueChange={setLabelYOffsetDots}
                 />
               </div>
+            </div>
+            <div
+              style={{
+                fontSize: 'calc(11px * var(--pos-text-scale, 1))',
+                color: 'var(--text-muted)',
+              }}
+            >
+              R2: -X mueve a la izquierda (lejos del borde derecho); +Y mueve hacia abajo (lejos del borde superior). Imprime etiqueta de calibración para verificar el marco.
             </div>
 
             <div className="config-fields-grid">

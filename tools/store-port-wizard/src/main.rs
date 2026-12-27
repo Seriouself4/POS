@@ -1,9 +1,34 @@
 use anyhow::Result;
 use clap::Parser;
-use store_port_wizard::{run_wizard, WizardCli};
+use store_port_wizard::{run_hardware_only, run_wizard, WizardCli};
 
 fn main() -> Result<()> {
     let cli = WizardCli::parse();
+    if cli.hardware_only {
+        let summary = run_hardware_only(cli)?;
+        println!(
+            "Perfil de hardware (sin firma) generado en: {}",
+            summary.profile_path.display()
+        );
+        println!(
+            "Impresora de tickets: {} ({:?}, {} col)",
+            summary.profile.printer_config.printer_name_or_port,
+            summary.profile.printer_config.paper_width,
+            summary.test_config.receipt_config.columns()
+        );
+        if let Some(label) = summary.profile.label_printer.as_ref() {
+            println!(
+                "Impresora EPL2: {} (x={}, y={}, densidad={}, rotación={})",
+                label.label_printer_name,
+                label.x_offset_dots,
+                label.y_offset_dots,
+                label.darkness,
+                label.rotation
+            );
+        }
+        return Ok(());
+    }
+
     let summary = run_wizard(cli)?;
 
     println!(

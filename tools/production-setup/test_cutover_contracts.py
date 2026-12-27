@@ -644,6 +644,50 @@ class CutoverContractTests(unittest.TestCase):
             self.assertNotIn("1-Capturar-Hardware-Tienda.bat", sentinel)
             self.assertNotIn("capture-store-hardware.ps1", sentinel)
 
+    def test_configure_hardware_launcher_and_sentinels(self) -> None:
+        bat_path = PROD_SETUP_DIR / "Configurar-Hardware-POS.bat"
+        ps1_path = PROD_SETUP_DIR / "configure-production-hardware.ps1"
+        self.assertTrue(bat_path.is_file())
+        self.assertTrue(ps1_path.is_file())
+
+        bat_text = bat_path.read_text(encoding="utf-8-sig")
+        self.assertIn("configure-production-hardware.ps1", bat_text)
+        self.assertRegex(
+            bat_text,
+            r'(?i)\bpowershell(?:\.exe)?\s+-NoProfile\s+-ExecutionPolicy\s+Bypass\s+-File\s+"%PS_SCRIPT%"\s+%\*',
+        )
+        bat_raw = bat_path.read_bytes()
+        self.assertIn(b"\r\n", bat_raw)
+        self.assertNotIn(b"\n", bat_raw.replace(b"\r\n", b""))
+
+        ps1_text = ps1_path.read_bytes().decode("utf-8-sig")
+        _, ps1_no_comments = _strip_ps_comments_and_strings(ps1_text)
+        self.assertIn("--hardware-only", ps1_text)
+        self.assertIn("Importar perfil de hardware", ps1_text)
+        self.assertIn('.Trim().Trim(\'"\').Trim()', ps1_text)
+        self.assertNotRegex(ps1_no_comments, r"(?i)\bStop-Process\b")
+        self.assertNotRegex(ps1_no_comments, r"(?i)\bExpand-Archive\b")
+        self.assertNotRegex(ps1_no_comments, r"(?i)\bsqlite3?\b")
+
+        sentinel_set = set(pub.PROD_SENTINELS)
+        self.assertIn("Configurar-Hardware-POS.bat", sentinel_set)
+        self.assertIn("tools/production-setup/configure-production-hardware.ps1", sentinel_set)
+
+    def test_prepare_migration_reconciles_labels_before_export(self) -> None:
+        text = (PROD_SETUP_DIR / "prepare-production-migration.ps1").read_bytes().decode("utf-8-sig")
+        _, no_comments = _strip_ps_comments_and_strings(text)
+        pg_branch_start = no_comments.index("--skip-export")
+        sqlite_only_snippet = no_comments[no_comments.index("--sqlite-only") : pg_branch_start]
+        self.assertIn("reconcile-labels", sqlite_only_snippet)
+        snippet = no_comments[pg_branch_start:]
+        skip_export_pos = snippet.index("--skip-export")
+        reconcile_pos = snippet.index("reconcile-labels")
+        export_pos = snippet.index("export-sqlite")
+        evidence_pos = snippet.index("Get-ImportEvidence")
+        self.assertLess(skip_export_pos, reconcile_pos)
+        self.assertLess(reconcile_pos, export_pos)
+        self.assertLess(export_pos, evidence_pos)
+
     def test_no_legacy_transfer_or_return_manifest_emission(self) -> None:
         forbidden_re = re.compile(
             r"(?i)\b(?:waiting_for_transfer|return[-_]manifest|return_package_ready)\b"

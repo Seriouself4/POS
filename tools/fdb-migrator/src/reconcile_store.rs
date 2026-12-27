@@ -884,7 +884,19 @@ pub async fn export_sqlite_from_pg(
     out_dir: &Path,
     server_url: Option<&str>,
 ) -> Result<PathBuf> {
-    export_checked(pool, store_code, out_dir, server_url, None).await
+    export_sqlite_from_pg_with_credentials(pool, store_code, out_dir, server_url, None).await
+}
+
+/// Atomically export a per-store SQLite snapshot from PostgreSQL, overriding `sync_token`
+/// when `sync_token` is `Some` and non-empty (otherwise preserving any existing token).
+pub async fn export_sqlite_from_pg_with_credentials(
+    pool: &PgPool,
+    store_code: &str,
+    out_dir: &Path,
+    server_url: Option<&str>,
+    sync_token: Option<&str>,
+) -> Result<PathBuf> {
+    export_checked(pool, store_code, out_dir, server_url, None, sync_token).await
 }
 
 /// Publish or resume only the revision locked by a committed branch receipt.
@@ -901,6 +913,7 @@ pub async fn export_reconciled_seed(
         &out_dir.join(report.archive_revision.to_string()),
         server_url,
         Some(report),
+        None,
     )
     .await
 }
@@ -911,6 +924,7 @@ async fn export_checked(
     out_dir: &Path,
     server_url: Option<&str>,
     report: Option<&ReconcileReport>,
+    sync_token: Option<&str>,
 ) -> Result<PathBuf> {
     let mut snapshot = pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
@@ -1664,7 +1678,11 @@ async fn export_checked(
             .map(ToString::to_string)
             .or(preserved_server_url)
             .unwrap_or_default();
-        let effective_sync_token = preserved_sync_token.unwrap_or_default();
+        let effective_sync_token = sync_token
+            .filter(|t| !t.is_empty())
+            .map(ToString::to_string)
+            .or(preserved_sync_token)
+            .unwrap_or_default();
         let app_settings = [
             ("active_store_id", serde_json::to_string(&store_id_str)?),
             (

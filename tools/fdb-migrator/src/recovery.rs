@@ -1,6 +1,7 @@
 //! Initial import evidence. Verification never applies migrations or opens a writable seed.
 use super::*;
 use anyhow::ensure;
+use sqlx::Row;
 use std::io::Write;
 
 pub(super) struct Binding {
@@ -148,14 +149,385 @@ struct Export {
     credential: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProductSnapshotRow {
+    id: String,
+    barcode: String,
+    sku: Option<String>,
+    name: String,
+    department_id: Option<String>,
+    group_id: Option<String>,
+    size: Option<String>,
+    color: Option<String>,
+    cost_cents: i64,
+    price_cents: i64,
+    wholesale_cents: i64,
+    wholesale_min_qty: i32,
+    tracks_inventory: i32,
+    min_stock: i32,
+    price_updated_at: DateTime<Utc>,
+    price_updated_by_store_id: String,
+    is_active: i32,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    origin_type: Option<String>,
+    label_text: Option<String>,
+}
+
+impl ProductSnapshotRow {
+    fn same_immutable_fields(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.sku == other.sku
+            && self.name == other.name
+            && self.department_id == other.department_id
+            && self.group_id == other.group_id
+            && self.size == other.size
+            && self.color == other.color
+            && self.cost_cents == other.cost_cents
+            && self.price_cents == other.price_cents
+            && self.wholesale_cents == other.wholesale_cents
+            && self.wholesale_min_qty == other.wholesale_min_qty
+            && self.tracks_inventory == other.tracks_inventory
+            && self.min_stock == other.min_stock
+            && self.price_updated_at == other.price_updated_at
+            && self.price_updated_by_store_id == other.price_updated_by_store_id
+            && self.is_active == other.is_active
+            && self.created_at == other.created_at
+            && self.origin_type == other.origin_type
+    }
+}
+
+struct PgVerifyData {
+    products: HashMap<String, ProductSnapshotRow>,
+    stores: HashMap<String, (Option<String>, i32, Option<DateTime<Utc>>, DateTime<Utc>, DateTime<Utc>)>,
+    sales_tickets: HashSet<(String, String, String, i64, i64)>,
+}
+
+fn trunc_pg_micros(dt: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_micros(dt.timestamp_micros()).unwrap_or(dt)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum NormVal {
+    Null,
+    Int(i64),
+    Real(u64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+fn table_columns(conn: &Connection, schema: &str, table: &str) -> Result<Vec<String>> {
+    let sql = format!("PRAGMA {schema}.table_info(\"{table}\")");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+    let mut cols = Vec::new();
+    for row in rows {
+        cols.push(row?);
+    }
+    Ok(cols)
+}
+
+fn normalize_sqlite_val(col_name: &str, val: rusqlite::types::Value) -> NormVal {
+    match val {
+        rusqlite::types::Value::Null => NormVal::Null,
+        rusqlite::types::Value::Integer(i) => NormVal::Int(i),
+        rusqlite::types::Value::Real(f) => {
+            NormVal::Real(if f == 0.0 { 0 } else { f.to_bits() })
+        }
+        rusqlite::types::Value::Text(s) => {
+            if col_name.ends_with("_at") {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&s) {
+                    let utc = trunc_pg_micros(dt.with_timezone(&Utc));
+                    return NormVal::Text(
+                        utc.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                    );
+                }
+            }
+            NormVal::Text(s)
+        }
+        rusqlite::types::Value::Blob(b) => NormVal::Blob(b),
+    }
+}
+
+fn read_normalized_rows(
+    conn: &Connection,
+    schema: &str,
+    table: &str,
+    cols: &[String],
+) -> Result<Vec<Vec<NormVal>>> {
+    let col_list = cols
+        .iter()
+        .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT {col_list} FROM \"{schema}\".\"{table}\"");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| {
+        let mut out = Vec::with_capacity(cols.len());
+        for (i, col) in cols.iter().enumerate() {
+            let val: rusqlite::types::Value = r.get(i)?;
+            out.push(normalize_sqlite_val(col, val));
+        }
+        Ok(out)
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn parse_rfc3339_utc(raw: &str) -> Result<DateTime<Utc>> {
+    Ok(DateTime::parse_from_rfc3339(raw)
+        .with_context(|| format!("invalid RFC3339 timestamp '{raw}'"))?
+        .with_timezone(&Utc))
+}
+
+async fn fetch_pg_verify_data(conn: &mut sqlx::PgConnection) -> Result<PgVerifyData> {
+    let prod_rows = sqlx::query(
+        "SELECT id::text, barcode, sku, name, department_id::text, group_id::text, size, color,
+                cost_cents, price_cents, wholesale_cents, wholesale_min_qty, tracks_inventory,
+                min_stock, price_updated_at, price_updated_by_store_id::text, is_active,
+                created_at, updated_at, origin_type, label_text
+         FROM products",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut products = HashMap::with_capacity(prod_rows.len());
+    for r in prod_rows {
+        let row = ProductSnapshotRow {
+            id: r.get("id"),
+            barcode: r.get("barcode"),
+            sku: r.get("sku"),
+            name: r.get("name"),
+            department_id: r.get("department_id"),
+            group_id: r.get("group_id"),
+            size: r.get("size"),
+            color: r.get("color"),
+            cost_cents: r.get("cost_cents"),
+            price_cents: r.get("price_cents"),
+            wholesale_cents: r.get("wholesale_cents"),
+            wholesale_min_qty: r.get("wholesale_min_qty"),
+            tracks_inventory: i32::from(r.get::<bool, _>("tracks_inventory")),
+            min_stock: r.get("min_stock"),
+            price_updated_at: trunc_pg_micros(r.get("price_updated_at")),
+            price_updated_by_store_id: r.get("price_updated_by_store_id"),
+            is_active: i32::from(r.get::<bool, _>("is_active")),
+            created_at: trunc_pg_micros(r.get("created_at")),
+            updated_at: trunc_pg_micros(r.get("updated_at")),
+            origin_type: r.get("origin_type"),
+            label_text: r.get("label_text"),
+        };
+        products.insert(row.id.clone(), row);
+    }
+
+    let store_rows = sqlx::query(
+        "SELECT id::text, public_key_hex, is_active, last_sync_at, created_at, updated_at FROM stores",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut stores = HashMap::with_capacity(store_rows.len());
+    for r in store_rows {
+        stores.insert(
+            r.get::<String, _>("id"),
+            (
+                r.get("public_key_hex"),
+                i32::from(r.get::<bool, _>("is_active")),
+                r.get::<Option<DateTime<Utc>>, _>("last_sync_at")
+                    .map(trunc_pg_micros),
+                trunc_pg_micros(r.get("created_at")),
+                trunc_pg_micros(r.get("updated_at")),
+            ),
+        );
+    }
+
+    let ticket_rows = sqlx::query(
+        "SELECT id::text, store_id::text, ticket_number, subtotal_cents, total_cents FROM sales_tickets",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut sales_tickets = HashSet::with_capacity(ticket_rows.len());
+    for r in ticket_rows {
+        sales_tickets.insert((
+            r.get("id"),
+            r.get("store_id"),
+            r.get("ticket_number"),
+            r.get("subtotal_cents"),
+            r.get("total_cents"),
+        ));
+    }
+
+    Ok(PgVerifyData {
+        products,
+        stores,
+        sales_tickets,
+    })
+}
+
+fn read_sqlite_products(conn: &Connection, schema: &str) -> Result<HashMap<String, ProductSnapshotRow>> {
+    let sql = format!(
+        "SELECT id, barcode, sku, name, department_id, group_id, size, color,
+                cost_cents, price_cents, wholesale_cents, wholesale_min_qty, tracks_inventory,
+                min_stock, price_updated_at, price_updated_by_store_id, is_active,
+                created_at, updated_at, origin_type, label_text
+         FROM {schema}.products"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, i64>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, i32>(11)?,
+            r.get::<_, i32>(12)?,
+            r.get::<_, i32>(13)?,
+            r.get::<_, String>(14)?,
+            r.get::<_, String>(15)?,
+            r.get::<_, i32>(16)?,
+            r.get::<_, String>(17)?,
+            r.get::<_, String>(18)?,
+            r.get::<_, Option<String>>(19)?,
+            r.get::<_, Option<String>>(20)?,
+        ))
+    })?;
+    let mut out = HashMap::new();
+    for item in rows {
+        let (
+            id,
+            barcode,
+            sku,
+            name,
+            department_id,
+            group_id,
+            size,
+            color,
+            cost_cents,
+            price_cents,
+            wholesale_cents,
+            wholesale_min_qty,
+            tracks_inventory,
+            min_stock,
+            price_updated_at,
+            price_updated_by_store_id,
+            is_active,
+            created_at,
+            updated_at,
+            origin_type,
+            label_text,
+        ) = item?;
+        out.insert(
+            id.clone(),
+            ProductSnapshotRow {
+                id,
+                barcode,
+                sku,
+                name,
+                department_id,
+                group_id,
+                size,
+                color,
+                cost_cents,
+                price_cents,
+                wholesale_cents,
+                wholesale_min_qty,
+                tracks_inventory,
+                min_stock,
+                price_updated_at: trunc_pg_micros(parse_rfc3339_utc(&price_updated_at)?),
+                price_updated_by_store_id,
+                is_active,
+                created_at: trunc_pg_micros(parse_rfc3339_utc(&created_at)?),
+                updated_at: trunc_pg_micros(parse_rfc3339_utc(&updated_at)?),
+                origin_type,
+                label_text,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn verify_products_pg(
+    conn: &Connection,
+    pg: &PgVerifyData,
+) -> Result<()> {
+    let plan_products = read_sqlite_products(conn, "main")?;
+    let seed_products = read_sqlite_products(conn, "seed")?;
+    ensure!(
+        seed_products.len() == pg.products.len(),
+        "unexpected or missing rows in products (seed={} pg={})",
+        seed_products.len(),
+        pg.products.len()
+    );
+    ensure!(
+        seed_products.len() == plan_products.len(),
+        "unexpected or missing rows in products (seed={} plan={})",
+        seed_products.len(),
+        plan_products.len()
+    );
+    for (id, seed_row) in &seed_products {
+        let pg_row = pg
+            .products
+            .get(id)
+            .with_context(|| format!("unexpected product {id} not in PostgreSQL"))?;
+        ensure!(
+            seed_row == pg_row,
+            "product {id} in seed differs from PostgreSQL"
+        );
+        let plan_row = plan_products
+            .get(id)
+            .with_context(|| format!("unexpected product {id} not in plan snapshot"))?;
+        ensure!(
+            seed_row.same_immutable_fields(plan_row),
+            "product {id} has unauthorized non-label change vs plan snapshot"
+        );
+        let barcode_changed = seed_row.barcode != plan_row.barcode;
+        let label_changed = seed_row.label_text != plan_row.label_text;
+        if barcode_changed {
+            ensure!(
+                pos_core::epl::barcode::is_valid_upce(&seed_row.barcode)
+                    && pos_core::epl::barcode::normalize_barcode_key(&seed_row.barcode)
+                        == pos_core::epl::barcode::normalize_barcode_key(&plan_row.barcode),
+                "product {id} barcode diff '{}' -> '{}' is not a valid UPC-E restoration",
+                plan_row.barcode,
+                seed_row.barcode
+            );
+        }
+        if label_changed {
+            ensure!(
+                seed_row
+                    .label_text
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+                "product {id} label_text diff is empty"
+            );
+        }
+        if !barcode_changed && !label_changed {
+            ensure!(
+                seed_row.updated_at == plan_row.updated_at,
+                "product {id} updated_at changed without barcode or label_text update"
+            );
+        }
+    }
+    Ok(())
+}
+
 // Use the same exporter in memory so archive selection, settings and row values
-// are checked against the reviewed plan even for pre-receipt installations.
+// are checked against the reviewed plan and PostgreSQL even for pre-receipt installations.
 fn seed_token(
     path: &Path,
     store: &StoreRow,
     bundle: &MigrationBundle,
     at: DateTime<Utc>,
     url: &str,
+    pg: Option<&PgVerifyData>,
 ) -> Result<String> {
     let mut conn = Connection::open_in_memory()?;
     let path = path.canonicalize()?;
@@ -208,6 +580,176 @@ fn seed_token(
         "sync_outbox",
         "cashiers",
     ] {
+        if let Some(pg_data) = pg {
+            match table {
+                "products" => {
+                    verify_products_pg(&conn, pg_data)?;
+                    continue;
+                }
+                "app_settings" => {
+                    let mismatch: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT store_id, key, value_json FROM main.app_settings EXCEPT SELECT store_id, key, value_json FROM seed.app_settings)
+                         OR EXISTS(SELECT store_id, key, value_json FROM seed.app_settings EXCEPT SELECT store_id, key, value_json FROM main.app_settings)",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    ensure!(!mismatch, "unexpected or missing rows in app_settings");
+                    continue;
+                }
+                "sync_state" => {
+                    let key_mismatch: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT key FROM main.sync_state EXCEPT SELECT key FROM seed.sync_state)
+                         OR EXISTS(SELECT key FROM seed.sync_state EXCEPT SELECT key FROM main.sync_state)",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    ensure!(!key_mismatch, "unexpected or missing keys in sync_state");
+                    let mut stmt = conn.prepare("SELECT key, value FROM seed.sync_state")?;
+                    let kv_rows = stmt.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    for kv in kv_rows {
+                        let (k, v) = kv?;
+                        let parsed: i64 = v
+                            .parse()
+                            .with_context(|| format!("invalid sync_state integer for {k}: {v}"))?;
+                        if k.starts_with("archive_rev:") {
+                            ensure!(parsed >= 1, "invalid archive_rev for {k}: {parsed}");
+                        } else {
+                            ensure!(parsed >= 0, "invalid sync_state for {k}: {parsed}");
+                        }
+                    }
+                    continue;
+                }
+                "stores" => {
+                    let mismatch: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT id, code, name, role, is_active FROM main.stores EXCEPT SELECT id, code, name, role, is_active FROM seed.stores)
+                         OR EXISTS(SELECT id, code, name, role, is_active FROM seed.stores EXCEPT SELECT id, code, name, role, is_active FROM main.stores)",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    ensure!(!mismatch, "unexpected or missing rows in stores");
+                    let mut stmt = conn.prepare(
+                        "SELECT id, public_key_hex, is_active, last_sync_at, created_at, updated_at FROM seed.stores",
+                    )?;
+                    let rows = stmt.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, i32>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        let (id, pubkey, is_active, last_sync, created, updated) = row?;
+                        let created_dt = trunc_pg_micros(parse_rfc3339_utc(&created)?);
+                        let updated_dt = trunc_pg_micros(parse_rfc3339_utc(&updated)?);
+                        let last_sync_dt = last_sync
+                            .as_deref()
+                            .map(parse_rfc3339_utc)
+                            .transpose()?
+                            .map(trunc_pg_micros);
+                        let at_micros = trunc_pg_micros(at);
+                        if let Some((pg_pk, pg_active, pg_last, pg_created, pg_updated)) =
+                            pg_data.stores.get(&id)
+                        {
+                            let matches_pg = &pubkey == pg_pk
+                                && is_active == *pg_active
+                                && &last_sync_dt == pg_last
+                                && created_dt == *pg_created
+                                && updated_dt == *pg_updated;
+                            let matches_plan = pubkey.is_none()
+                                && is_active == 1
+                                && last_sync_dt == Some(at_micros)
+                                && created_dt == at_micros
+                                && updated_dt == at_micros;
+                            ensure!(
+                                matches_pg || matches_plan,
+                                "unexpected store metadata for {id}"
+                            );
+                        } else {
+                            anyhow::bail!("unexpected store {id} not in PostgreSQL");
+                        }
+                    }
+                    continue;
+                }
+                "sales_tickets" => {
+                    let cols = table_columns(&conn, "main", table)?;
+                    let main_rows = read_normalized_rows(&conn, "main", table, &cols)?;
+                    let seed_rows = read_normalized_rows(&conn, "seed", table, &cols)?;
+                    let mut main_counts: HashMap<Vec<NormVal>, usize> = HashMap::new();
+                    for row in main_rows {
+                        *main_counts.entry(row).or_insert(0) += 1;
+                    }
+                    let mut seed_counts: HashMap<Vec<NormVal>, usize> = HashMap::new();
+                    for row in seed_rows {
+                        *seed_counts.entry(row).or_insert(0) += 1;
+                    }
+                    for (row, &count) in &main_counts {
+                        let seed_count = seed_counts.get(row).copied().unwrap_or(0);
+                        ensure!(
+                            seed_count >= count,
+                            "unexpected or missing rows in sales_tickets"
+                        );
+                    }
+                    let col_idx = |name: &str| -> Result<usize> {
+                        cols.iter()
+                            .position(|c| c == name)
+                            .with_context(|| format!("missing column {name} in sales_tickets"))
+                    };
+                    let i_id = col_idx("id")?;
+                    let i_store_id = col_idx("store_id")?;
+                    let i_ticket_number = col_idx("ticket_number")?;
+                    let i_subtotal = col_idx("subtotal_cents")?;
+                    let i_total = col_idx("total_cents")?;
+                    let as_text = |v: &NormVal, col: &str| -> Result<String> {
+                        match v {
+                            NormVal::Text(s) => Ok(s.clone()),
+                            other => anyhow::bail!(
+                                "unexpected non-text value for sales_tickets.{col}: {other:?}"
+                            ),
+                        }
+                    };
+                    let as_int = |v: &NormVal, col: &str| -> Result<i64> {
+                        match v {
+                            NormVal::Int(i) => Ok(*i),
+                            other => anyhow::bail!(
+                                "unexpected non-int value for sales_tickets.{col}: {other:?}"
+                            ),
+                        }
+                    };
+                    for (row, &seed_count) in &seed_counts {
+                        let main_count = main_counts.get(row).copied().unwrap_or(0);
+                        if seed_count > main_count {
+                            let key = (
+                                as_text(&row[i_id], "id")?,
+                                as_text(&row[i_store_id], "store_id")?,
+                                as_text(&row[i_ticket_number], "ticket_number")?,
+                                as_int(&row[i_subtotal], "subtotal_cents")?,
+                                as_int(&row[i_total], "total_cents")?,
+                            );
+                            ensure!(
+                                pg_data.sales_tickets.contains(&key),
+                                "unexpected sales_ticket {} in seed",
+                                key.0
+                            );
+                        }
+                    }
+                    continue;
+                }
+                _ => {
+                    let cols = table_columns(&conn, "main", table)?;
+                    ensure!(
+                        read_normalized_rows(&conn, "main", table, &cols)?
+                            == read_normalized_rows(&conn, "seed", table, &cols)?,
+                        "unexpected or missing rows in {table}"
+                    );
+                    continue;
+                }
+            }
+        }
         let mismatch:bool = conn.query_row(&format!("SELECT EXISTS(SELECT * FROM main.{table} EXCEPT SELECT * FROM seed.{table}) OR EXISTS(SELECT * FROM seed.{table} EXCEPT SELECT * FROM main.{table})"),[],|r|r.get(0))?;
         ensure!(!mismatch, "unexpected or missing rows in {table}");
     }
@@ -410,7 +952,11 @@ pub(super) async fn bind_master(
     let db = dir.join(format!("pos-{}.db", master.code));
     check_paths(dir, master)?;
     let digest = sha256_file(&db)?;
-    let token = seed_token(&db, master, bundle, at, url).context("seed conflict: master")?;
+    let mut conn = pool.acquire().await?;
+    let pg_data = fetch_pg_verify_data(&mut conn).await?;
+    drop(conn);
+    let token = seed_token(&db, master, bundle, at, url, Some(&pg_data))
+        .context("seed conflict: master")?;
     ensure!(
         token == tokens[&master.id] && sha256_file(&db)? == digest,
         "seed conflict: master changed"
@@ -422,6 +968,73 @@ pub(super) async fn bind_master(
         "seed conflict: master already bound or activated"
     );
     Ok(())
+}
+
+/// Export all per-store SQLite seeds from PostgreSQL using existing sidecar credentials when present,
+/// then bind the master seed digest in `legacy_cutover`.
+pub async fn export_all_from_pg(
+    plan: &Path,
+    pg: &str,
+    dir: &Path,
+    server_url_override: Option<&str>,
+    cleanup: bool,
+    approval: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
+    let (snapshot, bundle) = load_snapshot_and_bundle(plan, cleanup, approval)?;
+    let pool = PgPoolOptions::new().max_connections(4).connect(pg).await?;
+    let mut tokens = HashMap::new();
+    let mut exported = Vec::with_capacity(bundle.stores.len());
+    let mut master_url = server_url_override.unwrap_or("").to_string();
+    for store in &bundle.stores {
+        let cred = credential_path(dir, store);
+        let mut sidecar_token: Option<String> = None;
+        let mut sidecar_url: Option<String> = None;
+        if cred.try_exists()? {
+            let c: StoreCredentialsSidecar = serde_json::from_slice(&fs::read(&cred)?)
+                .context("credential conflict: invalid sidecar")?;
+            ensure!(
+                c.store_id == store.id && c.store_code == store.code,
+                "credential conflict: identity for {}",
+                store.code
+            );
+            sidecar_token = Some(c.bearer_token);
+            sidecar_url = Some(c.master_api_url);
+        }
+        let effective_url = server_url_override
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(sidecar_url)
+            .unwrap_or_default();
+        if store.role == "master" && !effective_url.is_empty() {
+            master_url = effective_url.clone();
+        }
+        let path = crate::reconcile_store::export_sqlite_from_pg_with_credentials(
+            &pool,
+            &store.code,
+            dir,
+            (!effective_url.is_empty()).then_some(effective_url.as_str()),
+            sidecar_token.as_deref(),
+        )
+        .await?;
+        if let Some(tok) = sidecar_token {
+            tokens.insert(store.id, tok);
+        }
+        exported.push(path);
+    }
+    if let Some(master) = bundle.stores.iter().find(|s| s.role == "master") {
+        if tokens.contains_key(&master.id) {
+            bind_master(
+                &pool,
+                &bundle,
+                dir,
+                snapshot.generated_at,
+                &master_url,
+                &tokens,
+            )
+            .await?;
+        }
+    }
+    Ok(exported)
 }
 
 pub async fn inspect_import(
@@ -479,6 +1092,7 @@ pub async fn inspect_import(
     } else {
         None
     };
+    let pg_data = fetch_pg_verify_data(&mut tx).await?;
     let mut stores = vec![];
     let mut tokens = HashMap::new();
     for store in &bundle.stores {
@@ -512,7 +1126,7 @@ pub async fn inspect_import(
             token = Some(c.bearer_token);
         }
         if seed {
-            let bearer = seed_token(&db, store, &bundle, snapshot.generated_at, url)
+            let bearer = seed_token(&db, store, &bundle, snapshot.generated_at, url, Some(&pg_data))
                 .with_context(|| format!("seed conflict: {}", store.code))?;
             ensure!(
                 token.as_ref().is_none_or(|t| t == &bearer),
@@ -561,8 +1175,14 @@ pub async fn inspect_import(
                 export.credential = true;
             }
             if !export.seed {
-                let db = dir.join(format!("pos-{}.db", store.code));
-                publish_seed(&db, store, &bundle, snapshot.generated_at, url, token)?;
+                crate::reconcile_store::export_sqlite_from_pg_with_credentials(
+                    &pool,
+                    &store.code,
+                    dir,
+                    Some(url),
+                    Some(token.as_str()),
+                )
+                .await?;
                 export.seed = true;
             }
         }

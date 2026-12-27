@@ -58,6 +58,15 @@ export interface PrintLabelResultDto {
   formattedPrice: string;
 }
 
+export interface LocalPrinterInfoDto {
+  name: string;
+  portName: string;
+  driverName: string;
+  isDefault: boolean;
+  suggestedRole: string;
+  suggestedPaperWidth: string | null;
+}
+
 export interface StoreStatusDto {
   storeId: string;
   storeName: string;
@@ -67,6 +76,9 @@ export interface StoreStatusDto {
   lastSyncAt: string | null;
   lastSyncError: string | null;
   printerName: string | null;
+  serialPort?: string | null;
+  paperWidth?: string;
+  columnsOverride?: number | null;
   cashDrawerEnabled: boolean;
   hasSyncToken: boolean;
   labelPrinter: LabelPrinterConfigDto;

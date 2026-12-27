@@ -1145,70 +1145,85 @@ $effectiveServerUrl = "http://"+$address+":8080"
             Set-Acl -LiteralPath $sqliteDir -AclObject $acl
         }
     }
-    if ($currentState.store_code -and $currentState.store_code -ne "master") {
-        throw "Este registro pertenece a otra tienda."
-    }
-    $currentState.store_code = "master"
-    $currentState.store_role = "master"
-    $currentState.store_name = (Get-StoreInfo -StoreCode "master").name
-    if ($SqliteOnly) {
-        $currentState.stage = "sqlite_only"
-    } else {
-        $currentState.apply_state = "started"
-    }
-    $currentState.apply_started_at = Get-CutoverUtcNowIso
-    $currentState.approval_manifest_sha256 = $approvalSha
-    if (-not $SqliteOnly) { $currentState.stage = "apply_started" }
-    if (-not [string]::IsNullOrWhiteSpace($effectiveServerUrl)) {
-        $currentState.master_url = $effectiveServerUrl
-    }
-    Write-CutoverState -WorkDir $WorkDir -State $currentState -SecretValues $secretValues | Out-Null
-    Write-RedactedLog -WorkDir $WorkDir -Message "apply_state=started para plan '$planDir'." -SecretValues $secretValues | Out-Null
-
-    if ($SqliteOnly) {
-        Write-Host "Ejecutando fdb-migrator apply --sqlite-only --catalog-cleanup..." -ForegroundColor Cyan
-        & $migratorExe apply `
-            --catalog-cleanup `
-            --sqlite-only `
-            --plan "$planDir" `
-            --approval-manifest "$resolvedApprovalPath" `
-            --server-url "$effectiveServerUrl" `
-            --export-sqlite-dir "$sqliteDir"
-        if ($LASTEXITCODE -ne 0) {
-            throw "fdb-migrator apply --sqlite-only falló con código de salida $LASTEXITCODE"
-        }
-    } else {
-        Write-Host "Ejecutando fdb-migrator apply hacia PostgreSQL (URL por stdin) y SQLite..." -ForegroundColor Cyan
-        $savedOutputEncoding = $OutputEncoding
-        try {
-            $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-            $pgUrlPlain | & $migratorExe apply `
-                --catalog-cleanup `
-                --plan "$planDir" `
-                --approval-manifest "$resolvedApprovalPath" `
-                --postgres-url-stdin `
-                --server-url "$effectiveServerUrl" `
-                --export-sqlite-dir "$sqliteDir"
-        } finally {
-            $OutputEncoding = $savedOutputEncoding
-        }
-        if ($LASTEXITCODE -ne 0) {
-            throw "fdb-migrator apply falló con código de salida $LASTEXITCODE"
-        }
-    }
-
-    if (-not $SqliteOnly) {
-        $proof = Get-ImportEvidence -WorkDir $WorkDir -State $currentState -Migrator $migratorExe
-        Save-ImportCheckpoint -WorkDir $WorkDir -State $currentState -Evidence $proof
-    }
-
     $snapshotZip = Join-Path $reconcileDir "codigos-snapshot.zip"
     $codigosSource = Resolve-CodigosZip -ExplicitPath $CodigosPath -SnapshotZipPath $snapshotZip -InitialDirectory $WorkDir -NoPrompt:$NonInteractive
-    if ($codigosSource) {
-        try {
-            Write-Host ""
-            Write-Host "Reconciliando carpeta de códigos (original intacta): $($codigosSource.SourcePath)" -ForegroundColor Cyan
-            if (-not $SqliteOnly) {
+    $labelsReconciled = $false
+
+    try {
+        if ($currentState.store_code -and $currentState.store_code -ne "master") {
+            throw "Este registro pertenece a otra tienda."
+        }
+        $currentState.store_code = "master"
+        $currentState.store_role = "master"
+        $currentState.store_name = (Get-StoreInfo -StoreCode "master").name
+        if ($SqliteOnly) {
+            $currentState.stage = "sqlite_only"
+        } else {
+            $currentState.apply_state = "started"
+        }
+        $currentState.apply_started_at = Get-CutoverUtcNowIso
+        $currentState.approval_manifest_sha256 = $approvalSha
+        if (-not $SqliteOnly) { $currentState.stage = "apply_started" }
+        if (-not [string]::IsNullOrWhiteSpace($effectiveServerUrl)) {
+            $currentState.master_url = $effectiveServerUrl
+        }
+        Write-CutoverState -WorkDir $WorkDir -State $currentState -SecretValues $secretValues | Out-Null
+        Write-RedactedLog -WorkDir $WorkDir -Message "apply_state=started para plan '$planDir'." -SecretValues $secretValues | Out-Null
+
+        if ($SqliteOnly) {
+            Write-Host "Ejecutando fdb-migrator apply --sqlite-only --catalog-cleanup..." -ForegroundColor Cyan
+            & $migratorExe apply `
+                --catalog-cleanup `
+                --sqlite-only `
+                --plan "$planDir" `
+                --approval-manifest "$resolvedApprovalPath" `
+                --server-url "$effectiveServerUrl" `
+                --export-sqlite-dir "$sqliteDir"
+            if ($LASTEXITCODE -ne 0) {
+                throw "fdb-migrator apply --sqlite-only falló con código de salida $LASTEXITCODE"
+            }
+
+            if ($codigosSource) {
+                Write-Host ""
+                Write-Host "Reconciliando carpeta de códigos (original intacta): $($codigosSource.SourcePath)" -ForegroundColor Cyan
+                $exportedDbs = @(Get-ChildItem -LiteralPath $sqliteDir -Filter "pos-*.db" -File | Sort-Object Name)
+                if ($exportedDbs.Count -eq 0) {
+                    throw "No se encontraron bases SQLite exportadas (pos-*.db) en '$sqliteDir' para reconciliar etiquetas."
+                }
+                foreach ($dbFile in $exportedDbs) {
+                    Write-Host "Reconciliando etiquetas en SQLite: $($dbFile.FullName)" -ForegroundColor Cyan
+                    & $migratorExe reconcile-labels `
+                        --zip "$($codigosSource.ZipPath)" `
+                        --sqlite "$($dbFile.FullName)" `
+                        --out-dir "$reconcileDir" `
+                        --apply
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "fdb-migrator reconcile-labels (SQLite '$($dbFile.Name)') falló con código de salida $LASTEXITCODE"
+                    }
+                }
+            }
+        } else {
+            Write-Host "Ejecutando fdb-migrator apply --skip-export hacia PostgreSQL (URL por stdin)..." -ForegroundColor Cyan
+            $savedOutputEncoding = $OutputEncoding
+            try {
+                $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+                $pgUrlPlain | & $migratorExe apply `
+                    --skip-export `
+                    --catalog-cleanup `
+                    --plan "$planDir" `
+                    --approval-manifest "$resolvedApprovalPath" `
+                    --postgres-url-stdin `
+                    --server-url "$effectiveServerUrl"
+            } finally {
+                $OutputEncoding = $savedOutputEncoding
+            }
+            if ($LASTEXITCODE -ne 0) {
+                throw "fdb-migrator apply --skip-export falló con código de salida $LASTEXITCODE"
+            }
+
+            if ($codigosSource) {
+                Write-Host ""
+                Write-Host "Reconciliando carpeta de códigos (original intacta): $($codigosSource.SourcePath)" -ForegroundColor Cyan
                 $savedOutputEncoding = $OutputEncoding
                 try {
                     $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
@@ -1223,21 +1238,39 @@ $effectiveServerUrl = "http://"+$address+":8080"
                 if ($LASTEXITCODE -ne 0) {
                     throw "fdb-migrator reconcile-labels (PostgreSQL) falló con código de salida $LASTEXITCODE"
                 }
+                $labelsReconciled = $true
+            }
 
-                # Conservar intactas las semillas originales verificadas.
+            Write-Host "Exportando semillas SQLite desde PostgreSQL reconciliado..." -ForegroundColor Cyan
+            $savedOutputEncoding = $OutputEncoding
+            try {
+                $OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+                $pgUrlPlain | & $migratorExe export-sqlite `
+                    --plan "$planDir" `
+                    --postgres-url-stdin `
+                    --export-sqlite-dir "$sqliteDir" `
+                    --server-url "$effectiveServerUrl" `
+                    --catalog-cleanup `
+                    --approval-manifest "$resolvedApprovalPath"
+            } finally {
+                $OutputEncoding = $savedOutputEncoding
+            }
+            if ($LASTEXITCODE -ne 0) {
+                throw "fdb-migrator export-sqlite falló con código de salida $LASTEXITCODE"
+            }
+
+            $proof = Get-ImportEvidence -WorkDir $WorkDir -State $currentState -Migrator $migratorExe
+            if ($labelsReconciled) {
                 $currentState.journal.labels = "verified"
-                Write-CutoverState -WorkDir $WorkDir -State $currentState | Out-Null
             }
-        } finally {
-            if ($codigosSource.IsTemp -and (Test-Path -LiteralPath $codigosSource.ZipPath)) {
-                Remove-Item -LiteralPath $codigosSource.ZipPath -Force -ErrorAction SilentlyContinue
-            }
+            Save-ImportCheckpoint -WorkDir $WorkDir -State $currentState -Evidence $proof
+            Write-Host "Blanco verificado. Gómez Palacio y Carranza pendientes de corte final." -ForegroundColor Green
+        }
+    } finally {
+        if ($codigosSource -and $codigosSource.IsTemp -and (Test-Path -LiteralPath $codigosSource.ZipPath)) {
+            Remove-Item -LiteralPath $codigosSource.ZipPath -Force -ErrorAction SilentlyContinue
         }
     }
-
-if (-not $SqliteOnly) {
-    Write-Host "Blanco verificado. Gómez Palacio y Carranza pendientes de corte final." -ForegroundColor Green
-}
 } finally {
     $pgUrlPlain = $null
     Clear-PgEnvVars

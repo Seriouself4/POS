@@ -1,6 +1,6 @@
 use chrono::Utc;
-use pos_core::escpos::{EscPosEncoding, PaperWidth};
-use pos_core::profile::SignedStoreProfile;
+use pos_core::escpos::{encode_spanish_text, EscPosEncoding, PaperWidth};
+use pos_core::profile::{PrinterProfileConfig, ScannerProfileConfig, SignedStoreProfile};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use uuid::Uuid;
@@ -10,8 +10,33 @@ use crate::db::{
     load_printer_config, save_label_printer_config, set_setting, AppState, LabelPrinterConfigDto,
     StoreStatusDto, SyncResultDto,
 };
-use crate::hardware::dispatch_label_bytes;
+use crate::hardware::win_spool::{enumerate_local_printers, LocalPrinterInfoDto};
+use crate::hardware::{dispatch_label_bytes, PrinterConfig};
 use crate::sync_worker;
+
+const FORBIDDEN_UNSIGNED_HARDWARE_KEYS: &[&str] = &[
+    "store_id",
+    "store_code",
+    "store_name",
+    "store_role",
+    "master_api_url",
+    "server_url",
+    "sync_token",
+    "bearer_token",
+    "setup_phase",
+    "signature",
+];
+
+#[derive(Debug, Deserialize)]
+pub struct HardwareProfile {
+    #[serde(default)]
+    pub profile_version: Option<u32>,
+    pub printer_config: PrinterProfileConfig,
+    #[serde(default)]
+    pub scanner_config: Option<ScannerProfileConfig>,
+    #[serde(default)]
+    pub label_printer: Option<LabelPrinterConfigDto>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct StoreCredentialsSidecar {
@@ -115,6 +140,12 @@ pub fn get_store_status_headless(state: &AppState) -> Result<StoreStatusDto, Str
         last_sync_at,
         last_sync_error,
         printer_name: printer.printer_name,
+        serial_port: printer.serial_port,
+        paper_width: match printer.receipt.paper_width {
+            PaperWidth::Mm58 => "mm58".to_string(),
+            PaperWidth::Mm80 => "mm80".to_string(),
+        },
+        columns_override: printer.receipt.columns_override,
         cash_drawer_enabled: printer.cash_drawer_enabled,
         has_sync_token,
         label_printer: LabelPrinterConfigDto {
@@ -230,69 +261,119 @@ pub(super) fn apply_profile(
             set_setting(&conn, "server_url", profile.master_api_url.trim())?;
         }
     }
-    {
-        if let Some(queue) = profile.printer_config.label_printer_name.as_deref() {
-            if !queue.trim().is_empty() {
-                set_setting(&conn, "label_printer_name", queue.trim())?;
+    apply_printer_profile(conn, &profile.printer_config, None)?;
+    Ok(())
+}
+
+fn apply_printer_profile(
+    conn: &Connection,
+    printer_config: &PrinterProfileConfig,
+    label_printer: Option<&LabelPrinterConfigDto>,
+) -> Result<(), String> {
+    if let Some(lp) = label_printer {
+        let mut dto = lp.clone();
+        if dto.label_printer_name.trim().is_empty() {
+            if let Some(queue) = printer_config
+                .label_printer_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                dto.label_printer_name = queue.trim().to_string();
             }
         }
-        let raw_printer = profile.printer_config.printer_name_or_port.trim();
-        let is_com_port = raw_printer
-            .get(..3)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("COM"))
-            && !raw_printer[3..].is_empty()
-            && raw_printer[3..].bytes().all(|b| b.is_ascii_digit());
-        let (printer_name, printer_serial_port) = if is_com_port {
-            (raw_printer, raw_printer)
-        } else if raw_printer.is_empty() {
-            ("MOCK", "")
-        } else {
-            (raw_printer, "")
-        };
-
-        let dk = &profile.printer_config.drawer_kick;
-        let cash_drawer_enabled = !raw_printer.is_empty()
-            && match dk.custom_hex.as_deref() {
-                Some(hex) => !hex.trim().is_empty(),
-                None => dk.t1_pulse > 0 || dk.t2_pulse > 0,
-            };
-
-        let columns_override_str = match profile.printer_config.columns_override {
-            Some(columns) if (16..=64).contains(&columns) => columns.to_string(),
-            Some(columns) => {
-                return Err(format!(
-                    "El ancho de columnas ({columns}) debe estar entre 16 y 64."
-                ));
-            }
-            None => String::new(),
-        };
-
-        set_setting(&conn, "printer_name", printer_name)?;
-        set_setting(&conn, "printer_serial_port", printer_serial_port)?;
-        set_setting(
-            &conn,
-            "printer_paper_width",
-            match profile.printer_config.paper_width {
-                PaperWidth::Mm58 => "mm58",
-                PaperWidth::Mm80 => "mm80",
-            },
-        )?;
-        set_setting(&conn, "printer_columns_override", &columns_override_str)?;
-        set_setting(
-            &conn,
-            "printer_encoding",
-            match profile.printer_config.encoding {
-                EscPosEncoding::Cp850 => "cp850",
-                EscPosEncoding::Cp1252 => "cp1252",
-            },
-        )?;
-        set_setting(
-            &conn,
-            "cash_drawer_enabled",
-            if cash_drawer_enabled { "true" } else { "false" },
-        )?;
+        save_label_printer_config(conn, &dto)?;
+    } else if let Some(queue) = printer_config.label_printer_name.as_deref() {
+        if !queue.trim().is_empty() {
+            set_setting(conn, "label_printer_name", queue.trim())?;
+        }
     }
+    let raw_printer = printer_config.printer_name_or_port.trim();
+    let is_com_port = raw_printer
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("COM"))
+        && !raw_printer[3..].is_empty()
+        && raw_printer[3..].bytes().all(|b| b.is_ascii_digit());
+    let (printer_name, printer_serial_port) = if is_com_port {
+        (raw_printer, raw_printer)
+    } else if raw_printer.is_empty() {
+        ("MOCK", "")
+    } else {
+        (raw_printer, "")
+    };
+
+    let dk = &printer_config.drawer_kick;
+    let cash_drawer_enabled = !raw_printer.is_empty()
+        && match dk.custom_hex.as_deref() {
+            Some(hex) => !hex.trim().is_empty(),
+            None => dk.t1_pulse > 0 || dk.t2_pulse > 0,
+        };
+
+    let columns_override_str = match printer_config.columns_override {
+        Some(columns) if (16..=64).contains(&columns) => columns.to_string(),
+        Some(columns) => {
+            return Err(format!(
+                "El ancho de columnas ({columns}) debe estar entre 16 y 64."
+            ));
+        }
+        None => String::new(),
+    };
+
+    set_setting(conn, "printer_name", printer_name)?;
+    set_setting(conn, "printer_serial_port", printer_serial_port)?;
+    set_setting(
+        conn,
+        "printer_paper_width",
+        match printer_config.paper_width {
+            PaperWidth::Mm58 => "mm58",
+            PaperWidth::Mm80 => "mm80",
+        },
+    )?;
+    set_setting(conn, "printer_columns_override", &columns_override_str)?;
+    set_setting(
+        conn,
+        "printer_encoding",
+        match printer_config.encoding {
+            EscPosEncoding::Cp850 => "cp850",
+            EscPosEncoding::Cp1252 => "cp1252",
+        },
+    )?;
+    set_setting(
+        conn,
+        "cash_drawer_enabled",
+        if cash_drawer_enabled { "true" } else { "false" },
+    )?;
     Ok(())
+}
+
+pub fn import_hardware_profile_headless(
+    state: &AppState,
+    profile_json: String,
+) -> Result<StoreStatusDto, String> {
+    let raw: serde_json::Value =
+        serde_json::from_str(&profile_json).map_err(|e| format!("JSON de hardware inválido: {e}"))?;
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "El perfil de hardware debe ser un objeto JSON.".to_string())?;
+
+    if obj.contains_key("payload") || obj.contains_key("signature_hex") {
+        let signed = verify_profile(&profile_json, None)?;
+        let conn = state.conn()?;
+        apply_profile(&conn, &signed, true)?;
+    } else {
+        if let Some(bad_key) = FORBIDDEN_UNSIGNED_HARDWARE_KEYS
+            .iter()
+            .find(|k| obj.contains_key(**k))
+        {
+            return Err(format!(
+                "El perfil de hardware sin firma no puede incluir el campo '{bad_key}'."
+            ));
+        }
+        let hw: HardwareProfile = serde_json::from_value(raw)
+            .map_err(|e| format!("Perfil de hardware inválido: {e}"))?;
+        let conn = state.conn()?;
+        apply_printer_profile(&conn, &hw.printer_config, hw.label_printer.as_ref())?;
+    }
+    get_store_status_headless(state)
 }
 
 pub fn update_printer_config_headless(
@@ -300,7 +381,26 @@ pub fn update_printer_config_headless(
     printer_name: String,
     serial_port: Option<String>,
     cash_drawer_enabled: bool,
+    paper_width: Option<String>,
+    columns_override: Option<u16>,
 ) -> Result<StoreStatusDto, String> {
+    let validated_paper_width = match paper_width.as_deref().map(str::trim) {
+        None => None,
+        Some("mm58") => Some("mm58"),
+        Some("mm80") => Some("mm80"),
+        Some(other) => {
+            return Err(format!(
+                "Ancho de papel inválido ('{other}'): usa 'mm58' o 'mm80'."
+            ));
+        }
+    };
+    if let Some(cols) = columns_override {
+        if !(24..=64).contains(&cols) {
+            return Err(format!(
+                "El ancho de columnas ({cols}) debe estar entre 24 y 64."
+            ));
+        }
+    }
     {
         let conn = state.conn()?;
         let clean_name = if printer_name.trim().is_empty() {
@@ -319,8 +419,49 @@ pub fn update_printer_config_headless(
             "cash_drawer_enabled",
             if cash_drawer_enabled { "true" } else { "false" },
         )?;
+        if let Some(pw) = validated_paper_width {
+            set_setting(&conn, "printer_paper_width", pw)?;
+        }
+        set_setting(
+            &conn,
+            "printer_columns_override",
+            &columns_override.map(|c| c.to_string()).unwrap_or_default(),
+        )?;
     }
     get_store_status_headless(state)
+}
+
+pub fn build_test_receipt_bytes(cfg: &PrinterConfig) -> Vec<u8> {
+    let cols = cfg.receipt.columns();
+    let enc = cfg.receipt.encoding;
+    let (paper_label, logo_size) = match cfg.receipt.paper_width {
+        PaperWidth::Mm58 => ("58mm", "120x94"),
+        PaperWidth::Mm80 => ("80mm", "168x131"),
+    };
+    let enc_label = match enc {
+        EscPosEncoding::Cp850 => "CP850",
+        EscPosEncoding::Cp1252 => "CP1252",
+    };
+    let ruler: String = "1234567890".chars().cycle().take(cols).collect();
+
+    let mut buf = Vec::with_capacity(512);
+    buf.extend_from_slice(&[0x1B, b'@', 0x1B, b't', enc.codepage_command_arg()]);
+    let lines = [
+        "POS - Prueba de ticket".to_string(),
+        format!("Papel: {paper_label} | Logo: {logo_size}"),
+        format!("Columnas: {cols} | {enc_label}"),
+        ruler,
+        "Acentos: ÁÉÍÓÚ Ñ ñ $1,234.50".to_string(),
+    ];
+    for line in lines {
+        buf.extend_from_slice(&encode_spanish_text(&line, enc));
+        buf.push(b'\n');
+    }
+    buf.extend_from_slice(b"\n\n\n\n");
+    if cfg.receipt.cut_paper {
+        buf.extend_from_slice(&[0x1D, 0x56, 0x42, 0x00]);
+    }
+    buf
 }
 
 pub fn update_label_printer_config_headless(
@@ -490,13 +631,36 @@ pub async fn update_printer_config(
     printer_name: String,
     serial_port: Option<String>,
     cash_drawer_enabled: bool,
+    paper_width: Option<String>,
+    columns_override: Option<u16>,
     cashier_nonce: Option<String>,
 ) -> Result<StoreStatusDto, String> {
     let nonce = cashier_nonce
         .as_deref()
         .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
     let _lock = crate::cashier::authorize(&state, nonce, "printer").await?;
-    update_printer_config_headless(&state, printer_name, serial_port, cash_drawer_enabled)
+    update_printer_config_headless(
+        &state,
+        printer_name,
+        serial_port,
+        cash_drawer_enabled,
+        paper_width,
+        columns_override,
+    )
+}
+
+#[tauri::command]
+pub async fn import_hardware_profile(
+    state: tauri::State<'_, AppState>,
+    profile_json: String,
+    cashier_nonce: Option<String>,
+) -> Result<StoreStatusDto, String> {
+    let nonce = cashier_nonce
+        .as_deref()
+        .ok_or("Sesión vencida o sin permiso. Inicia sesión de nuevo.")?;
+    let _lock = crate::cashier::authorize(&state, nonce, "printer").await?;
+    super::setup::require_complete(&state)?;
+    import_hardware_profile_headless(&state, profile_json)
 }
 
 #[tauri::command]
@@ -583,33 +747,26 @@ pub async fn update_supervisor_pin(
 }
 
 #[tauri::command]
-pub async fn local_printers(state: tauri::State<'_, AppState>, cashier_nonce: String) -> Result<Vec<String>, String> {
+pub async fn local_printers(
+    state: tauri::State<'_, AppState>,
+    cashier_nonce: String,
+) -> Result<Vec<LocalPrinterInfoDto>, String> {
     let _guard = crate::cashier::authorize(&state, &cashier_nonce, "printer").await?;
     super::setup::require_complete(&state)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let output = std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-            .creation_flags(0x08000000)
-            .args(["-NoProfile", "-NonInteractive", "-Command",
-                "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Printer -ErrorAction Stop | Select-Object -ExpandProperty Name"])
-            .output().map_err(|e| e.to_string())?;
-        if !output.status.success() {
-            return Err("No se pudieron consultar las impresoras locales.".into());
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).lines().map(str::trim).filter(|v|!v.is_empty()).map(str::to_owned).collect())
-    }
-    #[cfg(not(windows))]
-    Ok(Vec::new())
+    enumerate_local_printers()
 }
 
 #[tauri::command]
-pub async fn test_receipt_printer(state: tauri::State<'_, AppState>, cashier_nonce: String) -> Result<(), String> {
+pub async fn test_receipt_printer(
+    state: tauri::State<'_, AppState>,
+    cashier_nonce: String,
+) -> Result<(), String> {
     let _guard = crate::cashier::authorize(&state, &cashier_nonce, "printer").await?;
     super::setup::require_complete(&state)?;
     let cfg = load_printer_config(&*state.conn()?)?;
     if cfg.use_mock || (!cfg!(windows) && cfg.serial_port.is_none()) {
         return Err("Guarda una impresora física para realizar la prueba.".into());
     }
-    crate::hardware::dispatch_bytes(&cfg, &state.mock_printer, b"\x1b@POS - Prueba de ticket\n\n\n\n")
+    let bytes = build_test_receipt_bytes(&cfg);
+    crate::hardware::dispatch_bytes(&cfg, &state.mock_printer, &bytes)
 }

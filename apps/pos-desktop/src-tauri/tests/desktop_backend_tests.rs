@@ -20,7 +20,8 @@ use pos_desktop_lib::commands::{
         search_products_headless, soft_delete_product_headless, upsert_product_headless,
     },
     config::{
-        decode_base64, get_store_status_headless, import_seed_database_headless,
+        build_test_receipt_bytes, decode_base64, get_store_status_headless,
+        import_hardware_profile_headless, import_seed_database_headless,
         import_store_credentials_headless, import_store_profile_headless,
         print_label_calibration_test_headless, trigger_sync_headless,
         update_label_printer_config_headless, update_printer_config_headless,
@@ -628,7 +629,7 @@ fn test_ed25519_import_store_profile_valid_and_tampered() {
 #[test]
 fn test_mock_printer_receipt_reprint_and_drawer_bytes() {
     let state = AppState::open_in_memory().unwrap();
-    update_printer_config_headless(&state, "MOCK".to_string(), None, true).unwrap();
+    update_printer_config_headless(&state, "MOCK".to_string(), None, true, None, None).unwrap();
     {
         let conn = state.conn().unwrap();
         let loaded = load_printer_config(&conn).unwrap();
@@ -850,7 +851,7 @@ fn test_cross_store_inventory_and_store_listing() {
 #[test]
 fn test_sale_payment_references_voucher_receipt_and_corte() {
     let state = AppState::open_in_memory().unwrap();
-    update_printer_config_headless(&state, "MOCK".to_string(), None, true).unwrap();
+    update_printer_config_headless(&state, "MOCK".to_string(), None, true, None, None).unwrap();
     let prod_id = seed_product(&state, "SKU-VALE", "Abrigo Lana", 60_000, 5);
 
     let receipt = create_sale_headless(
@@ -1310,7 +1311,15 @@ fn test_import_profile_reuses_migrated_store_by_code_and_applies_printer_config(
     }
 
     // Switching the connection to the mock printer preserves the imported format.
-    update_printer_config_headless(&state, "MOCK".to_string(), None, true).unwrap();
+    update_printer_config_headless(
+        &state,
+        "MOCK".to_string(),
+        None,
+        true,
+        None,
+        Some(30),
+    )
+    .unwrap();
     let sale = create_sale_headless(
         &state,
         CreateSaleInput {
@@ -5148,4 +5157,299 @@ fn test_next_shift_float_carryover_into_expected_drawer() {
         )
         .unwrap();
     assert!(payload.contains("\"openingCashCents\":50000"));
+}
+
+#[test]
+fn test_win_spool_classify_suggest_and_sort() {
+    use pos_desktop_lib::hardware::win_spool::{
+        classify_printer_role, sort_local_printers, suggest_paper_width, LocalPrinterInfoDto,
+    };
+
+    assert_eq!(classify_printer_role("ZDesigner GC420t", "ZDesigner"), "label");
+    assert_eq!(classify_printer_role("Etiquetas TSC TE200", "TSC"), "label");
+    assert_eq!(classify_printer_role("POS-58", "Generic / Text Only"), "receipt");
+    assert_eq!(classify_printer_role("EPSON TM-T20II", "EPSON"), "receipt");
+    assert_eq!(classify_printer_role("XP-80C", "Xprinter"), "receipt");
+    assert_eq!(classify_printer_role("Microsoft Print to PDF", "PDF"), "other");
+
+    assert_eq!(suggest_paper_width("POS-58", "Generic"), Some("mm58"));
+    assert_eq!(suggest_paper_width("Receipt", "XP-80C"), Some("mm80"));
+    assert_eq!(suggest_paper_width("ZDesigner GC420t", "ZDesigner"), None);
+
+    let mut list = vec![
+        LocalPrinterInfoDto {
+            name: "PDF".into(),
+            port_name: "PORTPROMPT:".into(),
+            driver_name: "PDF".into(),
+            is_default: false,
+            suggested_role: "other".into(),
+            suggested_paper_width: None,
+        },
+        LocalPrinterInfoDto {
+            name: "Zebra".into(),
+            port_name: "USB002".into(),
+            driver_name: "ZDesigner".into(),
+            is_default: false,
+            suggested_role: "label".into(),
+            suggested_paper_width: None,
+        },
+        LocalPrinterInfoDto {
+            name: "XP-80".into(),
+            port_name: "USB003".into(),
+            driver_name: "Xprinter".into(),
+            is_default: false,
+            suggested_role: "receipt".into(),
+            suggested_paper_width: Some("mm80".into()),
+        },
+        LocalPrinterInfoDto {
+            name: "xp-58".into(),
+            port_name: "USB004".into(),
+            driver_name: "Xprinter".into(),
+            is_default: false,
+            suggested_role: "receipt".into(),
+            suggested_paper_width: Some("mm58".into()),
+        },
+        LocalPrinterInfoDto {
+            name: "Default PDF".into(),
+            port_name: "PORTPROMPT:".into(),
+            driver_name: "PDF".into(),
+            is_default: true,
+            suggested_role: "other".into(),
+            suggested_paper_width: None,
+        },
+    ];
+    sort_local_printers(&mut list);
+    let names: Vec<&str> = list.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["Default PDF", "xp-58", "XP-80", "Zebra", "PDF"]);
+
+    let json = serde_json::to_value(&list[2]).unwrap();
+    assert_eq!(json["portName"], "USB003");
+    assert_eq!(json["driverName"], "Xprinter");
+    assert_eq!(json["isDefault"], false);
+    assert_eq!(json["suggestedRole"], "receipt");
+    assert_eq!(json["suggestedPaperWidth"], "mm80");
+}
+
+#[test]
+fn test_update_printer_config_paper_width_and_columns_validation() {
+    let state = AppState::open_in_memory().unwrap();
+
+    // Persist mm58 + 32 cols
+    let s1 = update_printer_config_headless(
+        &state,
+        "POS-58".into(),
+        None,
+        true,
+        Some("mm58".into()),
+        Some(32),
+    )
+    .unwrap();
+    assert_eq!(s1.paper_width, "mm58");
+    assert_eq!(s1.columns_override, Some(32));
+
+    // None paper_width keeps existing; None columns_override clears
+    let s2 = update_printer_config_headless(&state, "POS-58".into(), None, false, None, None)
+        .unwrap();
+    assert_eq!(s2.paper_width, "mm58");
+    assert_eq!(s2.columns_override, None);
+
+    let cfg = load_printer_config(&state.conn().unwrap()).unwrap();
+    assert_eq!(cfg.receipt.paper_width, PaperWidth::Mm58);
+    assert_eq!(cfg.receipt.columns_override, None);
+
+    // Reject invalid paper_width and out-of-range columns_override
+    assert!(update_printer_config_headless(
+        &state,
+        "POS-58".into(),
+        None,
+        false,
+        Some("mm72".into()),
+        None,
+    )
+    .is_err());
+    assert!(update_printer_config_headless(
+        &state,
+        "POS-58".into(),
+        None,
+        false,
+        None,
+        Some(23),
+    )
+    .is_err());
+    assert!(update_printer_config_headless(
+        &state,
+        "POS-58".into(),
+        None,
+        false,
+        None,
+        Some(65),
+    )
+    .is_err());
+
+    // Persist mm80 + 48 cols
+    let s3 = update_printer_config_headless(
+        &state,
+        "XP-80".into(),
+        None,
+        true,
+        Some("mm80".into()),
+        Some(48),
+    )
+    .unwrap();
+    assert_eq!(s3.paper_width, "mm80");
+    assert_eq!(s3.columns_override, Some(48));
+}
+
+#[test]
+fn test_build_test_receipt_bytes_58mm_and_80mm() {
+    use pos_desktop_lib::hardware::PrinterConfig;
+
+    let mut cfg58 = PrinterConfig::default();
+    cfg58.receipt.paper_width = PaperWidth::Mm58;
+    cfg58.receipt.columns_override = Some(32);
+    let b58 = build_test_receipt_bytes(&cfg58);
+    let t58 = String::from_utf8_lossy(&b58);
+    assert!(b58.starts_with(&[0x1B, b'@', 0x1B, b't', EscPosEncoding::Cp850.codepage_command_arg()]));
+    assert!(t58.contains("Papel: 58mm | Logo: 120x94"));
+    assert!(t58.contains("Columnas: 32 | CP850"));
+    assert!(t58.contains("\n12345678901234567890123456789012\n"));
+    assert!(b58.ends_with(&[0x1D, 0x56, 0x42, 0x00]));
+
+    let mut cfg80 = PrinterConfig::default();
+    cfg80.receipt.paper_width = PaperWidth::Mm80;
+    cfg80.receipt.columns_override = Some(48);
+    cfg80.receipt.encoding = EscPosEncoding::Cp1252;
+    let b80 = build_test_receipt_bytes(&cfg80);
+    let t80 = String::from_utf8_lossy(&b80);
+    assert!(b80.starts_with(&[0x1B, b'@', 0x1B, b't', EscPosEncoding::Cp1252.codepage_command_arg()]));
+    assert!(t80.contains("Papel: 80mm | Logo: 168x131"));
+    assert!(t80.contains("Columnas: 48 | CP1252"));
+    assert!(t80.contains("\n123456789012345678901234567890123456789012345678\n"));
+}
+
+#[tokio::test]
+async fn test_import_hardware_profile_validation_isolation_and_gates() {
+    use pos_desktop_lib::commands::setup;
+
+    let state = AppState::open_in_memory().unwrap();
+    {
+        let conn = state.conn().unwrap();
+        set_setting(&conn, "server_url", "http://10.0.0.1:8080").unwrap();
+        set_setting(&conn, "sync_token", "keep-secret-token").unwrap();
+        set_setting(&conn, "active_store_name", "Tienda Original").unwrap();
+    }
+    let before = get_store_status_headless(&state).unwrap();
+    let stage_before = setup::stage(&state.conn().unwrap()).unwrap();
+
+    // Reject unsigned JSON with forbidden keys
+    for key in ["store_id", "sync_token", "server_url", "signature"] {
+        let mut payload = serde_json::json!({
+            "printer_config": sample_printer_profile(),
+        });
+        payload[key] = serde_json::json!("forbidden");
+        let err = import_hardware_profile_headless(&state, payload.to_string()).unwrap_err();
+        assert!(err.contains(key), "expected error mentioning '{key}', got: {err}");
+    }
+
+    // Accept unsigned hardware-only JSON updating receipt + label printer settings
+    let unsigned = serde_json::json!({
+        "profile_version": 1,
+        "printer_config": {
+            "label_printer_name": "ZDesigner GC420t",
+            "printer_name_or_port": "POS-58",
+            "paper_width": "mm58",
+            "columns_override": 32,
+            "encoding": "cp1252",
+            "drawer_kick": { "pin": 0, "t1_pulse": 25, "t2_pulse": 250, "custom_hex": null },
+            "header_lines": [],
+            "footer_lines": ["Gracias"],
+            "include_unit_price": true,
+            "full_description": true
+        },
+        "label_printer": {
+            "labelPrinterName": "ZDesigner LP2824",
+            "widthDots": 440,
+            "heightDots": 240,
+            "gapDots": 24,
+            "xOffsetDots": 4,
+            "yOffsetDots": -2,
+            "rotation": 1,
+            "darkness": 10
+        }
+    });
+    let after_unsigned = import_hardware_profile_headless(&state, unsigned.to_string()).unwrap();
+    assert_eq!(after_unsigned.printer_name, "POS-58");
+    assert_eq!(after_unsigned.paper_width, "mm58");
+    assert_eq!(after_unsigned.columns_override, Some(32));
+    assert!(after_unsigned.cash_drawer_enabled);
+    assert_eq!(after_unsigned.label_printer.label_printer_name, "ZDesigner LP2824");
+    assert_eq!(after_unsigned.label_printer.width_dots, 440);
+    assert_eq!(after_unsigned.label_printer.darkness, 10);
+    assert_eq!(after_unsigned.store_id, before.store_id);
+    assert_eq!(after_unsigned.store_name, "Tienda Original");
+    assert_eq!(after_unsigned.role, before.role);
+    assert_eq!(after_unsigned.server_url, "http://10.0.0.1:8080");
+    assert_eq!(
+        get_setting(&state.conn().unwrap(), "sync_token").unwrap().as_deref(),
+        Some("keep-secret-token")
+    );
+    assert_eq!(setup::stage(&state.conn().unwrap()).unwrap(), stage_before);
+
+    // Accept signed StoreProfile with hardware_only semantics (identity fields ignored)
+    let signed = SignedStoreProfile::sign(
+        StoreProfile {
+            profile_version: 1,
+            store_id: Uuid::new_v4(),
+            store_code: "OTHER".into(),
+            store_name: "Otra Tienda".into(),
+            store_role: StoreRole::Satellite,
+            master_api_url: "http://evil.example:9999".into(),
+            printer_config: PrinterProfileConfig {
+                label_printer_name: Some("TSC TE200".into()),
+                printer_name_or_port: "COM4".into(),
+                paper_width: PaperWidth::Mm80,
+                columns_override: Some(46),
+                encoding: EscPosEncoding::Cp850,
+                drawer_kick: DrawerKickConfig::default(),
+                header_lines: Vec::new(),
+                footer_lines: Vec::new(),
+                include_unit_price: true,
+                full_description: true,
+            },
+            scanner_config: sample_scanner_profile(),
+            issued_at: Utc::now(),
+        },
+        &generate_signing_keypair(),
+    )
+    .unwrap();
+    let after_signed =
+        import_hardware_profile_headless(&state, serde_json::to_string(&signed).unwrap()).unwrap();
+    assert_eq!(after_signed.printer_name, "COM4");
+    assert_eq!(after_signed.serial_port.as_deref(), Some("COM4"));
+    assert_eq!(after_signed.paper_width, "mm80");
+    assert_eq!(after_signed.columns_override, Some(46));
+    assert_eq!(after_signed.label_printer.label_printer_name, "TSC TE200");
+    assert_eq!(after_signed.store_id, before.store_id);
+    assert_eq!(after_signed.store_name, "Tienda Original");
+    assert_eq!(after_signed.role, before.role);
+    assert_eq!(after_signed.server_url, "http://10.0.0.1:8080");
+    assert_eq!(
+        get_setting(&state.conn().unwrap(), "sync_token").unwrap().as_deref(),
+        Some("keep-secret-token")
+    );
+    assert_eq!(setup::stage(&state.conn().unwrap()).unwrap(), stage_before);
+
+    // Enforce "printer" grant (matches import_hardware_profile command guard)
+    let auth_state = AppState::open_in_memory().unwrap();
+    let (_, no_grant_nonce) = install_local_session(&auth_state, &["sales"], 1, "tok-no-printer");
+    assert!(cashier::authorize(&auth_state, &no_grant_nonce, "printer").await.is_err());
+    let (_, grant_nonce) = install_local_session(&auth_state, &["printer"], 1, "tok-printer");
+    assert!(cashier::authorize(&auth_state, &grant_nonce, "printer").await.is_ok());
+
+    // Enforce require_complete on non-complete setup state
+    let dir = tempdir().unwrap();
+    let fresh_db = dir.path().join("fresh.sqlite3");
+    let fresh_state = AppState::open(&fresh_db).unwrap();
+    assert_eq!(setup::stage(&fresh_state.conn().unwrap()).unwrap(), "fresh");
+    assert!(setup::require_complete(&fresh_state).is_err());
 }

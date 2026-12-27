@@ -608,6 +608,10 @@ describe('ConfigView label printer section', () => {
 
     fireEvent.change(
       screen.getByLabelText('Nombre de impresora de etiquetas'),
+      { target: { value: '__MANUAL__' } },
+    );
+    fireEvent.change(
+      screen.getByLabelText('Nombre manual de impresora de etiquetas'),
       { target: { value: 'TSC-TE200' } },
     );
     fireEvent.change(screen.getByLabelText('Rotación'), {
@@ -658,7 +662,7 @@ describe('ConfigView label printer section', () => {
         xOffsetDots: 0,
         yOffsetDots: 0,
         rotation: 0,
-        darkness: 8,
+        darkness: 10,
       },
     });
 
@@ -693,7 +697,7 @@ describe('ConfigView label printer section', () => {
           xOffsetDots: 0,
           yOffsetDots: 0,
           rotation: 0,
-          darkness: 8,
+          darkness: 10,
         },
       }),
     );

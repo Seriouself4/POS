@@ -91,6 +91,7 @@ pub fn run() {
             commands::setup::recover_connection,
             commands::config::get_store_status,
             commands::config::import_store_profile,
+            commands::config::import_hardware_profile,
 
             commands::config::import_store_credentials,
             commands::config::update_sync_config,

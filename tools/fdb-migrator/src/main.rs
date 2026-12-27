@@ -8,8 +8,8 @@ use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 
 use fdb_migrator::loader::{
-    apply_plan_sqlite_only_with_options, apply_plan_with_options, inspect_stores_with_options,
-    parse_store_spec, InspectOptions,
+    apply_plan_sqlite_only_with_options, apply_plan_with_export_option,
+    inspect_stores_with_options, parse_store_spec, InspectOptions,
 };
 use fdb_migrator::reconcile_labels::{self, ReconcileArgs};
 use fdb_migrator::reconcile_store::{run_reconcile_store, ReconcileStoreOptions};
@@ -83,6 +83,40 @@ enum Commands {
         /// Master server URL written to exported SQLite `app_settings` and credential sidecars.
         #[arg(long = "server-url", default_value = "")]
         server_url: String,
+        /// Load PostgreSQL and write credential sidecars without exporting SQLite seed databases.
+        #[arg(
+            long = "skip-export",
+            default_value_t = false,
+            conflicts_with_all = ["sqlite_only", "verify_import", "recover_exports"]
+        )]
+        skip_export: bool,
+    },
+    /// Export per-store SQLite seed databases from PostgreSQL and bind the master seed digest.
+    ExportSqlite {
+        /// Plan directory produced by `inspect`.
+        #[arg(long = "plan")]
+        plan: PathBuf,
+        /// Target PostgreSQL connection URL (falls back to stdin/file/`POS_POSTGRES_URL`/`DATABASE_URL`).
+        #[arg(long = "postgres-url", conflicts_with_all = ["postgres_url_stdin", "postgres_url_file"])]
+        postgres_url: Option<String>,
+        /// Read target PostgreSQL connection URL from stdin.
+        #[arg(long = "postgres-url-stdin", default_value_t = false, conflicts_with_all = ["postgres_url", "postgres_url_file"])]
+        postgres_url_stdin: bool,
+        /// Read target PostgreSQL connection URL from a file.
+        #[arg(long = "postgres-url-file", conflicts_with_all = ["postgres_url", "postgres_url_stdin"])]
+        postgres_url_file: Option<PathBuf>,
+        /// Directory where `pos-<store_code>.db` SQLite databases will be exported (reads sidecars if present).
+        #[arg(long = "export-sqlite-dir")]
+        export_sqlite_dir: PathBuf,
+        /// Optional master server URL written to exported SQLite `app_settings` (defaults to sidecar `master_api_url`).
+        #[arg(long = "server-url")]
+        server_url: Option<String>,
+        /// Use the current cleanup review, including confirmed v5 removals and account cutoffs.
+        #[arg(long)]
+        catalog_cleanup: bool,
+        /// Optional approval manifest binding the export to the inspected plan and optional approved CSV.
+        #[arg(long = "approval-manifest")]
+        approval_manifest: Option<PathBuf>,
     },
     /// Reconcile legacy barcode GIF/PNG labels against active products and optionally restore UPC-E and label text.
     ReconcileLabels {
@@ -217,6 +251,7 @@ async fn main() -> Result<()> {
             approval_manifest,
             export_sqlite_dir,
             server_url,
+            skip_export,
         } => {
             let report = if sqlite_only {
                 apply_plan_sqlite_only_with_options(
@@ -245,13 +280,14 @@ async fn main() -> Result<()> {
                     println!("{}", serde_json::to_string(&evidence)?);
                     return Ok(());
                 }
-                apply_plan_with_options(
+                apply_plan_with_export_option(
                     &plan,
                     &pg_url,
                     &export_sqlite_dir,
                     &server_url,
                     catalog_cleanup,
                     approval_manifest.as_deref(),
+                    skip_export,
                 )
                 .await?
             };
@@ -265,6 +301,32 @@ async fn main() -> Result<()> {
                 report.sales_tickets_loaded,
                 report.sqlite_files.len(),
             );
+        }
+        Commands::ExportSqlite {
+            plan,
+            postgres_url,
+            postgres_url_stdin,
+            postgres_url_file,
+            export_sqlite_dir,
+            server_url,
+            catalog_cleanup,
+            approval_manifest,
+        } => {
+            let pg_url = resolve_postgres_url(
+                postgres_url.as_deref(),
+                postgres_url_stdin,
+                postgres_url_file.as_deref(),
+            )?;
+            let paths = fdb_migrator::loader::recovery::export_all_from_pg(
+                &plan,
+                &pg_url,
+                &export_sqlite_dir,
+                server_url.as_deref(),
+                catalog_cleanup,
+                approval_manifest.as_deref(),
+            )
+            .await?;
+            println!("Export SQLite complete (sqlite_dbs: {})", paths.len());
         }
         Commands::ReconcileLabels {
             zip,
